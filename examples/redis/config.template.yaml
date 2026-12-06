@@ -1,0 +1,60 @@
+# ---------------------------------------------------------------------------
+# Production-shaped template: exposing allowlisted Redis keys to an AI agent
+# as an MCP server.
+#
+# The LLM never names a key. Each key below gets fixed tools:
+#   <id>_get_<name>     read-only: GET / HGETALL / LRANGE (capped) / SMEMBERS
+#   <id>_ttl_<name>     read-only: remaining expiry in seconds
+#   <id>_set_<name>     a write: only for string keys, and only when
+#                       allow_write_operations is true AND the key has
+#                       writes: true
+#   <id>_delete_<name>  a write: non-string keys, same two flags
+#
+# The {placeholders} in key_pattern are the only arguments a tool accepts, so
+# "user:{id}:profile" can read user:42:profile and nothing else. KEYS, SCAN,
+# EVAL, CONFIG and FLUSH* are not implemented by this adapter at all.
+#
+#     pip install "legacy2mcp[redis]"
+#     export APP_REDIS_URL='redis://user:***@cache.internal:6379/0'
+#     legacy2mcp inspect --config config.yaml   # dry-run: list the tools
+#     legacy2mcp run     --config config.yaml   # start the MCP server
+# ---------------------------------------------------------------------------
+
+server:
+  name: legacy-mcp
+  transport: stdio
+
+adapters:
+  - id: kv
+    type: redis
+    config:
+      # Only the environment variable NAME is here; the URL stays in the
+      # environment and is never written to the config or the logs.
+      url_env: APP_REDIS_URL
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_items: 100
+      max_value_bytes: 65536
+      keys:
+        - name: profile
+          key_pattern: "user:{id}:profile"
+          type: string
+          description: Public profile document for one user.
+        - name: session
+          key_pattern: "sess:{sid}"
+          type: hash
+          description: Session fields for one session id.
+        - name: recent
+          key_pattern: "recent:{uid}"
+          type: list
+          max_items: 20
+          description: The 20 most recent events for one user.
+        - name: flags
+          key_pattern: "flags:{env}"
+          type: set
+          description: Feature-flag names enabled in one environment.
+        # Writes are opt-in twice: this flag and allow_write_operations above.
+        # - name: profile_override
+        #   key_pattern: "user:{id}:profile"
+        #   type: string
+        #   writes: true

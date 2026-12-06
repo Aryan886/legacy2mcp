@@ -50,6 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `cust-num`, `:param` placeholders are rewritten positionally for `pyodbc`,
   `recid`/`logical` types map cleanly, and `discover --stored-procs`
   isn't supported. Tests run offline with a mocked `pyodbc` connection.
+- **Redis adapter** (#99): an allowlisted key space becomes `get_` and `ttl_`
+  tools (`GET`, `HGETALL`, capped `LRANGE`, capped `SMEMBERS`). `set_`/`delete_`
+  exist only when `allow_write_operations: true` and that key's `writes: true`.
+  The model only ever fills a pattern's `{placeholders}`; `KEYS`, `SCAN`, `EVAL`,
+  `CONFIG` and `FLUSH*` are not implemented, list and set reads are capped, the
+  URL comes from an environment variable, and the `redis` client is a lazy
+  optional extra (`legacy2mcp[redis]`).
 - **SOAP WS-Security XML Signature** (#127): the SOAP adapter can sign each
   request Body and Timestamp with RSA-SHA256/SHA-256 and verify responses
   against a separate service certificate. Signing material is referenced only

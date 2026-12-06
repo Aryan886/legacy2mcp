@@ -110,6 +110,30 @@ What it does *not* do yet: Kafka and SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
 options beyond what an `amqps://` URL gives pika by default.
 
+## Redis adapter
+
+The `redis` adapter turns an allowlisted set of Redis keys into MCP tools. The
+model never supplies a key name: a key's `key_pattern` placeholders are the only
+arguments its tools accept, so `user:{id}:profile` can read `user:42:profile`
+and nothing else.
+
+- **Read-only by default.** `SET` and `DEL` exist only when the adapter has
+  `allow_write_operations: true` *and* that key has `writes: true`; `set_` is
+  only offered for `string` keys.
+- **No escape hatches.** `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
+  implemented. Wildcards in a key pattern are rejected when the config loads,
+  because they could only ever match a literal key name here.
+- **Bounded reads.** A list or set read returns at most `max_items` (a key's own
+  cap can only lower the adapter's), and a string or hash value is cut at
+  `max_value_bytes` with `truncated: true`. `SMEMBERS` still reads the whole set
+  server-side before the output is capped, so a very large set costs Redis work;
+  prefer `list` keys where that matters.
+- **Secrets.** The URL comes from the environment variable named by `url_env`,
+  never from the YAML, and connection errors never echo it.
+- **Failures** surface as `AdapterError` with the Redis exception class name, not
+  a stack trace, and every call is audit-logged by the server core like any other
+  adapter's.
+
 ## GraphQL adapter
 
 1. **The LLM never sends query text.** Each operation under `operations:`

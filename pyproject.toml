@@ -51,6 +51,9 @@ dev = [
     "anthropic>=2.13,<3",
     "graphql-core>=3.2,<4",
     "ruff==0.17.6",
+    # The Redis adapter's tests run against an in-memory server, like the
+    # queue tests run against a fake broker.
+    "fakeredis>=2.23,<3",
 ]
 # `legacy2mcp analyze` (whole-codebase analysis). Kept out of the core install
 # so the SOAP/DB/REST server path stays as light as it is today. Python is
@@ -76,6 +79,8 @@ db-openedge = ["pyodbc>=5.0,<6"]
 # Queue adapter broker client (RabbitMQ), imported lazily when a queue tool
 # is called.
 queue = ["pika>=1.3,<2"]
+# Redis adapter client, imported lazily when a Redis tool is called.
+redis = ["redis>=5.0,<7"]
 # SOAP WS-Security XML Signature. Kept optional because xmlsec may need
 # platform native libraries and is imported only when signature is configured.
 wsse = ["xmlsec>=1.3,<2", "zeep>=4.3,<5"]
