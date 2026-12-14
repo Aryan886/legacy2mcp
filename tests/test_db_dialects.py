@@ -706,6 +706,13 @@ def test_teradata_is_a_registered_dialect_the_config_accepts():
     assert settings.dialect == "teradata"
 
 
+def test_teradata_quotes_and_qualifies_identifiers():
+    dialect = TeradataDialect()
+    assert dialect.quote_ident('order "items"') == '"order ""items"""'
+    assert dialect.qualify("ORDERS", "SALES") == '"SALES"."ORDERS"'
+    assert dialect.qualify("ORDERS", None) == '"ORDERS"'
+
+
 def test_teradata_lists_base_tables_and_uses_the_default_database_by_default():
     conn = FakeProcConnection([("CUSTOMERS",), ("ORDERS",)])
 
