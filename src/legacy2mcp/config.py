@@ -531,6 +531,11 @@ class QueueAdapterSettings(BaseModel):
 
 _REDIS_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
+# Generated tools add these arguments themselves, so a placeholder with one of
+# these names would be overwritten by the schema and the tool could never build
+# its key.
+_REDIS_RESERVED_PLACEHOLDERS = frozenset({"limit", "value", "ttl_seconds"})
+
 
 class RedisKeySettings(BaseModel):
     """One allowlisted Redis key. The LLM never names a key: each entry becomes
@@ -570,6 +575,12 @@ class RedisKeySettings(BaseModel):
             )
         if not self.placeholders and self.key_pattern.endswith(":"):
             raise ValueError(f"key_pattern: '{self.key_pattern}' ends with ':'.")
+        reserved = sorted(set(self.placeholders) & _REDIS_RESERVED_PLACEHOLDERS)
+        if reserved:
+            raise ValueError(
+                f"key_pattern: placeholder(s) {', '.join(reserved)} collide with "
+                "generated tool arguments; rename them."
+            )
         return self
 
 

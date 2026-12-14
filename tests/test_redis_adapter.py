@@ -116,7 +116,7 @@ def test_write_tools_need_both_the_adapter_flag_and_the_key_flag():
         ],
     )
     names = set(by_name(make_adapter(settings)))
-    assert {"kv_set_profile", "kv_delete_recent"} <= names
+    assert {"kv_set_profile", "kv_delete_profile", "kv_delete_recent"} <= names
     # The hash did not opt in, and a set tool is never offered for a list.
     assert "kv_delete_session" not in names
     assert "kv_set_recent" not in names
@@ -127,6 +127,10 @@ def test_settings_reject_wildcards_malformed_placeholders_and_collisions():
         RedisKeySettings(name="all", key_pattern="user:*")
     with pytest.raises(ValidationError, match="malformed placeholder"):
         RedisKeySettings(name="bad", key_pattern="user:{id")
+
+    for pattern in ("l:{limit}", "p:{value}", "s:{ttl_seconds}"):
+        with pytest.raises(ValidationError, match="collide with generated tool arguments"):
+            RedisKeySettings(name="x", key_pattern=pattern)
 
     with pytest.raises(ValidationError, match="same tool name"):
         RedisAdapterSettings(
@@ -209,6 +213,28 @@ async def test_caps_a_list_and_flags_truncation():
     assert result["items"] == ["a", "b", "c"]
     assert result["count"] == 3
     assert result["truncated"] is True
+
+
+async def test_a_list_of_exactly_limit_items_is_not_flagged_truncated():
+    client = fakeredis.FakeRedis()
+    client.rpush("recent:7", "a", "b", "c")
+    result = await make_adapter(client=client).invoke("kv_get_recent", {"uid": "7"})
+    assert result["items"] == ["a", "b", "c"]
+    assert result["truncated"] is False
+
+
+async def test_caps_list_and_set_elements_at_max_value_bytes():
+    client = fakeredis.FakeRedis()
+    client.rpush("recent:7", "x" * 50)
+    client.sadd("tags:7", "y" * 50)
+    adapter = make_adapter(make_settings(max_value_bytes=6), client=client)
+
+    recent = await adapter.invoke("kv_get_recent", {"uid": "7"})
+    tags = await adapter.invoke("kv_get_tags", {"uid": "7"})
+    assert recent["items"] == ["x" * 6]
+    assert recent["truncated"] is True
+    assert tags["values"] == ["y" * 6]
+    assert tags["truncated"] is True
 
 
 async def test_caps_a_set_and_counts_everything():
@@ -294,6 +320,12 @@ async def test_missing_url_env_is_reported_without_echoing_a_url(monkeypatch):
 
 
 # -- end to end -------------------------------------------------------------
+
+
+def test_build_adapter_builds_a_redis_adapter():
+    config = AdapterConfig(id="kv", type="redis", config=make_settings().model_dump())
+    adapter = server.build_adapter(config)
+    assert isinstance(adapter, RedisAdapter)
 
 
 def test_a_call_through_the_server_is_audit_logged(tmp_path, monkeypatch):

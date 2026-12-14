@@ -441,7 +441,7 @@ Each key becomes fixed tools; the model never supplies a key name:
 | `get_<name>` | `GET` (string), `HGETALL` (hash), `LRANGE` capped (list), `SMEMBERS` capped (set) | always |
 | `ttl_<name>` | `TTL` | always |
 | `set_<name>` | `SET` (+ optional `ttl_seconds`) | `string` keys, with `allow_write_operations: true` **and** the key's `writes: true` |
-| `delete_<name>` | `DEL` | non-`string` keys, with the same two flags |
+| `delete_<name>` | `DEL` | any key with `writes: true`, with the same two flags |
 
 The `{placeholders}` in `key_pattern` are the only arguments a tool accepts
 and the only part of the key the model controls, so `user:{id}:profile` can
@@ -451,8 +451,10 @@ it would move the boundary (`id: "1:admin:token"` would reach
 `user:1:admin:token:profile`). Wildcards in `key_pattern` are rejected at load
 time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not implemented at all.
 Reads are bounded. A list or set read returns at most `max_items`, and a long
-string value or each hash value is cut at `max_value_bytes` with
-`truncated: true` in the result.
+string value, each hash value, and each list or set element is cut at
+`max_value_bytes` with `truncated: true` in the result. A hash read returns at
+most `max_items` fields (alphabetically first) and reports the total in
+`count`; `HGETALL` still pulls the whole hash server-side before that slice.
 
 ## Point it at a GraphQL API
 

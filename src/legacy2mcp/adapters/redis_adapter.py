@@ -131,8 +131,7 @@ class RedisAdapter(BaseAdapter):
             if self.settings.allow_write_operations and key.writes:
                 if key.type == "string":
                     tools.append(self._set_tool(key))
-                else:
-                    tools.append(self._delete_tool(key))
+                tools.append(self._delete_tool(key))
             elif key.writes:
                 logger.info(
                     "Skipping write tools for key '%s' on adapter '%s': writes need "
@@ -368,24 +367,35 @@ class RedisAdapter(BaseAdapter):
 
         limit = min(int(arguments.get("limit", self._limit(key))), self._limit(key))
         if key.type == "list":
-            items = [_text(item) for item in client.lrange(redis_key, 0, limit - 1)]
+            # Fetch one extra so an exact-length page is not reported as cut.
+            raw_items = client.lrange(redis_key, 0, limit)
+            items: list[str] = []
+            cut_item = False
+            for item in raw_items[:limit]:
+                text, cut = _truncate_bytes(_text(item), self.settings.max_value_bytes)
+                items.append(text)
+                cut_item = cut_item or cut
             return {
                 "key": redis_key,
                 "found": bool(items),
                 "items": items,
                 "count": len(items),
-                # A full page means there may be more; the next call can't page
-                # further in v1, which the description states.
-                "truncated": len(items) == limit,
+                "truncated": len(raw_items) > limit or cut_item,
             }
 
         values = sorted(_text(item) for item in client.smembers(redis_key))
+        kept: list[str] = []
+        cut_item = False
+        for item in values[:limit]:
+            text, cut = _truncate_bytes(item, self.settings.max_value_bytes)
+            kept.append(text)
+            cut_item = cut_item or cut
         return {
             "key": redis_key,
             "found": bool(values),
-            "values": values[:limit],
+            "values": kept,
             "count": len(values),
-            "truncated": len(values) > limit,
+            "truncated": len(values) > limit or cut_item,
         }
 
     def close(self) -> None:

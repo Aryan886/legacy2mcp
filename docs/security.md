@@ -119,15 +119,16 @@ and nothing else.
 
 - **Read-only by default.** `SET` and `DEL` exist only when the adapter has
   `allow_write_operations: true` *and* that key has `writes: true`; `set_` is
-  only offered for `string` keys.
+  only offered for `string` keys, `delete_` for any write-enabled key.
 - **No escape hatches.** `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
   implemented. Wildcards in a key pattern are rejected when the config loads,
   because they could only ever match a literal key name here.
 - **Bounded reads.** A list or set read returns at most `max_items` (a key's own
-  cap can only lower the adapter's), and a string or hash value is cut at
-  `max_value_bytes` with `truncated: true`. `SMEMBERS` still reads the whole set
-  server-side before the output is capped, so a very large set costs Redis work;
-  prefer `list` keys where that matters.
+  cap can only lower the adapter's), a hash read returns at most `max_items`
+  fields, and every string, hash value, or list/set element is cut at
+  `max_value_bytes` with `truncated: true`. `SMEMBERS` and `HGETALL` still read
+  the whole set or hash server-side before the output is capped, so a very large
+  set or hash costs Redis work; prefer `list` keys where that matters.
 - **Secrets.** The URL comes from the environment variable named by `url_env`,
   never from the YAML, and connection errors never echo it.
 - **Failures** surface as `AdapterError` with the Redis exception class name, not
