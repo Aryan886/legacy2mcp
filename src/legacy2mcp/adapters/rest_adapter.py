@@ -156,6 +156,9 @@ class RestAdapter(BaseAdapter):
             by_location[param_locations.get(key, "query")][key] = value
 
         path = endpoint.path
+        for key, value in by_location["path"].items():
+            if str(value) in ("", ".", ".."):
+                raise AdapterError(f"Invalid path parameter '{key}' for tool '{tool_name}': value must not be empty, '.' or '..'.")
         try:
             # Keep each value inside its own path segment (no extra "/", "?" or "#").
             path = path.format(**{k: quote(str(v), safe="") for k, v in by_location["path"].items()})

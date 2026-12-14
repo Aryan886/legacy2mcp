@@ -156,6 +156,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **REST path parameters stay in their segment** (#203): values are
+  percent-encoded, and empty, `.` or `..` values are rejected with an
+  `AdapterError`.
 
 - **analyze: Flask `add_url_rule()` and `MethodView` routes** (#214): routes
   registered with `app.add_url_rule(rule, view_func=...)` (positional or
