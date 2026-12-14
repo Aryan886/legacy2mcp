@@ -15,7 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `<column>_min` / `<column>_max` range, and results are capped by `max_rows`. The
   statement text is assembled from introspected identifiers and executed as a
   prepared statement only, so no CQL text ever comes from the model, and the adapter
-  generates no write tools at all. `cassandra-driver` is a lazy optional extra:
+  generates no write tools at all. Bound values are converted from their JSON form into
+  the Python types the driver's serializers need (`uuid`/`timeuuid`, `timestamp`, `date`,
+  `time`, `blob`, `decimal`, `inet`), an unparseable value is an `AdapterError` before
+  any CQL runs, prepare/execute run off the event loop, and keyspace and table names are
+  looked up case-insensitively. `cassandra-driver` is a lazy optional extra:
   `pip install "legacy2mcp[cassandra]"`.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and

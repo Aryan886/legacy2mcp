@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import threading
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from uuid import UUID
 
@@ -70,8 +71,12 @@ class FakeSession:
         self.prepared_cql: list[str] = []
         self.executed: list[tuple[str, list]] = []
         self.raw_queries: list[tuple[str, tuple]] = []
+        #: Threads the driver calls ran on, to prove they leave the event loop.
+        self.prepare_threads: list[int] = []
+        self.execute_threads: list[int] = []
 
     def prepare(self, cql: str) -> FakePrepared:
+        self.prepare_threads.append(threading.get_ident())
         self.prepared_cql.append(cql)
         return FakePrepared(cql)
 
@@ -86,6 +91,7 @@ class FakeSession:
             raise AssertionError(f"unexpected raw query: {statement}")
         if self.error is not None:
             raise self.error
+        self.execute_threads.append(threading.get_ident())
         self.executed.append((statement.cql, list(parameters or [])))
         return [dict(row) for row in self.rows]
 
@@ -163,12 +169,21 @@ def test_a_clustering_range_adds_its_own_prepared_statement():
     asyncio.run(
         adapter.invoke(
             "orders_select_orders",
-            {"tenant": "acme", "created_at_min": "2026-12-01", "created_at_max": "2026-12-31"},
+            {
+                "tenant": "acme",
+                "created_at_min": "2026-12-01T00:00:00Z",
+                "created_at_max": "2026-12-31T23:59:59Z",
+            },
         )
     )
 
     cql, values = session.executed[0]
-    assert values == ["acme", "2026-12-01", "2026-12-31", 50]
+    assert values == [
+        "acme",
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+        50,
+    ]
     assert '"created_at" >= ?' in cql
     assert '"created_at" <= ?' in cql
 
@@ -187,7 +202,9 @@ def test_every_select_runs_as_a_prepared_statement():
     adapter.discover_tools()
 
     asyncio.run(adapter.invoke("orders_select_orders", {"tenant": "acme"}))
-    asyncio.run(adapter.invoke("orders_select_orders", {"tenant": "acme", "created_at_min": "x"}))
+    asyncio.run(
+        adapter.invoke("orders_select_orders", {"tenant": "acme", "created_at_min": "2026-12-01"})
+    )
 
     # Two shapes, prepared once each, and both executed from the prepared form.
     assert len(session.prepared_cql) == 2
@@ -264,6 +281,151 @@ def test_jsonable_covers_driver_value_types():
     assert _jsonable(Decimal("1.5")) == "1.5"
     assert _jsonable({"a": {1, 2}}) == {"a": [1, 2]}
     assert _jsonable(None) is None
+
+
+# -- value conversion ----------------------------------------------------
+
+#: (CQL type, the JSON value a caller sends, the object the driver needs).
+BOUND_VALUES = [
+    ("uuid", "2f9c9b8e-1f4a-4a9a-9f0e-6a1f0d6f2c11", UUID("2f9c9b8e-1f4a-4a9a-9f0e-6a1f0d6f2c11")),
+    ("timeuuid", "d2177dd0-eaa2-11de-a572-001b779c76e3", UUID("d2177dd0-eaa2-11de-a572-001b779c76e3")),
+    ("timestamp", "2026-12-01T00:00:00Z", datetime(2026, 12, 1, tzinfo=timezone.utc)),
+    (
+        "timestamp",
+        "2026-12-01T07:30:00+08:00",
+        datetime(2026, 12, 1, 7, 30, tzinfo=timezone(timedelta(hours=8))),
+    ),
+    ("date", "2026-12-01", date(2026, 12, 1)),
+    ("time", "12:34:56.789", time(12, 34, 56, 789000)),
+    ("blob", "AAE=", b"\x00\x01"),
+    ("decimal", "42.50", Decimal("42.50")),
+    ("inet", "10.0.0.7", "10.0.0.7"),
+]
+
+#: Values that do not parse as their CQL type, so the adapter has to refuse them.
+UNPARSEABLE_VALUES = [
+    ("uuid", "not-a-uuid"),
+    ("timeuuid", "not-a-uuid"),
+    ("timestamp", "yesterday"),
+    ("date", "2026-13-01"),
+    ("time", "half past"),
+    ("blob", "not base64!"),
+    ("decimal", "not-a-number"),
+    ("inet", "999.1.1.1"),
+]
+
+
+def _key_adapter(cql_type: str, name: str = "pk") -> tuple[CassandraAdapter, FakeSession]:
+    """An adapter whose only table has one partition-key column of `cql_type`."""
+    schema = {
+        (KEYSPACE, TABLE): [{"column_name": name, "kind": "partition_key", "position": 0, "type": cql_type}]
+    }
+    session = FakeSession(schema=schema)
+    adapter = CassandraAdapter("orders", _settings(tables=[{"name": TABLE}]), session=session)
+    adapter.discover_tools()
+    return adapter, session
+
+
+def _bound_value(cql_type: str, argument_value) -> object:
+    adapter, session = _key_adapter(cql_type)
+    asyncio.run(adapter.invoke("orders_select_orders", {"pk": argument_value}))
+    cql, values = session.executed[0]
+    assert cql.endswith("LIMIT ?")
+    return values[0]
+
+
+@pytest.mark.parametrize("cql_type, json_value, expected", BOUND_VALUES)
+def test_a_key_value_is_converted_to_the_type_the_driver_needs(cql_type, json_value, expected):
+    bound = _bound_value(cql_type, json_value)
+
+    assert isinstance(bound, type(expected))
+    assert bound == expected
+
+
+@pytest.mark.parametrize("cql_type, json_value, expected", BOUND_VALUES)
+def test_the_real_drivers_serializer_accepts_the_bound_value(cql_type, json_value, expected):
+    # The fake session takes any value, so the conversion is only proven
+    # against the driver's own serializers; skipped when the extra is absent.
+    cqltypes = pytest.importorskip("cassandra.cqltypes")
+    serializers = {
+        "uuid": cqltypes.UUIDType,
+        "timeuuid": cqltypes.TimeUUIDType,
+        "timestamp": cqltypes.TimestampType,
+        "date": cqltypes.SimpleDateType,
+        "time": cqltypes.TimeType,
+        "blob": cqltypes.BytesType,
+        "decimal": cqltypes.DecimalType,
+        "inet": cqltypes.InetAddressType,
+    }
+
+    bound = _bound_value(cql_type, json_value)
+
+    assert serializers[cql_type].serialize(bound, 4)
+
+
+@pytest.mark.parametrize("cql_type, bad_value", UNPARSEABLE_VALUES)
+def test_an_unparseable_value_is_an_adapter_error_naming_the_argument(cql_type, bad_value):
+    adapter, session = _key_adapter(cql_type)
+
+    with pytest.raises(AdapterError, match="argument 'pk'"):
+        asyncio.run(adapter.invoke("orders_select_orders", {"pk": bad_value}))
+
+    # Refused before anything reached the cluster.
+    assert session.executed == []
+
+
+def test_a_frozen_scalar_key_is_converted_like_the_scalar_itself():
+    bound = _bound_value("frozen<uuid>", "2f9c9b8e-1f4a-4a9a-9f0e-6a1f0d6f2c11")
+
+    assert bound == UUID("2f9c9b8e-1f4a-4a9a-9f0e-6a1f0d6f2c11")
+
+
+# -- the event loop ------------------------------------------------------
+
+
+def test_prepare_and_execute_run_off_the_event_loop():
+    adapter, session = _adapter()
+    adapter.discover_tools()
+    loop_thread = threading.get_ident()
+
+    asyncio.run(adapter.invoke("orders_select_orders", {"tenant": "acme"}))
+
+    assert session.prepare_threads and session.execute_threads
+    assert loop_thread not in session.prepare_threads
+    assert loop_thread not in session.execute_threads
+
+
+# -- catalog spelling ----------------------------------------------------
+
+
+def test_a_config_name_in_another_case_finds_the_catalog_table():
+    # system_schema stores unquoted names lower-cased, so a config written the
+    # way a DBA says it (`Shop.Orders`) still has to find `shop.orders`.
+    session = FakeSession()
+    adapter = CassandraAdapter(
+        "orders", _settings(keyspace="Shop", tables=[{"name": "Orders"}]), session=session
+    )
+
+    (tool,) = adapter.discover_tools()
+    asyncio.run(adapter.invoke(tool.name, {"tenant": "acme"}))
+
+    assert tool.name == "orders_select_Orders"
+    assert '"shop"."orders"' in session.executed[0][0]
+
+
+def test_a_quoted_mixed_case_table_is_found_by_its_exact_name():
+    schema = {
+        (KEYSPACE, "Orders"): [
+            {"column_name": "tenant", "kind": "partition_key", "position": 0, "type": "text"}
+        ]
+    }
+    session = FakeSession(schema=schema)
+    adapter = CassandraAdapter("orders", _settings(tables=[{"name": "Orders"}]), session=session)
+
+    (tool,) = adapter.discover_tools()
+    asyncio.run(adapter.invoke(tool.name, {"tenant": "acme"}))
+
+    assert '"shop"."Orders"' in session.executed[0][0]
 
 
 def test_settings_reject_a_username_without_a_password_env():

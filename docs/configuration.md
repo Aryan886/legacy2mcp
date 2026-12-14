@@ -292,6 +292,19 @@ The adapter generates no write tools, so `allow_write_operations` has nothing to
 here. A template lives at
 [`examples/cassandra/config.template.yaml`](../examples/cassandra/config.template.yaml).
 
+Bound values arrive as JSON and are converted into the Python objects the driver's
+serializers need before the statement runs: `uuid` and `timeuuid` to `uuid.UUID`,
+`timestamp`, `date` and `time` to `datetime`, `date` and `time`, `blob` to
+base64-decoded bytes, `decimal` to `decimal.Decimal`, and `inet` to a validated address
+string. A value that does not parse is refused with an `AdapterError` that names the
+argument, before any CQL runs.
+
+Keyspace and table names are matched against the catalog case-insensitively, because
+`system_schema` stores unquoted names in lower case: `keyspace: Shop` and
+`name: Orders` find `shop.orders`, and the generated CQL uses the catalog's spelling. A
+name that was created quoted (`CREATE TABLE "Orders" ...`) is a different table from
+`orders`, and only its exact spelling matches it.
+
 ## Point it at your own REST API
 
 There's no WSDL or live database schema to introspect a plain REST/JSON API

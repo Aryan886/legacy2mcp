@@ -19,6 +19,13 @@ Points at a keyspace and exposes one tool per allowlisted table --
     first is the shape that is always valid.
   * Rows are capped by the table's `max_rows`, applied as the statement's
     `LIMIT` and again in the adapter after the rows come back.
+  * Bound values arrive from the model as JSON, so `uuid`, `timeuuid`,
+    `timestamp`, `date`, `time`, `blob`, `decimal` and `inet` arguments are
+    converted into the Python types the driver's serializers expect. A value
+    that does not parse is refused with `AdapterError` before any CQL runs.
+  * `prepare` and `execute` are blocking network calls, so they run on a
+    worker thread through `asyncio.to_thread`; a slow node does not stall
+    every other tool call on the event loop.
 
 Reads only: this adapter generates no write tools, so there is nothing for
 `allow_write_operations` to enable. It is accepted in config for
@@ -31,11 +38,13 @@ legacy2mcp neither requires nor imports it; install it with
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import ipaddress
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -88,6 +97,8 @@ class SelectPlan:
     max_rows: int
     #: (has_min, has_max) -> (cql, parameter names in bind order)
     variants: dict[tuple[bool, bool], tuple[str, tuple[str, ...]]]
+    #: argument name -> CQL type of the column it is bound to
+    bind_types: dict[str, str]
 
 
 def _quote_ident(identifier: str) -> str:
@@ -113,6 +124,107 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(key): _jsonable(item) for key, item in value.items()}
     return str(value)
+
+
+def _to_uuid(value: Any) -> UUID:
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
+def _to_timestamp(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    # `Z` is only accepted from Python 3.11 on, and 3.10 is supported too.
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _to_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value))
+
+
+def _to_time(value: Any) -> time:
+    return value if isinstance(value, time) else time.fromisoformat(str(value))
+
+
+def _to_blob(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return base64.b64decode(str(value), validate=True)
+
+
+def _to_decimal(value: Any) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError(f"{value!r} is not a decimal") from exc
+
+
+def _to_inet(value: Any) -> str:
+    # The driver takes the address as a string; parsing it here turns a
+    # malformed address into an AdapterError instead of a driver TypeError.
+    address = str(value)
+    ipaddress.ip_address(address)
+    return address
+
+
+#: CQL type -> converter, for the types whose JSON form is not the Python
+#: object the driver's serializer wants. Everything else (int, float, text,
+#: boolean) is already the right type once JSON has parsed it.
+_VALUE_CONVERTERS = {
+    "uuid": _to_uuid,
+    "timeuuid": _to_uuid,
+    "timestamp": _to_timestamp,
+    "date": _to_date,
+    "time": _to_time,
+    "blob": _to_blob,
+    "decimal": _to_decimal,
+    "inet": _to_inet,
+}
+
+
+def _coerce_value(cql_type: str, value: Any) -> Any:
+    """Convert one JSON value into the Python object `cql_type` needs.
+
+    `cql_to_jsonschema` describes a `uuid` or a `timestamp` column as a JSON
+    string, but the driver's serializers refuse a string for either
+    (`UUIDType.serialize('3f25...')` raises `TypeError`), so a bound value has
+    to be converted first. Raises `ValueError` when it does not parse.
+
+    Collection and tuple types are bound as they arrive: they cannot be a
+    partition or clustering key, so no generated statement ever binds one, and
+    the driver accepts the JSON list/map shape for them anyway.
+    """
+    if value is None:
+        return None
+    text = (cql_type or "").strip().lower()
+    # `frozen<>` only changes the storage layout, not the value.
+    if text.startswith("frozen<") and text.endswith(">"):
+        return _coerce_value(text[len("frozen<") : -1], value)
+
+    converter = _VALUE_CONVERTERS.get(text)
+    if converter is None:
+        return value
+    try:
+        return converter(value)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{value!r} is not a valid {text} value") from exc
+
+
+def _catalog_name_candidates(name: str) -> list[str]:
+    """The spellings to try for one configured keyspace or table name.
+
+    `system_schema` stores unquoted names in lower case, so `keyspace: Shop`
+    should still find `shop`. The name exactly as configured is tried first,
+    because a table created quoted (`CREATE TABLE "Orders"`) is a different
+    table from `orders` and only its own spelling matches it.
+    """
+    lowered = name.lower()
+    return [name] if lowered == name else [name, lowered]
 
 
 def _build_session(settings: CassandraAdapterSettings) -> Any:
@@ -190,44 +302,60 @@ class CassandraAdapter(BaseAdapter):
 
         session = self._get_session()
         for table in self.settings.tables:
-            columns = self._introspect_columns(session, table)
-            if not columns:
+            resolved = self._resolve_table(session, table)
+            if resolved is None:
                 logger.warning(
-                    "Table '%s' on adapter '%s' introspected to zero columns -- check the "
-                    "keyspace/table names and that the Cassandra role can read system_schema.",
+                    "Table '%s.%s' on adapter '%s' does not exist in the cluster catalog.",
+                    table.keyspace or self.settings.keyspace,
                     table.name,
                     self.adapter_id,
                 )
                 continue
-            plan = self._build_plan(table, columns)
+            keyspace, table_name = resolved
+            columns = self._introspect_columns(session, keyspace, table_name)
+            if not columns:
+                logger.warning(
+                    "Table '%s.%s' on adapter '%s' introspected to zero columns -- check that "
+                    "the Cassandra role can read system_schema.",
+                    keyspace,
+                    table_name,
+                    self.adapter_id,
+                )
+                continue
+            plan = self._build_plan(table, columns, keyspace, table_name)
             self._plans[plan.tool_name] = plan
             tools.append(self._select_tool(plan, columns))
 
         return tools
 
-    def _introspect_columns(self, session: Any, table: CassandraTableSettings) -> list[CassandraColumn]:
-        keyspace = table.keyspace or self.settings.keyspace
-        try:
-            exists = list(session.execute(_TABLE_QUERY, (keyspace, table.name)))
-        except Exception as exc:
-            raise AdapterError(
-                f"Could not read system_schema for {keyspace}.{table.name} on adapter "
-                f"'{self.adapter_id}': {exc}"
-            ) from exc
-        if not exists:
-            logger.warning(
-                "Table '%s.%s' on adapter '%s' does not exist in the cluster catalog.",
-                keyspace,
-                table.name,
-                self.adapter_id,
-            )
-            return []
+    def _resolve_table(self, session: Any, table: CassandraTableSettings) -> tuple[str, str] | None:
+        """Find the configured table in the catalog.
 
+        Returns the `(keyspace, table)` spelling the catalog stores, which is
+        what the generated CQL has to use, or `None` when there is no such
+        table.
+        """
+        keyspace = table.keyspace or self.settings.keyspace
+        for keyspace_name in _catalog_name_candidates(keyspace):
+            for table_name in _catalog_name_candidates(table.name):
+                try:
+                    if list(session.execute(_TABLE_QUERY, (keyspace_name, table_name))):
+                        return keyspace_name, table_name
+                except Exception as exc:
+                    raise AdapterError(
+                        f"Could not read system_schema for {keyspace}.{table.name} on adapter "
+                        f"'{self.adapter_id}': {exc}"
+                    ) from exc
+        return None
+
+    def _introspect_columns(
+        self, session: Any, keyspace: str, table_name: str
+    ) -> list[CassandraColumn]:
         try:
-            rows = list(session.execute(_COLUMNS_QUERY, (keyspace, table.name)))
+            rows = list(session.execute(_COLUMNS_QUERY, (keyspace, table_name)))
         except Exception as exc:
             raise AdapterError(
-                f"Could not introspect columns of {keyspace}.{table.name} on adapter "
+                f"Could not introspect columns of {keyspace}.{table_name} on adapter "
                 f"'{self.adapter_id}': {exc}"
             ) from exc
 
@@ -250,7 +378,13 @@ class CassandraAdapter(BaseAdapter):
             ),
         )
 
-    def _build_plan(self, table: CassandraTableSettings, columns: list[CassandraColumn]) -> SelectPlan:
+    def _build_plan(
+        self,
+        table: CassandraTableSettings,
+        columns: list[CassandraColumn],
+        keyspace: str,
+        table_name: str,
+    ) -> SelectPlan:
         by_name = {column.name: column for column in columns}
         partition_key = tuple(column.name for column in columns if column.is_partition_key)
         if not partition_key:
@@ -270,8 +404,7 @@ class CassandraAdapter(BaseAdapter):
                 f"{', '.join(missing)} were not found in the live schema."
             )
 
-        keyspace = table.keyspace or self.settings.keyspace
-        qualified = f"{_quote_ident(keyspace)}.{_quote_ident(table.name)}"
+        qualified = f"{_quote_ident(keyspace)}.{_quote_ident(table_name)}"
         select_list = ", ".join(_quote_ident(name) for name in returned)
         where = " AND ".join(f"{_quote_ident(name)} = ?" for name in partition_key)
 
@@ -289,15 +422,21 @@ class CassandraAdapter(BaseAdapter):
                 params.append("limit")
                 variants[(has_min, has_max)] = (" AND ".join(clauses) + " LIMIT ?", tuple(params))
 
+        bind_types = {name: by_name[name].cql_type for name in partition_key}
+        if range_column is not None:
+            bind_types[f"{range_column}_min"] = by_name[range_column].cql_type
+            bind_types[f"{range_column}_max"] = by_name[range_column].cql_type
+
         return SelectPlan(
             tool_name=f"{self.adapter_id}_select_{table.name}",
             keyspace=keyspace,
-            table=table.name,
+            table=table_name,
             partition_key=partition_key,
             range_column=range_column,
             returned_columns=tuple(returned),
             max_rows=table.max_rows,
             variants=variants,
+            bind_types=bind_types,
         )
 
     def _select_tool(self, plan: SelectPlan, columns: list[CassandraColumn]) -> ToolDefinition:
@@ -363,16 +502,33 @@ class CassandraAdapter(BaseAdapter):
         has_max = plan.range_column is not None and f"{plan.range_column}_max" in arguments
         cql, param_names = plan.variants[(has_min, has_max)]
 
-        values: list[Any] = []
-        for name in param_names:
-            if name == "limit":
-                requested = arguments.get("limit", plan.max_rows)
-                values.append(min(int(requested), plan.max_rows))
-            else:
-                values.append(arguments[name])
+        values = [self._bind_value(plan, tool_name, name, arguments) for name in param_names]
 
+        # A blocking round trip to the cluster, so it runs off the event loop.
+        rows = await asyncio.to_thread(
+            self._run_prepared, tool_name, (tool_name, has_min, has_max), cql, values
+        )
+        return [self._row_to_dict(row, plan.returned_columns) for row in rows][: plan.max_rows]
+
+    @staticmethod
+    def _bind_value(plan: SelectPlan, tool_name: str, name: str, arguments: dict[str, Any]) -> Any:
+        if name == "limit":
+            requested = arguments.get("limit", plan.max_rows)
+            return min(int(requested), plan.max_rows)
+        try:
+            return _coerce_value(plan.bind_types[name], arguments[name])
+        except ValueError as exc:
+            raise AdapterError(f"Tool '{tool_name}': argument '{name}': {exc}") from exc
+
+    def _run_prepared(
+        self, tool_name: str, key: tuple[str, bool, bool], cql: str, values: list[Any]
+    ) -> list[Any]:
+        """Prepare the statement once per shape, then execute it.
+
+        Runs on a worker thread (`asyncio.to_thread`) because both calls block
+        on the network.
+        """
         session = self._get_session()
-        key = (tool_name, has_min, has_max)
         statement = self._prepared.get(key)
         if statement is None:
             try:
@@ -382,11 +538,9 @@ class CassandraAdapter(BaseAdapter):
             self._prepared[key] = statement
 
         try:
-            rows = session.execute(statement, values)
+            return list(session.execute(statement, values))
         except Exception as exc:
             raise AdapterError(f"Cassandra error on tool '{tool_name}': {exc}") from exc
-
-        return [self._row_to_dict(row, plan.returned_columns) for row in rows][: plan.max_rows]
 
     @staticmethod
     def _row_to_dict(row: Any, columns: tuple[str, ...]) -> dict[str, Any]:
