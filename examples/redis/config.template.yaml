@@ -11,7 +11,8 @@
 #   <id>_delete_<name>  a write: non-string keys, same two flags
 #
 # The {placeholders} in key_pattern are the only arguments a tool accepts, so
-# "user:{id}:profile" can read user:42:profile and nothing else. KEYS, SCAN,
+# "user:{id}:profile" can read user:42:profile and nothing else. A placeholder
+# value must be one segment: [A-Za-z0-9_.@-]+ (no colon). KEYS, SCAN,
 # EVAL, CONFIG and FLUSH* are not implemented by this adapter at all.
 #
 #     pip install "legacy2mcp[redis]"

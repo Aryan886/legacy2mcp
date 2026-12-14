@@ -13,8 +13,10 @@ else is reachable:
 
 The model never supplies a key name. A key's `{placeholders}` become the only
 arguments its tools accept, so `user:{id}:profile` can read `user:42:profile`
-and nothing else. Commands that would escape the allowlist (KEYS, SCAN, EVAL,
-CONFIG, FLUSH*) are not implemented at all.
+and nothing else. Each placeholder value is a single path segment: it must be
+non-empty and match `[A-Za-z0-9_.@-]+`, so a colon cannot move the boundary.
+Commands that would escape the allowlist (KEYS, SCAN, EVAL, CONFIG, FLUSH*) are
+not implemented at all.
 
 The `redis` client is imported lazily, inside `_client()`, so the core install
 and `inspect`/tool listing work without it. Tests inject a fake client.
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
@@ -38,12 +41,30 @@ _READ_OPERATIONS = {
     "set": "SMEMBERS",
 }
 
+# A placeholder fills exactly one path segment. Colons are the separator that
+# gives a pattern its shape, so a value containing one would move the boundary
+# (``user:{id}:profile`` with ``id = "1:admin:token"`` reaches
+# ``user:1:admin:token:profile``), and whitespace or control characters make
+# keys that are painful to audit. Everything else a normal id uses is allowed.
+_PLACEHOLDER_VALUE_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
+_PLACEHOLDER_VALUE_HELP = "letters, digits, '_', '.', '@' or '-' only"
+
 
 def _text(value: Any) -> str:
     """Redis returns bytes; decode without ever raising on odd byte sequences."""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
+
+
+def _truncate_bytes(text: str, limit: int) -> tuple[str, bool]:
+    """Cut ``text`` to at most ``limit`` UTF-8 bytes without splitting a
+    codepoint. The character count is not the byte count: a page of emoji is
+    far larger on the wire than ``len(text)`` suggests."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= limit:
+        return text, False
+    return encoded[:limit].decode("utf-8", errors="ignore"), True
 
 
 class RedisAdapter(BaseAdapter):
@@ -122,7 +143,15 @@ class RedisAdapter(BaseAdapter):
         return tools
 
     def _key_arguments(self, key: RedisKeySettings) -> dict[str, Any]:
-        properties = {name: {"type": "string"} for name in key.placeholders}
+        properties = {
+            name: {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_.@-]+$",
+                "description": f"One key segment: {_PLACEHOLDER_VALUE_HELP}.",
+            }
+            for name in key.placeholders
+        }
         return {
             "type": "object",
             "properties": properties,
@@ -237,8 +266,21 @@ class RedisAdapter(BaseAdapter):
     # -- invocation ---------------------------------------------------------
 
     def _resolve_key(self, key: RedisKeySettings, arguments: dict[str, Any]) -> str:
-        values = {name: arguments.get(name) for name in key.placeholders}
-        missing = [name for name, value in values.items() if value is None]
+        values: dict[str, str] = {}
+        missing: list[str] = []
+        for name in key.placeholders:
+            value = arguments.get(name)
+            if value is None:
+                missing.append(name)
+                continue
+            # The schema advertises this, but an adapter can be invoked outside
+            # a schema-validating client, so the boundary is enforced here too.
+            if not isinstance(value, str) or not _PLACEHOLDER_VALUE_RE.fullmatch(value):
+                raise AdapterError(
+                    f"Invalid value for key placeholder '{name}' on '{key.name}': "
+                    f"{_PLACEHOLDER_VALUE_HELP}."
+                )
+            values[name] = value
         if missing:
             raise AdapterError(
                 f"Missing key placeholder(s) for '{key.name}': {', '.join(missing)}."
@@ -296,12 +338,11 @@ class RedisAdapter(BaseAdapter):
             raw = client.get(redis_key)
             if raw is None:
                 return {"key": redis_key, "found": False, "value": None, "truncated": False}
-            text = _text(raw)
-            cut = len(text) > self.settings.max_value_bytes
+            text, cut = _truncate_bytes(_text(raw), self.settings.max_value_bytes)
             return {
                 "key": redis_key,
                 "found": True,
-                "value": text[: self.settings.max_value_bytes],
+                "value": text,
                 "truncated": cut,
             }
 
@@ -310,13 +351,19 @@ class RedisAdapter(BaseAdapter):
             fields = {_text(name): _text(value) for name, value in raw.items()}
             limit = self._limit(key)
             names = sorted(fields)
-            kept = {name: fields[name] for name in names[:limit]}
+            kept: dict[str, str] = {}
+            cut_value = False
+            for name in names[:limit]:
+                kept[name], cut = _truncate_bytes(
+                    fields[name], self.settings.max_value_bytes
+                )
+                cut_value = cut_value or cut
             return {
                 "key": redis_key,
                 "found": bool(fields),
                 "fields": kept,
                 "count": len(fields),
-                "truncated": len(fields) > limit,
+                "truncated": len(fields) > limit or cut_value,
             }
 
         limit = min(int(arguments.get("limit", self._limit(key))), self._limit(key))

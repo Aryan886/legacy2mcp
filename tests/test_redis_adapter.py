@@ -77,7 +77,14 @@ def test_discovers_read_only_tools_for_every_allowlisted_key():
 
 def test_placeholder_becomes_the_only_argument():
     schema = by_name(make_adapter())["kv_get_profile"].input_schema
-    assert schema["properties"] == {"id": {"type": "string"}}
+    assert schema["properties"] == {
+        "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_.@-]+$",
+            "description": "One key segment: letters, digits, '_', '.', '@' or '-' only.",
+        }
+    }
     assert schema["required"] == ["id"]
     assert schema["additionalProperties"] is False
 
@@ -144,6 +151,33 @@ async def test_reads_a_string_and_reports_a_missing_key():
     assert (await adapter.invoke("kv_get_profile", {"id": "8"}))["found"] is False
 
 
+async def test_a_placeholder_value_cannot_move_the_key_boundary():
+    client = fakeredis.FakeRedis()
+    client.set("user:1:admin:token:profile", "secret")
+    adapter = make_adapter(client=client)
+
+    for bad in ["", "1:admin:token", "1 admin", "1\nadmin", 7]:
+        with pytest.raises(AdapterError, match="Invalid value for key placeholder 'id'"):
+            await adapter.invoke("kv_get_profile", {"id": bad})
+    with pytest.raises(AdapterError, match="Invalid value for key placeholder 'sid'"):
+        await adapter.invoke("kv_get_session", {"sid": "abc:other"})
+
+    # Values a real id uses still pass.
+    client.set("user:user-1.a@b:profile", "ok")
+    assert (await adapter.invoke("kv_get_profile", {"id": "user-1.a@b"}))["value"] == "ok"
+
+
+async def test_string_cap_counts_utf8_bytes_not_characters():
+    client = fakeredis.FakeRedis()
+    client.set("user:7:profile", "é" * 10)  # 20 bytes
+    adapter = make_adapter(make_settings(max_value_bytes=7), client=client)
+
+    result = await adapter.invoke("kv_get_profile", {"id": "7"})
+    assert result["truncated"] is True
+    assert len(result["value"].encode("utf-8")) <= 7
+    assert result["value"] == "é" * 3
+
+
 async def test_reads_a_hash_as_fields():
     client = fakeredis.FakeRedis()
     client.hset("sess:abc", mapping={"user": "7", "role": "admin"})
@@ -151,6 +185,21 @@ async def test_reads_a_hash_as_fields():
     assert result["fields"] == {"role": "admin", "user": "7"}
     assert result["count"] == 2
     assert result["truncated"] is False
+
+
+async def test_caps_each_hash_value_at_max_value_bytes():
+    client = fakeredis.FakeRedis()
+    client.hset(
+        "sess:abc",
+        mapping={"user": "7", "blob": "x" * 40, "utf": "é" * 10},
+    )
+    adapter = make_adapter(make_settings(max_value_bytes=8), client=client)
+
+    result = await adapter.invoke("kv_get_session", {"sid": "abc"})
+    assert result["truncated"] is True
+    assert result["fields"]["blob"] == "x" * 8
+    assert result["fields"]["user"] == "7"
+    assert len(result["fields"]["utf"].encode("utf-8")) <= 8
 
 
 async def test_caps_a_list_and_flags_truncation():

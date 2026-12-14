@@ -415,7 +415,7 @@ adapters:
       allow_write_operations: false
       timeout_seconds: 5
       max_items: 100              # per-read cap for lists and sets
-      max_value_bytes: 65536      # longer strings/hashes are cut and flagged
+      max_value_bytes: 65536      # longer strings and hash values are cut, in UTF-8 bytes
       keys:
         - name: profile
           key_pattern: "user:{id}:profile"
@@ -445,10 +445,13 @@ Each key becomes fixed tools; the model never supplies a key name:
 
 The `{placeholders}` in `key_pattern` are the only arguments a tool accepts
 and the only part of the key the model controls, so `user:{id}:profile` can
-read `user:42:profile` and nothing else. Wildcards in `key_pattern` are
-rejected at load time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
-implemented at all. Reads are bounded. A list or set read returns at most
-`max_items`, and a long value is cut at `max_value_bytes` with
+read `user:42:profile` and nothing else. Each placeholder value must be
+non-empty and match `[A-Za-z0-9_.@-]+`; a colon in a value is rejected because
+it would move the boundary (`id: "1:admin:token"` would reach
+`user:1:admin:token:profile`). Wildcards in `key_pattern` are rejected at load
+time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not implemented at all.
+Reads are bounded. A list or set read returns at most `max_items`, and a long
+string value or each hash value is cut at `max_value_bytes` with
 `truncated: true` in the result.
 
 ## Point it at a GraphQL API
