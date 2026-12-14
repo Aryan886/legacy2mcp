@@ -30,11 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
   remain environment-only, and the core install does not import the driver.
 - **Teradata database dialect** (#90): the database adapter can connect
-  through the optional `teradatasql` driver, introspect tables and columns
-  from the `DBC` views (primary keys from the primary index for now), and
-  bind named query values positionally. Stored procedures are not supported
-  yet. DSNs remain environment-only, and the core install does not import
-  the driver.
+  through the optional `teradatasql` driver, introspect tables, columns and
+  stored procedures from the `DBC` views (primary keys from the primary index
+  for now), and bind named query values positionally. DSNs remain
+  environment-only, and the core install does not import the driver.
 - **Firebird database dialect** (#92): the database adapter can connect
   through the optional `firebird-driver`, introspect user tables, columns,
   primary keys and stored procedures from the `RDB$` catalogs, and bind

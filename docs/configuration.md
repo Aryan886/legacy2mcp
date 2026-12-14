@@ -214,13 +214,14 @@ dialect slice; connecting to those platforms commonly also requires a Db2 Connec
 `dialect: teradata` targets Teradata through the `teradatasql` driver (`pip install
 "legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
 `dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
-Leave `schema` unset to use the session's current `DATABASE`. Tables and columns are read
-from the `DBC.TablesV`, `DBC.ColumnsV` and `DBC.IndicesV` views. For now a column is marked
-as a primary key when it is part of the table's primary index, which on Teradata is not
-always unique. Stored procedures are not supported yet, so `discover --stored-procs` and
-`procedures:` don't apply to it. Use a Teradata user with only `SELECT` on those `DBC`
-views and on the tables the MCP server needs: the adapter is read-only by default, but
-the database grants are what enforce it.
+Leave `schema` unset to use the session's current `DATABASE`. Tables, columns and stored
+procedures are read from the `DBC.TablesV`, `DBC.ColumnsV` and `DBC.IndicesV` views. For
+now a column is marked as a primary key when it is part of the table's primary index, which
+on Teradata is not always unique. `discover --stored-procs` reads Teradata's stored
+procedures and their parameters, while exposing configured `procedures:` for calls remains
+Postgres-only. Use a Teradata user with only `SELECT` on those `DBC` views and on the
+tables the MCP server needs: the adapter is read-only by default, but the database grants
+are what enforce it.
 
 `dialect: firebird` targets Firebird through the optional `firebird-driver` package
 (`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same

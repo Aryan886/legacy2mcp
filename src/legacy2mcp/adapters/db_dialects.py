@@ -523,6 +523,10 @@ _TERADATA_COLUMN_TYPES: dict[str, str] = {
 }
 
 
+def _teradata_type_name(code: str | None) -> str | None:
+    return _TERADATA_COLUMN_TYPES.get(code, code) if code is not None else None
+
+
 class TeradataDialect(DbDialect):
     """Teradata Vantage through the ``teradatasql`` driver. The DSN is the
     driver's JSON connection string."""
@@ -566,7 +570,7 @@ class TeradataDialect(DbDialect):
         return [
             ColumnInfo(
                 name=name,
-                sql_type=_TERADATA_COLUMN_TYPES.get(type_code, type_code),
+                sql_type=_teradata_type_name(type_code),
                 nullable=(nullable == "Y"),
                 has_default=default is not None or id_col_type is not None,
                 primary_key=bool(primary_key),
@@ -575,9 +579,27 @@ class TeradataDialect(DbDialect):
         ]
 
     def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
-        raise NotImplementedError(
-            "Stored-procedure introspection is not supported for Teradata yet."
+        # A procedure's parameters are DBC.ColumnsV rows whose SPParameterType
+        # is I/O/B for IN/OUT/INOUT.
+        sql = (
+            "SELECT TRIM(t.TableName), 'PROCEDURE', TRIM(c.ColumnName), TRIM(c.ColumnType), "
+            "CASE c.SPParameterType WHEN 'I' THEN 'IN' WHEN 'O' THEN 'OUT' "
+            "WHEN 'B' THEN 'INOUT' END "
+            "FROM DBC.TablesV t "
+            "LEFT JOIN DBC.ColumnsV c "
+            "  ON c.DatabaseName = t.DatabaseName AND c.TableName = t.TableName "
+            "  AND c.SPParameterType IN ('I', 'O', 'B') "
+            "WHERE t.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND t.TableKind = 'P' "
+            "ORDER BY t.TableName, c.ColumnId"
         )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        rows = [
+            (name, kind, param, _teradata_type_name(type_code), mode)
+            for name, kind, param, type_code, mode in cur.fetchall()
+        ]
+        return self._group_procedure_rows(rows, kind_of=lambda _: "procedure")
 
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         order: list[str] = []

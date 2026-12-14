@@ -776,9 +776,42 @@ def test_teradata_primary_key_comes_from_the_primary_index_type():
     assert params[0] == TeradataDialect.primary_key_index_type == "P"
 
 
-def test_teradata_stored_procedure_introspection_is_not_supported_yet():
-    with pytest.raises(NotImplementedError, match="not supported for Teradata"):
-        TeradataDialect().introspect_stored_procedures(FakeProcConnection([]), "SALES")
+def test_teradata_groups_procedure_rows_and_defaults_to_the_current_database():
+    rows = [
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_ORDER_ID", "I", "IN"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NEW_TOTAL", "D", "OUT"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NOTE", "CV", "INOUT"),
+        ("PING", "PROCEDURE", None, None, None),
+    ]
+    conn = FakeProcConnection(rows)
+
+    procs = {p.name: p for p in TeradataDialect().introspect_stored_procedures(conn, None)}
+
+    sql, params = conn.cur.calls[0]
+    assert "DBC.TablesV" in sql and "DBC.ColumnsV" in sql
+    assert "TableKind = 'P'" in sql and "SPParameterType" in sql
+    assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
+    assert params == (None,)
+    assert all(p.kind == "procedure" for p in procs.values())
+    assert [(p.name, p.sql_type, p.mode) for p in procs["APPLY_DISCOUNT"].params] == [
+        ("P_ORDER_ID", "INTEGER", "IN"),
+        ("P_NEW_TOTAL", "DECIMAL", "OUT"),
+        ("P_NOTE", "VARCHAR", "INOUT"),
+    ]
+    assert procs["PING"].params == []
+
+
+def test_teradata_procedure_query_binds_the_database_and_trims_padded_names():
+    conn = FakeProcConnection([("PING", "PROCEDURE", "P_X", "JN", "IN")])
+
+    procs = TeradataDialect().introspect_stored_procedures(conn, "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert params == ("SALES",)
+    assert "TRIM(t.TableName)" in sql and "TRIM(c.ColumnName)" in sql
+    assert "TRIM(c.ColumnType)" in sql
+    assert "ORDER BY t.TableName, c.ColumnId" in sql
+    assert procs[0].params[0].sql_type == "JN"
 
 
 def test_teradata_translates_repeated_named_params_to_ordered_positional():
