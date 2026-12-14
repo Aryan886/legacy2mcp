@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   parameters normalized to `{param}`. Dynamic paths and decorators
   from unrelated packages are ignored.
 
+- **`legacy2mcp analyze` reads Kotlin** via `tree-sitter-kotlin`. It detects Spring
+  Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…,
+  `@PreAuthorize`/`@Secured`) routes and `@Scheduled` jobs, resolves typed receiver
+  calls across classes (constructor- and property-injected collaborators, including
+  same-file nested and companion types), and classifies Spring Data JPA,
+  `JdbcTemplate`, raw SQL, Exposed, `RestTemplate`/`WebClient`, `JavaMailSender`,
+  Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
+  the parser cannot fully read is flagged, and entry points it could not reach
+  (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
 - **IBM Db2 LUW database dialect** (#66): the database adapter can connect
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
@@ -161,6 +170,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
+  a generated REST endpoint takes path, query and JSON body inputs only, so
+  a handler input such as `@RequestHeader("X-Api-Key")` failed config
+  validation and stopped `generate`. Such inputs are now left out of the
+  generated endpoint, listed as a TODO comment in the generated config, and
+  the endpoint is marked `needs_review`.
 - **analyze: Flask `add_url_rule()` and `MethodView` routes** (#214): routes
   registered with `app.add_url_rule(rule, view_func=...)` (positional or
   keyword, with Blueprint prefixes and `methods=`) and class-based views via
