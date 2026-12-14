@@ -27,7 +27,7 @@ adapters:
           operations: [select]
           columns: [ID, STATUS, TOTAL, CREATED_AT]
           filterable_columns: [STATUS]
-          max_rows: 200
+          max_rows: 50   # applied after the rows come back; keep it low
 
 security:
   audit:

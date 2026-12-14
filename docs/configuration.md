@@ -215,13 +215,18 @@ dialect slice; connecting to those platforms commonly also requires a Db2 Connec
 "legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
 `dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
 Leave `schema` unset to use the session's current `DATABASE`. Tables, columns and stored
-procedures are read from the `DBC.TablesV`, `DBC.ColumnsV` and `DBC.IndicesV` views. For
-now a column is marked as a primary key when it is part of the table's primary index, which
-on Teradata is not always unique. `discover --stored-procs` reads Teradata's stored
-procedures and their parameters, while exposing configured `procedures:` for calls remains
-Postgres-only. Use a Teradata user with only `SELECT` on those `DBC` views and on the
-tables the MCP server needs: the adapter is read-only by default, but the database grants
-are what enforce it.
+procedures are read from the `DBC.TablesVX`, `DBC.ColumnsVX` and `DBC.IndicesVX` views. Base
+tables include tables with no primary index (NoPI). For now a column is marked as a primary
+key when it is part of the table's primary index, which on Teradata is not always unique.
+`DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
+plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
+procedures and their parameters (external procedures have not been tested against a live
+system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
+needs: the adapter is read-only by default, but the database grants are what enforce it.
+A table's `max_rows` cap is applied after the rows come back from the database, not in the
+query, so on large Teradata tables keep `max_rows` low (the example uses 50) and expose
+`filterable_columns` so callers can narrow what is read.
 
 `dialect: firebird` targets Firebird through the optional `firebird-driver` package
 (`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same

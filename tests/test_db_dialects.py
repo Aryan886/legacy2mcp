@@ -718,7 +718,7 @@ def test_teradata_lists_base_tables_and_uses_the_default_database_by_default():
 
     assert TeradataDialect().list_tables(conn, None) == ["CUSTOMERS", "ORDERS"]
     sql, params = conn.cur.calls[0]
-    assert "DBC.TablesV" in sql and "TableKind = 'T'" in sql
+    assert "DBC.TablesVX" in sql and "TableKind IN ('T', 'O')" in sql  # 'O': NoPI tables
     assert "TRIM(TableName)" in sql
     assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
     assert params == (None,)
@@ -734,6 +734,9 @@ def test_teradata_maps_catalog_rows_to_column_info():
         ("QTY", "I", "Y", None, None, 0),
         ("TOTAL", "D", "N", None, None, 0),
         ("CREATED", "TS", "Y", None, None, 0),
+        ("RATE", "N", "Y", None, None, 0),
+        ("SHIPPED_AT", "SZ", "Y", None, None, 0),
+        ("CUTOFF", "TZ", "Y", None, None, 0),
         ("PAYLOAD", "JN", "Y", None, None, 0),
     ]
     conn = FakeProcConnection(rows)
@@ -741,7 +744,7 @@ def test_teradata_maps_catalog_rows_to_column_info():
     columns = TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
 
     sql, params = conn.cur.calls[0]
-    assert "DBC.ColumnsV" in sql and "DBC.IndicesV" in sql
+    assert "DBC.ColumnsVX" in sql and "DBC.IndicesVX" in sql
     assert "ORDER BY c.ColumnId" in sql
     assert params == ("P", "SALES", "ORDERS")
     assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
@@ -750,8 +753,28 @@ def test_teradata_maps_catalog_rows_to_column_info():
         ("QTY", "INTEGER", True, False, False),
         ("TOTAL", "DECIMAL", False, False, False),
         ("CREATED", "TIMESTAMP", True, False, False),
+        ("RATE", "NUMBER", True, False, False),
+        ("SHIPPED_AT", "TIMESTAMP WITH TIME ZONE", True, False, False),
+        ("CUTOFF", "TIME WITH TIME ZONE", True, False, False),
         ("PAYLOAD", "JN", True, False, False),
     ]
+
+
+def test_teradata_maps_a_padded_type_code_and_a_view_columns_null_type():
+    # ColumnType is CHAR(2), so INTEGER can arrive as "I ". A view's columns
+    # have a NULL ColumnType, which must become "" (an open string schema)
+    # rather than None, which sql_type_to_jsonschema can't take.
+    from legacy2mcp.schema.sql_to_jsonschema import sql_type_to_jsonschema
+
+    conn = FakeProcConnection(
+        [("QTY", "I ", "Y", None, None, 0), ("V_NOTE", None, "Y", None, None, 0)]
+    )
+
+    qty, note = TeradataDialect().introspect_columns(conn, "V_ORDERS", "SALES")
+
+    assert qty.sql_type == "INTEGER"
+    assert note.sql_type == ""
+    assert sql_type_to_jsonschema(note.sql_type) == {"type": "string"}
 
 
 def test_teradata_trims_padded_type_codes_and_names_in_the_catalog_query():
@@ -788,8 +811,8 @@ def test_teradata_groups_procedure_rows_and_defaults_to_the_current_database():
     procs = {p.name: p for p in TeradataDialect().introspect_stored_procedures(conn, None)}
 
     sql, params = conn.cur.calls[0]
-    assert "DBC.TablesV" in sql and "DBC.ColumnsV" in sql
-    assert "TableKind = 'P'" in sql and "SPParameterType" in sql
+    assert "DBC.TablesVX" in sql and "DBC.ColumnsVX" in sql
+    assert "TableKind IN ('P', 'E')" in sql and "SPParameterType" in sql  # 'E': external
     assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
     assert params == (None,)
     assert all(p.kind == "procedure" for p in procs.values())
@@ -826,7 +849,28 @@ def test_teradata_translates_repeated_named_params_to_ordered_positional():
     assert sql == "SELECT id FROM orders WHERE status = ? OR previous_status = ? AND id = ?"
     assert values == ["open", "open", 7]
     assert rows == [{"id": 1, "status": "open"}]
-    assert conn.committed
+
+
+def test_teradata_execute_named_leaves_committing_to_auto_commit():
+    # teradatasql runs with auto-commit on, and its docs say not to call
+    # commit() then.
+    conn = FakeConnection()
+
+    TeradataDialect().execute_named(conn, "SELECT id FROM orders WHERE id = :id", {"id": 7})
+
+    assert not conn.committed
+
+
+def test_teradata_execute_named_returns_no_rows_for_a_statement_without_a_result_set():
+    conn = FakeConnection()
+    conn.cur.description = None
+
+    rows = TeradataDialect().execute_named(
+        conn, "INSERT INTO orders (id, status) VALUES (:id, :status)", {"id": 7, "status": "open"}
+    )
+
+    assert rows == []
+    assert conn.cur.calls[0] == ("INSERT INTO orders (id, status) VALUES (?, ?)", [7, "open"])
 
 
 @pytest.mark.parametrize(("timeout", "expected"), [(7.9, "7"), (0.2, "1")])

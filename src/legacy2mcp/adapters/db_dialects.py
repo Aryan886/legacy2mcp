@@ -505,7 +505,7 @@ class Db2Dialect(DbDialect):
         return rows
 
 
-# DBC.ColumnsV.ColumnType is a short code, not a type name. Map the common
+# DBC.ColumnsVX.ColumnType is a short code, not a type name. Map the common
 # ones to names sql_to_jsonschema matches on; anything else passes through.
 _TERADATA_COLUMN_TYPES: dict[str, str] = {
     "CV": "VARCHAR",
@@ -516,15 +516,21 @@ _TERADATA_COLUMN_TYPES: dict[str, str] = {
     "I8": "BIGINT",
     "I1": "SMALLINT",
     "D": "DECIMAL",
+    "N": "NUMBER",
     "F": "FLOAT",
     "DA": "DATE",
     "AT": "TIME",
+    "TZ": "TIME WITH TIME ZONE",
     "TS": "TIMESTAMP",
+    "SZ": "TIMESTAMP WITH TIME ZONE",
 }
 
 
-def _teradata_type_name(code: str | None) -> str | None:
-    return _TERADATA_COLUMN_TYPES.get(code, code) if code is not None else None
+def _teradata_type_name(code: str | None) -> str:
+    # ColumnType is CHAR(2), so codes come padded ("I "), and it is NULL for
+    # a view's columns; "" falls back to an open string schema.
+    code = (code or "").strip()
+    return _TERADATA_COLUMN_TYPES.get(code, code)
 
 
 class TeradataDialect(DbDialect):
@@ -533,7 +539,7 @@ class TeradataDialect(DbDialect):
 
     name = "teradata"
 
-    # DBC.IndicesV.IndexType for the index whose columns count as the
+    # DBC.IndicesVX.IndexType for the index whose columns count as the
     # primary key: 'P' is the (nonpartitioned) primary index.
     primary_key_index_type = "P"
 
@@ -544,8 +550,9 @@ class TeradataDialect(DbDialect):
 
     def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
         sql = (
-            "SELECT TRIM(TableName) FROM DBC.TablesV "
-            "WHERE DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) AND TableKind = 'T' "
+            "SELECT TRIM(TableName) FROM DBC.TablesVX "
+            "WHERE DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND TableKind IN ('T', 'O') "
             "ORDER BY 1"
         )
         cur = conn.cursor()
@@ -556,11 +563,11 @@ class TeradataDialect(DbDialect):
         sql = (
             "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "
             "CASE WHEN EXISTS ("
-            "  SELECT 1 FROM DBC.IndicesV i "
+            "  SELECT 1 FROM DBC.IndicesVX i "
             "  WHERE i.DatabaseName = c.DatabaseName AND i.TableName = c.TableName "
             "    AND i.ColumnName = c.ColumnName AND i.IndexType = ?"
             ") THEN 1 ELSE 0 END "
-            "FROM DBC.ColumnsV c "
+            "FROM DBC.ColumnsVX c "
             "WHERE c.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
             "  AND c.TableName = ? "
             "ORDER BY c.ColumnId"
@@ -579,18 +586,18 @@ class TeradataDialect(DbDialect):
         ]
 
     def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
-        # A procedure's parameters are DBC.ColumnsV rows whose SPParameterType
-        # is I/O/B for IN/OUT/INOUT.
+        # SQL ('P') and external ('E') procedures. A procedure's parameters are
+        # DBC.ColumnsVX rows whose SPParameterType is I/O/B for IN/OUT/INOUT.
         sql = (
             "SELECT TRIM(t.TableName), 'PROCEDURE', TRIM(c.ColumnName), TRIM(c.ColumnType), "
             "CASE c.SPParameterType WHEN 'I' THEN 'IN' WHEN 'O' THEN 'OUT' "
             "WHEN 'B' THEN 'INOUT' END "
-            "FROM DBC.TablesV t "
-            "LEFT JOIN DBC.ColumnsV c "
+            "FROM DBC.TablesVX t "
+            "LEFT JOIN DBC.ColumnsVX c "
             "  ON c.DatabaseName = t.DatabaseName AND c.TableName = t.TableName "
             "  AND c.SPParameterType IN ('I', 'O', 'B') "
             "WHERE t.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
-            "  AND t.TableKind = 'P' "
+            "  AND t.TableKind IN ('P', 'E') "
             "ORDER BY t.TableName, c.ColumnId"
         )
         cur = conn.cursor()
@@ -612,9 +619,10 @@ class TeradataDialect(DbDialect):
         values = [params[name] for name in order]
         cur = conn.cursor()
         cur.execute(translated, values)
-        rows = self._rows_from_cursor(cur)
-        conn.commit()
-        return rows
+        # No conn.commit(): teradatasql connects with auto-commit on, which
+        # commits each request itself, and its docs say not to call commit()
+        # while auto-commit is on.
+        return self._rows_from_cursor(cur)
 
 
 class FirebirdDialect(DbDialect):
