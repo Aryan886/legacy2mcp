@@ -335,16 +335,28 @@ load -- only what's in the page's static HTML.
    rejected. Verification requires the signature to cover the exact unique
    SOAP Body consumed by Zeep and permits only RSA-SHA256, SHA-256 digests,
    and exclusive canonicalization. This is direct certificate pinning, not
-   X.509 chain or revocation validation, and Zeep does not enforce response
-   Timestamp freshness. The UsernameToken is not signed in this slice.
+   X.509 chain or revocation validation. The signing key and certificate are
+   cryptographically matched while the client is built, so a wrong key
+   password or mismatched pair fails during inspection instead of on the
+   first call. The UsernameToken is not signed in this slice.
 9. **Response verification fails closed by default.** Unsigned, changed, or
    incorrectly signed responses raise a clean adapter error. A service that
    never signs responses needs the explicit
    `verify_response_signature: false` compatibility setting; those responses
    are then not authenticated by WS-Security. Empty HTTP 201/202 responses are
    also rejected while verification is enabled because they carry no
-   signature.
-10. **Signature is not encryption.** Signing authenticates the selected XML
+   signature. An unsigned SOAP Fault is rejected but identified as
+   unauthenticated with its bounded fault reason, rather than being mistaken
+   for an authenticated service response.
+10. **Signed response Timestamps are checked for freshness when present.** A
+    Timestamp must be unique, signed, timezone-aware, and contain one
+    `Created` and one `Expires`. Responses outside that interval are rejected
+    with a 60 second clock skew allowance by default. Body-only signatures
+    remain compatible; `require_response_timestamp: true` makes Timestamp
+    presence mandatory when replay age enforcement is required for every
+    response. If a Timestamp is present, it must be signed even when presence
+    is optional; an unsigned Timestamp next to a signed Body is rejected.
+11. **Signature is not encryption.** Signing authenticates the selected XML
     elements but does not hide the request or response. TLS still supplies
     confidentiality and verifies the HTTPS server identity. PasswordText is
     rejected for plain-HTTP WSDL and service URLs, including redirects that
