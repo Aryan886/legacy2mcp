@@ -1151,7 +1151,7 @@ def main() -> None:
     )
     source_group.add_argument(
         "--db-dialect",
-        choices=["postgres", "mssql", "oracle", "sqlite", "mysql", "db2", "firebird", "sqlanywhere"],
+        choices=["postgres", "mssql", "oracle", "sqlite", "mysql", "db2", "firebird", "sqlanywhere", "teradata"],
         help=(
             "A live database: read its tables and columns from the system catalog and write a "
             "starter `type: db` config, every table select-only with writes off. Needs "

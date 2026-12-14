@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere
+      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -210,6 +210,17 @@ with only the catalog and table `SELECT` privileges the MCP server needs: Db2 ha
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
 dialect slice; connecting to those platforms commonly also requires a Db2 Connect license.
+
+`dialect: teradata` targets Teradata through the `teradatasql` driver (`pip install
+"legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
+`dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
+Leave `schema` unset to use the session's current `DATABASE`. Tables and columns are read
+from the `DBC.TablesV`, `DBC.ColumnsV` and `DBC.IndicesV` views. For now a column is marked
+as a primary key when it is part of the table's primary index, which on Teradata is not
+always unique. Stored procedures are not supported yet, so `discover --stored-procs` and
+`procedures:` don't apply to it. Use a Teradata user with only `SELECT` on those `DBC`
+views and on the tables the MCP server needs: the adapter is read-only by default, but
+the database grants are what enforce it.
 
 `dialect: firebird` targets Firebird through the optional `firebird-driver` package
 (`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same
@@ -534,8 +545,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, or `sqlanywhere` |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, or `sqlanywhere` |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |

@@ -505,6 +505,96 @@ class Db2Dialect(DbDialect):
         return rows
 
 
+# DBC.ColumnsV.ColumnType is a short code, not a type name. Map the common
+# ones to names sql_to_jsonschema matches on; anything else passes through.
+_TERADATA_COLUMN_TYPES: dict[str, str] = {
+    "CV": "VARCHAR",
+    "CF": "CHAR",
+    "CO": "CLOB",
+    "I": "INTEGER",
+    "I2": "SMALLINT",
+    "I8": "BIGINT",
+    "I1": "SMALLINT",
+    "D": "DECIMAL",
+    "F": "FLOAT",
+    "DA": "DATE",
+    "AT": "TIME",
+    "TS": "TIMESTAMP",
+}
+
+
+class TeradataDialect(DbDialect):
+    """Teradata Vantage through the ``teradatasql`` driver. The DSN is the
+    driver's JSON connection string."""
+
+    name = "teradata"
+
+    # DBC.IndicesV.IndexType for the index whose columns count as the
+    # primary key: 'P' is the (nonpartitioned) primary index.
+    primary_key_index_type = "P"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import teradatasql
+
+        return teradatasql.connect(dsn, logon_timeout=str(max(1, int(timeout_seconds))))
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        sql = (
+            "SELECT TRIM(TableName) FROM DBC.TablesV "
+            "WHERE DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) AND TableKind = 'T' "
+            "ORDER BY 1"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        return [r[0] for r in cur.fetchall()]
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        sql = (
+            "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "
+            "CASE WHEN EXISTS ("
+            "  SELECT 1 FROM DBC.IndicesV i "
+            "  WHERE i.DatabaseName = c.DatabaseName AND i.TableName = c.TableName "
+            "    AND i.ColumnName = c.ColumnName AND i.IndexType = ?"
+            ") THEN 1 ELSE 0 END "
+            "FROM DBC.ColumnsV c "
+            "WHERE c.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND c.TableName = ? "
+            "ORDER BY c.ColumnId"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (self.primary_key_index_type, db_schema, table))
+        return [
+            ColumnInfo(
+                name=name,
+                sql_type=_TERADATA_COLUMN_TYPES.get(type_code, type_code),
+                nullable=(nullable == "Y"),
+                has_default=default is not None or id_col_type is not None,
+                primary_key=bool(primary_key),
+            )
+            for name, type_code, nullable, default, id_col_type, primary_key in cur.fetchall()
+        ]
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        raise NotImplementedError(
+            "Stored-procedure introspection is not supported for Teradata yet."
+        )
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        order: list[str] = []
+
+        def _replace(match: re.Match) -> str:
+            order.append(match.group(1))
+            return "?"
+
+        translated = _PARAM_TOKEN.sub(_replace, sql)
+        values = [params[name] for name in order]
+        cur = conn.cursor()
+        cur.execute(translated, values)
+        rows = self._rows_from_cursor(cur)
+        conn.commit()
+        return rows
+
+
 class FirebirdDialect(DbDialect):
     """Firebird through the optional ``firebird-driver`` package."""
 
@@ -1102,6 +1192,7 @@ _DIALECTS: dict[str, type[DbDialect]] = {
     "postgres": PostgresDialect,
     "mssql": SqlServerDialect,
     "db2": Db2Dialect,
+    "teradata": TeradataDialect,
     "firebird": FirebirdDialect,
     "sqlanywhere": SqlAnywhereDialect,
     "oracle": OracleDialect,
