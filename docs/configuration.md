@@ -414,8 +414,8 @@ adapters:
       url_env: REDIS_URL          # redis://user:pass@host:6379/0
       allow_write_operations: false
       timeout_seconds: 5
-      max_items: 100              # per-read cap for lists and sets
-      max_value_bytes: 65536      # longer strings and hash values are cut, in UTF-8 bytes
+      max_items: 100              # per-read cap for lists, sets and hash fields
+      max_value_bytes: 65536      # longer strings, hash values and list/set elements are cut, in UTF-8 bytes
       keys:
         - name: profile
           key_pattern: "user:{id}:profile"

@@ -8,7 +8,7 @@
 #   <id>_set_<name>     a write: only for string keys, and only when
 #                       allow_write_operations is true AND the key has
 #                       writes: true
-#   <id>_delete_<name>  a write: non-string keys, same two flags
+#   <id>_delete_<name>  a write: any key, same two flags
 #
 # The {placeholders} in key_pattern are the only arguments a tool accepts, so
 # "user:{id}:profile" can read user:42:profile and nothing else. A placeholder

@@ -206,6 +206,18 @@ async def test_caps_each_hash_value_at_max_value_bytes():
     assert len(result["fields"]["utf"].encode("utf-8")) <= 8
 
 
+async def test_caps_a_hash_to_the_keys_max_items():
+    client = fakeredis.FakeRedis()
+    client.hset("sess:abc", mapping={f"f{i}": str(i) for i in range(5)})
+    settings = make_settings(
+        keys=[{"name": "session", "key_pattern": "sess:{sid}", "type": "hash", "max_items": 2}]
+    )
+    result = await make_adapter(settings, client=client).invoke("kv_get_session", {"sid": "abc"})
+    assert list(result["fields"]) == ["f0", "f1"]
+    assert result["count"] == 5
+    assert result["truncated"] is True
+
+
 async def test_caps_a_list_and_flags_truncation():
     client = fakeredis.FakeRedis()
     client.rpush("recent:7", "a", "b", "c", "d", "e")

@@ -548,7 +548,7 @@ class RedisKeySettings(BaseModel):
     key_pattern: str = Field(min_length=1)
     type: Literal["string", "hash", "list", "set"] = "string"
     description: str = ""
-    # Upper bound for one list/set read; the adapter's own max_items can only lower it.
+    # Upper bound for one list, set or hash read; the adapter's own max_items can only lower it.
     max_items: int = Field(default=100, ge=1, le=1000)
     # Deleting or overwriting this key is a write, so it needs this flag *and*
     # the adapter's allow_write_operations: true.
@@ -592,9 +592,10 @@ class RedisAdapterSettings(BaseModel):
     # key also needs writes: true.
     allow_write_operations: bool = False
     timeout_seconds: float = Field(default=5.0, gt=0)
-    # Largest list/set read, whatever a key's own max_items says.
+    # Largest list, set or hash read, whatever a key's own max_items says.
     max_items: int = Field(default=100, ge=1, le=1000)
-    # Longest string/hash value returned; anything longer is cut short and flagged.
+    # Longest string, hash value, list element or set member returned; anything
+    # longer is cut at this many UTF-8 bytes and flagged.
     max_value_bytes: int = Field(default=65536, ge=1)
     keys: list[RedisKeySettings] = Field(default_factory=list)
 
