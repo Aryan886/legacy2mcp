@@ -866,6 +866,75 @@ class JavaScriptAnalyzer:
 
             return qualified.rsplit(".", 1)[-1], args
 
+        def parameter_info(method_node):
+            """Extract HTTP input parameters from NestJS parameter decorators."""
+            params_node = method_node.child_by_field_name("parameters")
+            if params_node is None:
+                return []
+
+            locations = {
+                "Param": "path",
+                "Query": "query",
+                "Body": "body",
+            }
+
+            out = []
+
+            for parameter in params_node.named_children:
+                if parameter.type not in (
+                    "required_parameter",
+                    "optional_parameter",
+                ):
+                    continue
+
+                pattern = parameter.child_by_field_name("pattern")
+                if pattern is None:
+                    continue
+
+                annotation = parameter.child_by_field_name("type")
+                type_name = (
+                    _text(annotation).lstrip(":").strip()
+                    if annotation is not None
+                    else None
+                )
+
+                required = (
+                    parameter.type == "required_parameter"
+                    and parameter.child_by_field_name("value") is None
+                )
+
+                for decorator in parameter.named_children:
+                    if decorator.type != "decorator":
+                        continue
+
+                    info = decorator_info(decorator)
+                    if info is None:
+                        continue
+
+                    decorator_name, args = info
+                    location = locations.get(decorator_name)
+
+                    if location is None:
+                        continue
+
+                    # Use the decorator's literal property name when provided.
+                    # Otherwise, fall back to the parameter's identifier.
+                    name = _string_value(args[0]) if args else None
+                    if name is None:
+                        name = _text(pattern)
+
+                    out.append(
+                        Param(
+                            name=name,
+                            type=type_name,
+                            required=required,
+                            location=location,
+                        )
+                    )
+                    break
+
+            return out
+
         for stmt in root.named_children:
             declaration = (
                 stmt.child_by_field_name("declaration")
@@ -976,6 +1045,7 @@ class JavaScriptAnalyzer:
                             name=f"{method} {path}",
                             method=method,
                             path=path,
+                            params=parameter_info(child),
                         )
                     )
                     break

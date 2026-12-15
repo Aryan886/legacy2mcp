@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **NestJS parameter decorators** (#237): the JavaScript/TypeScript
+  analyzer now extracts HTTP parameters declared using `@Param()`,
+  `@Query()`, and `@Body()`, including parameter names, types, and
+  requiredness. Supports aliased and namespace imports.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
@@ -15,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   prefixes and method paths are combined, with Express-style route
   parameters normalized to `{param}`. Dynamic paths and decorators
   from unrelated packages are ignored.
-
 - **`legacy2mcp analyze` reads Kotlin** via `tree-sitter-kotlin`. It detects Spring
   Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…,
   `@PreAuthorize`/`@Secured`) routes and `@Scheduled` jobs, resolves typed receiver
