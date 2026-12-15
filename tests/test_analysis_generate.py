@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import sys
 import textwrap
@@ -84,6 +85,59 @@ def test_structured_and_form_params_become_todos():
     result = build_config(dj, flows=["post-api-appointments-pk-pay"])
     assert {p["name"]: p["location"] for p in _endpoints(result)["pay_appointments_by_pk"]["params"]} == {"pk": "path", "nonce": "body"}
     assert any("form field" in t for t in result.todos)
+
+
+@pytest.mark.parametrize("rel, src", [
+    ("OrderController.java", textwrap.dedent('''
+        package demo;
+
+        import org.springframework.web.bind.annotation.*;
+
+        @RestController
+        @RequestMapping("/api")
+        public class OrderController {
+            @GetMapping("/orders/{id}")
+            public String order(@PathVariable int id, @RequestHeader("X-Api-Key") String apiKey,
+                                @CookieValue("session") String session) {
+                return "ok";
+            }
+        }
+    ''')),
+    ("OrderController.kt", textwrap.dedent('''
+        package demo
+
+        import org.springframework.web.bind.annotation.*
+
+        @RestController
+        @RequestMapping("/api")
+        class OrderController {
+            @GetMapping("/orders/{id}")
+            fun order(@PathVariable id: Int, @RequestHeader("X-Api-Key") apiKey: String,
+                      @CookieValue("session") session: String): String {
+                return id.toString()
+            }
+        }
+    ''')),
+], ids=["java", "kotlin"])
+def test_header_and_cookie_params_are_left_out_with_todo(rel, src, tmp_path):
+    # The REST adapter sends path, query and body inputs only, so a header or
+    # cookie input must not reach the endpoint's params (it failed config
+    # validation before); it becomes a TODO and marks the endpoint for review.
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / rel).write_text(src)
+    analysis = run_analysis(tmp_path)
+    result = build_config(analysis, base_url="http://localhost:5000")
+    Legacy2McpConfig.model_validate(result.config)
+    endpoints = result.config["adapters"][0]["config"]["endpoints"]
+    assert len(endpoints) == 1
+    assert endpoints[0]["params"] == [{"name": "id", "location": "path", "type": "integer", "required": True}]
+    assert endpoints[0]["needs_review"] is True
+    tool = next(t for t in analysis.tools if t.include)
+    assert tool.notes == []  # needs_review must come from the dropped inputs alone
+    todos = [t for t in result.todos if " is sent as an HTTP " in t]
+    assert all(t.startswith(f"{tool.name}: ") for t in todos)
+    assert sorted(re.findall(r"'([^']+)' is sent as an HTTP (\w+)", " ".join(todos))) == [
+        ("X-Api-Key", "header"), ("session", "cookie")]
 
 
 # ---------------------------------------------------------------- end to end

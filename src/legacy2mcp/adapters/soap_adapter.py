@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -239,7 +240,7 @@ class SoapAdapter(BaseAdapter):
             from zeep.utils import detect_soap_env
             from zeep.wsse import utils
             from zeep.wsse.signature import (
-                Signature,
+                MemorySignature,
                 _make_verify_key,
                 _verify_envelope_with_key,
             )
@@ -251,19 +252,111 @@ class SoapAdapter(BaseAdapter):
             ) from exc
 
         key_path, cert_path, key_password, response_cert_path = settings.resolve()
+        try:
+            key_data = Path(key_path).read_bytes()
+            cert_data = Path(cert_path).read_bytes()
+        except OSError as exc:  # file existence was checked during resolve()
+            raise AdapterError(
+                "Could not read the SOAP WS-Security signing material."
+            ) from exc
+
         response_cert_data: bytes | None = None
-        if response_cert_path is not None:
-            try:
+        try:
+            if response_cert_path is not None:
                 response_cert_data = Path(response_cert_path).read_bytes()
-            except OSError as exc:  # file existence was checked during resolve()
-                raise AdapterError(
-                    "Could not read the SOAP WS-Security service response certificate."
-                ) from exc
+                _make_verify_key(response_cert_data)
+        except Exception as exc:
+            raise AdapterError(
+                "Could not load the SOAP WS-Security service response certificate."
+            ) from exc
+
+        effective_key_password = key_password or ""
+        try:
+            signing_key = xmlsec.Key.from_memory(
+                key_data,
+                xmlsec.KeyFormat.PEM,
+                effective_key_password,
+            )
+            signing_key.load_cert_from_memory(cert_data, xmlsec.KeyFormat.PEM)
+            signing_context = xmlsec.SignatureContext()
+            signing_context.key = signing_key
+            challenge = b"legacy2mcp SOAP signing material check"
+            challenge_signature = signing_context.sign_binary(
+                challenge,
+                xmlsec.Transform.RSA_SHA256,
+            )
+            verification_context = xmlsec.SignatureContext()
+            verification_context.key = xmlsec.Key.from_memory(
+                cert_data,
+                xmlsec.KeyFormat.CERT_PEM,
+                None,
+            )
+            verification_context.verify_binary(
+                challenge,
+                xmlsec.Transform.RSA_SHA256,
+                challenge_signature,
+            )
+        except Exception as exc:
+            raise AdapterError(
+                "Could not load the SOAP WS-Security signing material. Check the "
+                "signing key password and that the signing key matches its certificate."
+            ) from exc
 
         verify_response = settings.verify_response_signature
         timestamp_ttl = settings.timestamp_ttl_seconds
+        require_response_timestamp = settings.require_response_timestamp
+        response_clock_skew = dt.timedelta(
+            seconds=settings.response_timestamp_clock_skew_seconds
+        )
 
-        class ServiceVerifyingSignature(Signature):
+        def unsigned_fault_message(envelope: Any) -> str | None:
+            try:
+                if envelope.findall(f".//{{{ns.DS}}}Signature"):
+                    return None
+                soap_env = detect_soap_env(envelope)
+                if soap_env not in {ns.SOAP_ENV_11, ns.SOAP_ENV_12}:
+                    return None
+                if envelope.tag != f"{{{soap_env}}}Envelope":
+                    return None
+                bodies = envelope.findall(f"{{{soap_env}}}Body")
+                if len(bodies) != 1:
+                    return None
+                faults = bodies[0].findall(f"{{{soap_env}}}Fault")
+                if len(faults) != 1:
+                    return None
+                fault = faults[0]
+                if soap_env == ns.SOAP_ENV_12:
+                    reason_nodes = fault.findall(
+                        f"./{{{soap_env}}}Reason/{{{soap_env}}}Text"
+                    )
+                else:
+                    reason_nodes = fault.findall("./faultstring")
+                reasons = [
+                    " ".join(" ".join(node.itertext()).split())
+                    for node in reason_nodes
+                ]
+                reason = " ".join(item for item in reasons if item)
+                return reason[:500] or "no fault reason supplied"
+            except Exception:
+                return None
+
+        def parse_timestamp(value: str | None) -> dt.datetime:
+            if not value:
+                raise ValueError("response Timestamp value is missing")
+            normalized = re.sub(
+                r"\.(\d+)(?=Z$|[+-]\d{2}:\d{2}$)",
+                lambda match: "." + match.group(1)[:6].ljust(6, "0"),
+                value,
+            )
+            normalized = (
+                normalized[:-1] + "+00:00" if normalized.endswith("Z") else normalized
+            )
+            parsed = dt.datetime.fromisoformat(normalized)
+            if parsed.tzinfo is None:
+                raise ValueError("response Timestamp must include a timezone")
+            return parsed.astimezone(dt.timezone.utc)
+
+        class ServiceVerifyingSignature(MemorySignature):
             def apply(self, envelope: Any, headers: Any) -> tuple[Any, Any]:
                 try:
                     security = utils.get_security_header(envelope)
@@ -312,6 +405,27 @@ class SoapAdapter(BaseAdapter):
                         raise ValueError("SOAP response must have one Security signature")
                     signature = signatures[0]
 
+                    timestamp: Any | None = None
+                    timestamp_created: dt.datetime | None = None
+                    timestamp_expires: dt.datetime | None = None
+                    timestamps = security_headers[0].findall(
+                        f"{{{ns.WSU}}}Timestamp"
+                    )
+                    if len(timestamps) > 1:
+                        raise ValueError("SOAP response has multiple Timestamps")
+                    if not timestamps and require_response_timestamp:
+                        raise ValueError("SOAP response must have a signed Timestamp")
+                    if timestamps:
+                        timestamp = timestamps[0]
+                        created_nodes = timestamp.findall(f"{{{ns.WSU}}}Created")
+                        expires_nodes = timestamp.findall(f"{{{ns.WSU}}}Expires")
+                        if len(created_nodes) != 1 or len(expires_nodes) != 1:
+                            raise ValueError(
+                                "SOAP response Timestamp needs Created and Expires"
+                            )
+                        timestamp_created = parse_timestamp(created_nodes[0].text)
+                        timestamp_expires = parse_timestamp(expires_nodes[0].text)
+
                     canonicalization_method = signature.find(
                         f"./{{{ns.DS}}}SignedInfo/{{{ns.DS}}}CanonicalizationMethod"
                     )
@@ -342,6 +456,7 @@ class SoapAdapter(BaseAdapter):
                     ):
                         raise ValueError("invalid or duplicate signature references")
 
+                    resolved_reference_elements: list[Any] = []
                     for reference in references:
                         reference_id = reference.get("URI")[1:]
                         matching_references = envelope.xpath(
@@ -351,6 +466,7 @@ class SoapAdapter(BaseAdapter):
                         )
                         if len(matching_references) != 1:
                             raise ValueError("signature reference ID is not unique")
+                        resolved_reference_elements.append(matching_references[0])
                         digest_method = reference.find(f"./{{{ns.DS}}}DigestMethod")
                         if (
                             digest_method is None
@@ -368,6 +484,17 @@ class SoapAdapter(BaseAdapter):
                         ):
                             raise ValueError("unsupported response reference transform")
 
+                    referenced_timestamps = [
+                        element
+                        for element in resolved_reference_elements
+                        if element.tag == f"{{{ns.WSU}}}Timestamp"
+                    ]
+                    if any(element is not timestamp for element in referenced_timestamps):
+                        raise ValueError(
+                            "a signed response Timestamp must be a direct child of "
+                            "the Security header"
+                        )
+
                     body_id = body.get(f"{{{ns.WSU}}}Id")
                     if not body_id or f"#{body_id}" not in reference_uris:
                         raise ValueError("response signature does not cover the SOAP Body")
@@ -379,17 +506,53 @@ class SoapAdapter(BaseAdapter):
                     if len(matching_ids) != 1 or matching_ids[0] is not body:
                         raise ValueError("SOAP Body signature reference is ambiguous")
 
+                    if timestamp is not None:
+                        timestamp_id = timestamp.get(f"{{{ns.WSU}}}Id")
+                        if (
+                            not timestamp_id
+                            or f"#{timestamp_id}" not in reference_uris
+                        ):
+                            raise ValueError(
+                                "response signature does not cover the Timestamp"
+                            )
+                        matching_timestamps = envelope.xpath(
+                            "//*[@wsu:Id=$value]",
+                            namespaces={"wsu": ns.WSU},
+                            value=timestamp_id,
+                        )
+                        if (
+                            len(matching_timestamps) != 1
+                            or matching_timestamps[0] is not timestamp
+                        ):
+                            raise ValueError(
+                                "SOAP Timestamp signature reference is ambiguous"
+                            )
+
                     key = _make_verify_key(response_cert_data)
                     _verify_envelope_with_key(envelope, key)
+                    if timestamp_created is not None and timestamp_expires is not None:
+                        now = dt.datetime.now(dt.timezone.utc)
+                        if timestamp_expires < timestamp_created:
+                            raise ValueError("response Timestamp expires before creation")
+                        if now < timestamp_created - response_clock_skew:
+                            raise ValueError("response Timestamp is not valid yet")
+                        if now > timestamp_expires + response_clock_skew:
+                            raise ValueError("response Timestamp has expired")
                 except Exception as exc:
+                    fault_message = unsigned_fault_message(envelope)
+                    if fault_message is not None:
+                        raise AdapterError(
+                            "The service returned an unsigned SOAP Fault "
+                            f"(unauthenticated): {fault_message}"
+                        ) from exc
                     raise AdapterError("SOAP response signature verification failed.") from exc
                 return envelope
 
         try:
             return ServiceVerifyingSignature(
-                key_path,
-                cert_path,
-                password=key_password,
+                key_data,
+                cert_data,
+                password=effective_key_password,
                 signature_method=xmlsec.Transform.RSA_SHA256,
                 digest_method=xmlsec.Transform.SHA256,
             )

@@ -69,6 +69,10 @@ adapters:
           # service certificate, not our client signing certificate.
           response_cert_env: "SERVICE_WSSE_SERVICE_CERT"
           timestamp_ttl_seconds: 300
+          # Any service Timestamp is required to be signed and current.
+          # Set true to reject signed responses that omit a Timestamp.
+          require_response_timestamp: false
+          response_timestamp_clock_skew_seconds: 60
 
       # Safe by default: operations whose names look like writes
       # (Create*, Update*, Delete*, Cancel*, Submit*, Pay*, ...) are

@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   parameters normalized to `{param}`. Dynamic paths and decorators
   from unrelated packages are ignored.
 
+- **`legacy2mcp analyze` reads Kotlin** via `tree-sitter-kotlin`. It detects Spring
+  Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…,
+  `@PreAuthorize`/`@Secured`) routes and `@Scheduled` jobs, resolves typed receiver
+  calls across classes (constructor- and property-injected collaborators, including
+  same-file nested and companion types), and classifies Spring Data JPA,
+  `JdbcTemplate`, raw SQL, Exposed, `RestTemplate`/`WebClient`, `JavaMailSender`,
+  Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
+  the parser cannot fully read is flagged, and entry points it could not reach
+  (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
 - **IBM Db2 LUW database dialect** (#66): the database adapter can connect
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
@@ -32,11 +41,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   to ordered `?` binds. The `sqlanydb` driver is lazy and optional; install it
   with `pip install "legacy2mcp[db-sqlanywhere]"`. `init --db-dialect
   sqlanywhere` remains select-only with writes off.
+- **Progress OpenEdge dialect for the DB adapter** (#95): a new
+  `dialect: openedge` connects to Progress OpenEdge SQL92 databases over
+  ODBC (`pip install "legacy2mcp[db-openedge]"` with the Progress DataDirect
+  OpenEdge ODBC driver installed separately). Metadata is read from
+  `SYSPROGRESS.SYSTABLES` and `SYSPROGRESS.SYSCOLUMNS` (default owner
+  `PUB`), double-quote identifier quoting handles hyphenated names such as
+  `cust-num`, `:param` placeholders are rewritten positionally for `pyodbc`,
+  `recid`/`logical` types map cleanly, and `discover --stored-procs`
+  isn't supported. Tests run offline with a mocked `pyodbc` connection.
 - **SOAP WS-Security XML Signature** (#127): the SOAP adapter can sign each
   request Body and Timestamp with RSA-SHA256/SHA-256 and verify responses
   against a separate service certificate. Signing material is referenced only
   through environment variables, `xmlsec` is a lazy optional extra, and
-  PasswordText now refuses plain-HTTP WSDL and service URLs.
+  PasswordText now refuses plain-HTTP WSDL and service URLs. Signing material
+  is validated before discovery, signed response Timestamps are checked for
+  freshness across common fractional-second formats, and unsigned SOAP Faults
+  are clearly reported as unauthenticated. A present but unsigned Timestamp is
+  rejected even when Timestamp presence is optional.
 - **SOAP mutual TLS and WS-Security UsernameToken** (#127): the existing
   `soap` adapter can use environment-named client certificate, unencrypted
   private-key, and CA-bundle paths on the same Requests session that fetches
@@ -157,6 +179,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
+  a generated REST endpoint takes path, query and JSON body inputs only, so
+  a handler input such as `@RequestHeader("X-Api-Key")` failed config
+  validation and stopped `generate`. Such inputs are now left out of the
+  generated endpoint, listed as a TODO comment in the generated config, and
+  the endpoint is marked `needs_review`.
 - **Oracle table tools against a real Oracle**: the catalog lookup for a
   table's columns bound a variable named `:table`, which Oracle rejects
   (ORA-01745), so `init --db-dialect oracle` and a server with an Oracle
@@ -171,6 +199,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **analyze: template-string SQL in Python `execute()`** (#208): SQL written
   as an f-string or `.format()` call is now classified as a read or write
   like a plain string, instead of `db unknown`.
+- **OpenAPI discovery keeps a nullable enum**: a parameter or body field
+  whose `enum` lists `null` next to its values (OpenAPI 3.0
+  `nullable: true`, or 3.1 `type: [string, "null"]`) lost the whole enum,
+  so the generated tool accepted any value. The `null` entry is now left
+  out and the other values are kept.
 - **OpenAPI discovery resolves a `$ref` request body**: a `requestBody`
   given as `$ref: '#/components/requestBodies/Order'` has no `content` of
   its own, so the operation came out with no body fields and the generated

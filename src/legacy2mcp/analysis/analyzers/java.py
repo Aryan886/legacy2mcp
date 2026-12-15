@@ -23,8 +23,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from legacy2mcp.analysis.analyzers import jvm
 from legacy2mcp.analysis.analyzers.base import FileResult
-from legacy2mcp.analysis.analyzers.common import sql_effect
 from legacy2mcp.analysis.model import Class, EntryPoint, Function, Module, Param, SideEffect
 from legacy2mcp.analysis.walk import SourceFile
 
@@ -77,54 +77,6 @@ _PARAM_LOCATIONS = {
 
 _SPRING_AUTH_ANNOTATIONS = {
     "PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed",
-}
-
-_DB_TYPES = {
-    "JdbcTemplate", "NamedParameterJdbcTemplate", "EntityManager",
-    "Connection", "Statement", "PreparedStatement", "CallableStatement",
-    "DataSource", "MongoTemplate", "Session",
-}
-_DB_READ_METHODS = {
-    "query", "queryForObject", "queryForList", "queryForRowSet", "queryForMap",
-    "find", "findById", "findAll", "findOne", "findAllById", "count", "existsById",
-    "createQuery", "createNativeQuery", "getById", "getBy", "getOne", "executeQuery",
-}
-_DB_WRITE_METHODS = {
-    "update", "batchUpdate", "execute", "save", "saveAll", "saveAndFlush",
-    "delete", "deleteById", "deleteAll", "deleteAllById", "remove", "persist",
-    "merge", "flush", "executeUpdate",
-}
-
-_HTTP_CLIENT_TYPES = {
-    "RestTemplate", "AsyncRestTemplate", "RestClient", "WebClient",
-    "HttpClient", "HttpURLConnection", "HttpsURLConnection",
-    "OkHttpClient", "CloseableHttpClient",
-}
-
-_EMAIL_TYPES = {
-    "JavaMailSender", "JavaMailSenderImpl", "MailSender",
-    "MimeMessageHelper", "SimpleMailMessage", "SendGrid",
-    "SesClient", "AmazonSimpleEmailService",
-}
-
-_QUEUE_TYPES = {
-    "KafkaTemplate", "JmsTemplate", "RabbitTemplate",
-    "AmqpTemplate", "SqsTemplate", "MessageProducer",
-}
-
-_PAYMENT_FQN_PREFIXES = (
-    "com.stripe.", "com.paypal.", "com.braintreegateway.",
-    "com.squareup.", "com.razorpay.", "com.adyen.",
-)
-_PAYMENT_STATIC_CLASSES = {"Stripe", "PayPal", "BraintreeGateway"}
-
-_AUTH_TYPES = {
-    "PasswordEncoder", "BCryptPasswordEncoder",
-    "Argon2PasswordEncoder", "PBKDF2PasswordEncoder",
-}
-
-_FILE_TYPES = {
-    "Files", "FileOutputStream", "FileWriter", "BufferedWriter", "PrintWriter",
 }
 
 
@@ -972,147 +924,13 @@ class JavaAnalyzer:
         if args_node is not None and args_node.named_children:
             first_arg = _string_value(args_node.named_children[0])
 
-        # 1. SQL / Database queries
-        if first_arg:
-            parsed_sql = sql_effect(first_arg)
-            if parsed_sql is not None:
-                op, detail, verb = parsed_sql
-                return SideEffect(
-                    kind="db",
-                    op=op,
-                    call=display_call,
-                    line=line,
-                    detail=detail,
-                    verb=verb,
-                )
-
-        is_http_session = receiver_type in ("HttpSession", "Session") and "servlet" in receiver_fqn
-        is_db_type = (
-            not is_http_session
-            and (
-                receiver_type in _DB_TYPES
-                or receiver_type.endswith(("Repository", "Repo", "Dao", "Mapper"))
-            )
+        return jvm.classify(
+            method_name=method_name,
+            obj_text=obj_text,
+            receiver_type=receiver_type,
+            receiver_fqn=receiver_fqn,
+            display_call=display_call,
+            line=line,
+            first_arg=first_arg,
+            wildcard_imports=wildcard_imports,
         )
-        if is_db_type:
-            if method_name in _DB_READ_METHODS or method_name.startswith(("find", "get", "count")):
-                return SideEffect(
-                    kind="db",
-                    op="read",
-                    call=display_call,
-                    line=line,
-                    detail=receiver_type or obj_text,
-                    verb=method_name,
-                )
-            if method_name in _DB_WRITE_METHODS or method_name.startswith(("save", "update", "delete", "remove", "insert")):
-                return SideEffect(
-                    kind="db",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    detail=receiver_type or obj_text,
-                    verb=method_name,
-                )
-
-        # 2. Outbound HTTP calls (strictly by HTTP client type)
-        if receiver_type in _HTTP_CLIENT_TYPES:
-            if method_name in ("getForObject", "getForEntity", "get"):
-                return SideEffect(
-                    kind="http_out",
-                    op="read",
-                    call=display_call,
-                    line=line,
-                    detail=first_arg or "",
-                    verb="GET",
-                )
-            if method_name in ("postForObject", "postForEntity", "post", "put", "delete", "patchForObject"):
-                verb = method_name.replace("ForObject", "").replace("ForEntity", "").upper()
-                return SideEffect(
-                    kind="http_out",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    detail=first_arg or "",
-                    verb=verb,
-                )
-            if method_name in ("exchange", "send"):
-                return SideEffect(
-                    kind="http_out",
-                    op="unknown",
-                    call=display_call,
-                    line=line,
-                    detail=first_arg or "",
-                    verb=method_name,
-                )
-
-        # 3. Email (by mail sender type or Transport.send)
-        if receiver_type in _EMAIL_TYPES or (obj_text == "Transport" and method_name == "send"):
-            if method_name in ("send", "sendMail", "sendEmail"):
-                return SideEffect(
-                    kind="email",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    verb="send",
-                )
-
-        # 4. Payment (strictly by payment SDK FQN / wildcard / static class)
-        is_payment_sdk = (
-            receiver_fqn.startswith(_PAYMENT_FQN_PREFIXES)
-            or obj_text in _PAYMENT_STATIC_CLASSES
-            or (
-                obj_text in ("Charge", "PaymentIntent", "Refund", "Payment")
-                and any(w.startswith(p.rstrip(".")) for w in wildcard_imports for p in _PAYMENT_FQN_PREFIXES)
-            )
-        )
-        if is_payment_sdk:
-            if method_name in ("create", "refund", "capture", "authorize", "execute"):
-                return SideEffect(
-                    kind="payment",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    detail=receiver_type or obj_text,
-                    verb=method_name,
-                )
-            if method_name in ("retrieve", "get", "list", "search"):
-                return SideEffect(
-                    kind="payment",
-                    op="read",
-                    call=display_call,
-                    line=line,
-                    detail=receiver_type or obj_text,
-                    verb=method_name,
-                )
-
-        # 5. Message Queues (JMS, Kafka, RabbitMQ)
-        if receiver_type in _QUEUE_TYPES:
-            if method_name in ("send", "convertAndSend", "publish"):
-                return SideEffect(
-                    kind="queue",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    detail=first_arg or receiver_type or obj_text,
-                    verb=method_name,
-                )
-
-        # 6. File writes
-        if obj_text == "Files" or receiver_type in _FILE_TYPES:
-            if method_name in ("write", "delete", "deleteIfExists", "copy", "move", "createFile", "createDirectory"):
-                return SideEffect(
-                    kind="file",
-                    op="write",
-                    call=display_call,
-                    line=line,
-                    verb=method_name,
-                )
-
-        # 7. Auth writes/reads
-        if receiver_type in _AUTH_TYPES or obj_text == "SecurityContextHolder":
-            if method_name in ("encode", "hash", "setAuthentication"):
-                return SideEffect(kind="auth", op="write", call=display_call, line=line, verb=method_name)
-            if method_name in ("matches", "verify"):
-                return SideEffect(kind="auth", op="read", call=display_call, line=line, verb=method_name)
-
-        return None
