@@ -29,6 +29,7 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "bigint": ("integer", None),
     "tinyint": ("integer", None),
     "mediumint": ("integer", None),
+    "recid": ("integer", None),
     # fixed/floating point
     "numeric": ("number", None),
     "decimal": ("number", None),
@@ -57,6 +58,7 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "boolean": ("boolean", None),
     "bool": ("boolean", None),
     "bit": ("boolean", None),
+    "logical": ("boolean", None),
     # dates / times
     "date": ("string", "date"),
     "time": ("string", "time"),

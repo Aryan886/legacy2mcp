@@ -41,6 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   to ordered `?` binds. The `sqlanydb` driver is lazy and optional; install it
   with `pip install "legacy2mcp[db-sqlanywhere]"`. `init --db-dialect
   sqlanywhere` remains select-only with writes off.
+- **Progress OpenEdge dialect for the DB adapter** (#95): a new
+  `dialect: openedge` connects to Progress OpenEdge SQL92 databases over
+  ODBC (`pip install "legacy2mcp[db-openedge]"` with the Progress DataDirect
+  OpenEdge ODBC driver installed separately). Metadata is read from
+  `SYSPROGRESS.SYSTABLES` and `SYSPROGRESS.SYSCOLUMNS` (default owner
+  `PUB`), double-quote identifier quoting handles hyphenated names such as
+  `cust-num`, `:param` placeholders are rewritten positionally for `pyodbc`,
+  `recid`/`logical` types map cleanly, and `discover --stored-procs`
+  isn't supported. Tests run offline with a mocked `pyodbc` connection.
 - **SOAP WS-Security XML Signature** (#127): the SOAP adapter can sign each
   request Body and Timestamp with RSA-SHA256/SHA-256 and verify responses
   against a separate service certificate. Signing material is referenced only

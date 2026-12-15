@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere
+      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -231,6 +231,19 @@ column, primary-key, procedure, and function metadata comes from the `SYS`
 catalog; result, SQLSTATE, SQLCODE, and function-return pseudo-parameters are
 not exposed as routine inputs. A SQL Anywhere client installation providing
 the native DBCAPI library is required in addition to the Python package.
+
+`dialect: openedge` connects to Progress OpenEdge SQL92 databases over ODBC via
+`pyodbc` (`pip install "legacy2mcp[db-openedge]"`). The **Progress DataDirect
+OpenEdge ODBC driver must be installed separately** on the host. Set `dsn_env`
+to an ODBC connection string, for example:
+`Driver={Progress OpenEdge 12.8 Driver};Host=db.example.com;Port=2055;Database=sports2000;UID=sysprogress;PWD=secret`.
+A table's `schema` defaults to `PUB` (the standard OpenEdge ABL owner), identifiers
+use double quotes so hyphenated names such as `cust-num` work cleanly, and
+`discover --stored-procs` (and `procedures:`) isn't supported. Note one common
+OpenEdge SQL92 gotcha: ABL `CHARACTER` fields can store strings longer than
+their defined SQL width, and if a row exceeds that limit the OpenEdge SQL engine
+fails the whole `SELECT`. If you hit SQL-width errors against a live database,
+run Progress's `dbtool` utility to scan and widen column SQL widths first.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -534,8 +547,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, or `sqlanywhere` |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
