@@ -32,6 +32,7 @@ class FileResult:
     entry_points: list[EntryPoint] = field(default_factory=list)
     mounts: list[Mount] = field(default_factory=list)
     frameworks: set[str] = field(default_factory=set)
+    nestjs_global_prefixes: list[str] = field(default_factory=list)
 
 
 class Analyzer(Protocol):

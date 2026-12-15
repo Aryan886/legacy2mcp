@@ -217,6 +217,98 @@ def test_fastapi_include_router_prefix(tmp_path):
     assert paths == ["GET /api/users", "GET /health", "GET /v1/invoices/{invoice_id}", "GET /v2/ping"]
 
 
+def test_nestjs_global_prefix_applies_across_files(tmp_path):
+    _write(tmp_path, {
+        "src/main.ts": """
+            import { NestFactory } from "@nestjs/core";
+            import { AppModule } from "./app.module";
+
+            async function bootstrap() {
+                const app = await NestFactory.create(AppModule);
+                app.setGlobalPrefix("api");
+            }
+        """,
+        "src/app.module.ts": """
+            export class AppModule {}
+        """,
+        "src/orders.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+
+            @Controller("orders")
+            export class OrdersController {
+                @Get()
+                findAll() {
+                    return [];
+                }
+            }
+        """,
+    })
+
+    paths = sorted(
+        ep.name for ep in run_analysis(tmp_path).entry_points
+    )
+
+    assert paths == ["GET /api/orders"]
+
+def test_nestjs_global_prefix_does_not_duplicate_existing_prefix(tmp_path):
+    _write(tmp_path, {
+        "src/main.ts": """
+            import { NestFactory } from "@nestjs/core";
+
+            async function bootstrap() {
+                const app = await NestFactory.create(AppModule);
+                app.setGlobalPrefix("api");
+            }
+        """,
+        "src/orders.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+
+            @Controller("api/orders")
+            export class OrdersController {
+                @Get()
+                findAll() {
+                    return [];
+                }
+            }
+        """,
+    })
+
+    paths = sorted(
+        ep.name for ep in run_analysis(tmp_path).entry_points
+    )
+
+    assert paths == ["GET /api/orders"]
+
+
+def test_nestjs_global_prefix_applies_to_root_route(tmp_path):
+    _write(tmp_path, {
+        "src/main.ts": """
+            import { NestFactory } from "@nestjs/core";
+
+            async function bootstrap() {
+                const app = await NestFactory.create(AppModule);
+                app.setGlobalPrefix("api");
+            }
+        """,
+        "src/health.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+
+            @Controller()
+            export class HealthController {
+                @Get()
+                health() {
+                    return { status: "ok" };
+                }
+            }
+        """,
+    })
+
+    paths = sorted(
+        ep.name for ep in run_analysis(tmp_path).entry_points
+    )
+
+    assert paths == ["GET /api"]
+
 def test_fastapi_nested_include_router_prefix(tmp_path):
     _write(tmp_path, {
         "users.py": """

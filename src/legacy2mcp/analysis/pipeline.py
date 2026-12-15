@@ -67,6 +67,14 @@ def run_analysis(
     mounts = [m for r in results for m in r.mounts]
     entry_points = [e for r in results for e in r.entry_points]
     entry_points = _apply_mounts(entry_points, mounts, modules)
+    entry_points = _apply_nestjs_global_prefixes(
+        entry_points,
+        [
+            prefix
+            for result in results
+            for prefix in result.nestjs_global_prefixes
+        ],
+    )
     resolver = Resolver(modules)
     entry_points = _resolve_handlers(entry_points, resolver)
     entry_points = [_locate_params(e) for e in entry_points]
@@ -182,6 +190,55 @@ def _apply_mounts(entry_points: list[EntryPoint], mounts: list[Mount], modules: 
             if ep.framework == "express" and len(path) > 1:
                 path = path.rstrip("/")  # Express treats "/api/orders/" and "/api/orders" alike
             result.append(replace(ep, path=path, name=f"{ep.method} {path}"))
+    return result
+
+
+def _apply_nestjs_global_prefixes(
+    entry_points: list[EntryPoint],
+    prefixes: list[str],
+) -> list[EntryPoint]:
+    """Apply a NestJS global prefix to routes across the project.
+
+    Conflicting prefixes are ignored rather than guessing which
+    application configuration should take precedence.
+    """
+    normalized = {
+        "/" + prefix.strip("/")
+        for prefix in prefixes
+        if prefix.strip("/")
+    }
+
+    # Apply only when there is exactly one distinct configured prefix.
+    if len(normalized) != 1:
+        return entry_points
+
+    prefix = next(iter(normalized))
+    result: list[EntryPoint] = []
+
+    for ep in entry_points:
+        if (
+            ep.framework != "nestjs"
+            or ep.kind != "http_route"
+            or ep.path is None
+        ):
+            result.append(ep)
+            continue
+
+        # Avoid applying the same prefix twice.
+        if ep.path == prefix or ep.path.startswith(prefix + "/"):
+            result.append(ep)
+            continue
+
+        path = prefix if ep.path == "/" else join_route(prefix, ep.path)
+
+        result.append(
+            replace(
+                ep,
+                path=path,
+                name=f"{ep.method} {path}",
+            )
+        )
+
     return result
 
 

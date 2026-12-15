@@ -658,6 +658,9 @@ class JavaScriptAnalyzer:
         apps: set[str] = set()  # identifiers holding an express app/router
         self._collect_imports(root, imports)
         module.imports = dict(sorted(imports.map.items()))
+        result.nestjs_global_prefixes.extend(
+            self._nestjs_global_prefixes(root, imports)
+        )
         # Variables bound to a constructed client (`const stripe = new Stripe(key)`,
         # `const mailer = nodemailer.createTransport()`) resolve like their source
         # for side-effect classification, but aren't imports.
@@ -904,6 +907,75 @@ class JavaScriptAnalyzer:
             call_sites=dict(sorted(scanner.call_sites.items())),
             method_branches=sorted(scanner.branches, key=lambda b: (b.start, b.method)),
         )
+
+    def _nestjs_global_prefixes(self, root, imports: _Imports) -> list[str]:
+        """Detect static global prefixes configured on NestJS application instances."""
+        app_instances = set()
+        prefixes = []
+
+        for node in self._walk(root):
+            if node.type != "variable_declarator":
+                continue
+
+            name_node = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+
+            if (
+                name_node is None
+                or name_node.type != "identifier"
+                or value is None
+            ):
+                continue
+
+            if value.type == "await_expression" and value.named_children:
+                value = value.named_children[0]
+
+            if value.type != "call_expression":
+                continue
+
+            function = value.child_by_field_name("function")
+            qualified = imports.qualify(_dotted(function) or "")
+
+            if qualified == "@nestjs/core.NestFactory.create":
+                app_instances.add(_text(name_node))
+
+        for node in self._walk(root):
+            if node.type != "call_expression":
+                continue
+
+            function = node.child_by_field_name("function")
+            name = _dotted(function)
+
+            if not name or "." not in name:
+                continue
+
+            receiver, method = name.rsplit(".", 1)
+
+            if receiver not in app_instances or method != "setGlobalPrefix":
+                continue
+
+            args = _args(node)
+            if not args:
+                continue
+
+            # Accept only static string literals and template strings
+            # without substitutions.
+            arg = args[0]
+            if arg.type == "string":
+                prefix = _string_value(arg)
+            elif arg.type == "template_string" and not any(
+                child.type == "template_substitution"
+                for child in arg.named_children
+            ):
+                prefix = _string_value(arg)
+            else:
+                prefix = None
+
+            if prefix is not None:
+                prefixes.append(prefix)
+
+        return list(dict.fromkeys(prefixes))
+
 
     def _nestjs_entry_points(self, root, rel: str, imports: _Imports) -> list[EntryPoint]:
         """Detect NestJS controller methods decorated with HTTP route decorators."""
