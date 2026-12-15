@@ -304,6 +304,62 @@ def test_ref_request_body_reaches_the_generated_endpoint():
     assert params["channel"]["enum"] == ["web", "store"]
 
 
+_NULLABLE_ENUM_SPEC = {
+    "openapi": "3.1.0",
+    "paths": {
+        "/orders": {
+            "get": {
+                "operationId": "listOrders",
+                "parameters": [
+                    {"name": "sort", "in": "query", "schema": {"type": ["string", "null"], "enum": ["asc", "desc", None]}},
+                    {"name": "page", "in": "query", "schema": {"type": "integer", "nullable": True, "enum": [1, 2, None]}},
+                ],
+            },
+            "post": {
+                "operationId": "createOrder",
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "channel": {"type": "string", "nullable": True, "enum": ["web", "store", None]},
+                                    "note": {"type": ["string", "null"], "enum": [None]},
+                                },
+                            }
+                        }
+                    }
+                },
+            },
+        }
+    },
+}
+
+
+def test_nullable_enum_keeps_its_non_null_values():
+    contract = contract_from_spec(_NULLABLE_ENUM_SPEC, "spec.json")
+    by_name = {op.name: {f.name: f for f in op.fields} for op in contract.operations}
+
+    assert by_name["listOrders"]["sort"].type == "string"
+    assert by_name["listOrders"]["sort"].enum == ["asc", "desc"]
+    assert by_name["listOrders"]["page"].enum == ["1", "2"]
+    assert by_name["createOrder"]["channel"].enum == ["web", "store"]
+    assert by_name["createOrder"]["note"].enum is None
+
+
+def test_nullable_enum_reaches_the_generated_endpoint():
+    config, _todos = build_config_from_contract(contract_from_spec(_NULLABLE_ENUM_SPEC, "spec.json"))
+    Legacy2McpConfig.model_validate(config)
+    endpoints = {e["name"]: e for e in config["adapters"][0]["config"]["endpoints"]}
+    list_params = {p["name"]: p for p in endpoints["listOrders"]["params"]}
+    create_params = {p["name"]: p for p in endpoints["createOrder"]["params"]}
+
+    assert list_params["sort"]["enum"] == ["asc", "desc"]
+    assert list_params["page"]["enum"] == ["1", "2"]
+    assert create_params["channel"]["enum"] == ["web", "store"]
+    assert "enum" not in create_params["note"]
+
+
 def test_unresolvable_ref_parameter_is_skipped():
     spec = {
         "paths": {

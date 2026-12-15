@@ -184,6 +184,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **analyze: template-string SQL in Python `execute()`** (#208): SQL written
   as an f-string or `.format()` call is now classified as a read or write
   like a plain string, instead of `db unknown`.
+- **OpenAPI discovery keeps a nullable enum**: a parameter or body field
+  whose `enum` lists `null` next to its values (OpenAPI 3.0
+  `nullable: true`, or 3.1 `type: [string, "null"]`) lost the whole enum,
+  so the generated tool accepted any value. The `null` entry is now left
+  out and the other values are kept.
 - **OpenAPI discovery resolves a `$ref` request body**: a `requestBody`
   given as `$ref: '#/components/requestBodies/Order'` has no `content` of
   its own, so the operation came out with no body fields and the generated

@@ -216,8 +216,15 @@ def load_spec_from_file(path: str) -> dict:
 def _field_enum(spec: dict, schema: dict | None) -> list[str] | None:
     resolved = _resolve_ref(spec, schema)
     enum = resolved.get("enum")
-    if isinstance(enum, list) and enum and all(isinstance(v, (str, int, float, bool)) for v in enum):
-        return [str(v) for v in enum]
+    if not isinstance(enum, list):
+        return None
+    # A nullable enum lists `null` among its values (OpenAPI 3.0 `nullable:
+    # true`, or 3.1 `type: [string, "null"]`). The param's type already
+    # decides whether null is allowed, so keep the other values instead of
+    # dropping the whole constraint.
+    values = [v for v in enum if v is not None]
+    if values and all(isinstance(v, (str, int, float, bool)) for v in values):
+        return [str(v) for v in values]
     return None
 
 
