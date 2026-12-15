@@ -287,6 +287,84 @@ def test_nestjs_controller_with_namespace_import():
 
     assert "nestjs" in result.frameworks
 
+def _nest_routes(
+    controller_decorator: str,
+    imports: str = 'import { Controller, Get } from "@nestjs/common";',
+):
+    result = _analyze("src/orders.controller.ts", f"""
+        {imports}
+
+        {controller_decorator}
+        export class OrdersController {{
+            @Get(":id")
+            findOne() {{
+                return {{}};
+            }}
+        }}
+    """)
+    return [(e.name, e.handler) for e in result.entry_points]
+
+
+def test_nestjs_object_form_controller_path():
+    expected = [
+        ("GET /orders/{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+    assert _nest_routes('@Controller({ path: "orders" })') == expected
+    assert _nest_routes('@Controller({ path: "/orders" })') == expected
+    assert _nest_routes("@Controller({ 'path': `orders` })") == expected
+
+    assert _nest_routes(
+        '@C({ path: "orders" })',
+        imports='import { Controller as C, Get } from "@nestjs/common";',
+    ) == expected
+
+    assert _nest_routes(
+        '@nest.Controller({ path: "orders" })',
+        imports='''
+            import * as nest from "@nestjs/common";
+            import { Get } from "@nestjs/common";
+        ''',
+    ) == expected
+
+
+def test_nestjs_object_form_controller_without_path():
+    expected = [
+        ("GET /{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+    assert _nest_routes("@Controller({})") == expected
+    assert _nest_routes(
+        '@Controller({ host: "admin.example.com" })'
+    ) == expected
+
+
+def test_nestjs_object_form_controller_with_other_options():
+    assert _nest_routes(
+        '@Controller({ host: "admin.example.com", path: "orders", version: "1" })'
+    ) == [
+        ("GET /orders/{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+
+def test_nestjs_object_form_controller_skips_dynamic_paths():
+    assert _nest_routes("@Controller({ path: prefix })") == []
+    assert _nest_routes("@Controller({ path })") == []
+    assert _nest_routes("@Controller({ ...options })") == []
+    assert _nest_routes('@Controller({ path: ["orders", "users"] })') == []
+    assert _nest_routes('@Controller({ ["path"]: "orders" })') == []
+    assert _nest_routes(
+        '@Controller({ path: "orders", path: "users" })'
+    ) == []
+
+    assert _nest_routes(
+        "@Controller({ path: `/api/${version}` })"
+    ) == []
+
+    assert _nest_routes(
+        '@Controller({ path: `orders/${tenant}` })'
+    ) == []
+
 def test_axios_instance_named_api_is_not_a_route():
     result = _analyze("client.js", """
         import axios from "axios";
