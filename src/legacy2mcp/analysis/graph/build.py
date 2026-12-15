@@ -29,7 +29,12 @@ def resource_for(effect: SideEffect) -> Resource:
     if kind == "http_out":
         if detail.startswith("/"):
             return Resource(id="http:self", kind=kind, label="own API (relative URL)")
-        host = urlparse(detail).netloc if "://" in detail else ""
+        # A malformed authority (a bad IPv6 literal like "[::1/", or characters
+        # invalid under NFKC normalization) must not abort the whole analysis.
+        try:
+            host = urlparse(detail).netloc if "://" in detail else ""
+        except ValueError:
+            host = ""
         key = host or "external"
         return Resource(id=f"http:{key}", kind=kind, label=host or _KIND_LABEL[kind])
     if kind in ("email", "auth"):

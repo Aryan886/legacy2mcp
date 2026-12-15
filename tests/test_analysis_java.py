@@ -486,8 +486,8 @@ def test_unmapped_servlet_placeholder_is_not_exposable(tmp_path):
     for t in orphan_tools:
         assert not t.exposable, "placeholder path must not be exposable"
         assert not t.include, "placeholder path must not be auto-included"
-        assert any("servlet URL mapping not found" in n for n in t.notes), (
-            "expected note about missing servlet URL mapping"
+        assert any("route path could not be resolved" in n for n in t.notes), (
+            "expected note about unresolvable route path"
         )
 
 

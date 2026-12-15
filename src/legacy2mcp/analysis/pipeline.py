@@ -234,6 +234,14 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
     (a class-based view's `**kwargs`, say)."""
     if ep.kind != "http_route" or ep.path is None:
         return ep
+    if ep.framework == "ktor":
+        # Ktor's analyzer already classified each input authoritatively:
+        # optional `{id?}` / `{rest...}` path params, query-vs-path by the
+        # route's own names, and body/form reads even on GET/HEAD/DELETE
+        # (`call.receive<Payload>()`). This pass's `{x}` regex would both
+        # re-write those and invent phantom params from braces inside
+        # dynamic path markers like /<m["{x}"]>, so Ktor is left as emitted.
+        return ep
     path_names = _PATH_PARAM_RE.findall(ep.path)
     params = []
     for p in ep.params:
