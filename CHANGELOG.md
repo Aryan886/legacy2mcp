@@ -17,7 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Neither creates a topic. Bootstrap servers and optional SASL credentials
   come from environment variables. `confluent-kafka` is lazy and optional:
   `pip install "legacy2mcp[kafka]"`.
-
+- **NestJS global route prefixes** (#235): the JavaScript/TypeScript
+  analyzer now detects static prefixes configured using
+  `app.setGlobalPrefix()` and applies them to NestJS controller routes
+  across files. Global prefixes and controller paths are combined,
+  with leading and trailing slashes normalized. Prefixes are applied
+  unconditionally, including when a controller path already contains
+  the same prefix. Static excluded routes are respected; dynamic or
+  unsupported prefix/exclusion configurations are skipped.
 - **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
   standalone procedures and functions. A call is an anonymous PL/SQL block with named
   notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and
