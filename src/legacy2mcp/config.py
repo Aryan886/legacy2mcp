@@ -184,6 +184,8 @@ class SoapSignatureSettings(BaseModel):
     verify_response_signature: bool = True
     response_cert_env: str | None = None
     timestamp_ttl_seconds: int = Field(default=300, gt=0)
+    require_response_timestamp: bool = False
+    response_timestamp_clock_skew_seconds: int = Field(default=60, ge=0)
 
     @model_validator(mode="after")
     def require_response_certificate(self) -> SoapSignatureSettings:
@@ -191,6 +193,11 @@ class SoapSignatureSettings(BaseModel):
             raise ValueError(
                 "SOAP WS-Security response signature verification requires "
                 "'response_cert_env'."
+            )
+        if self.require_response_timestamp and not self.verify_response_signature:
+            raise ValueError(
+                "SOAP WS-Security cannot require a response Timestamp when "
+                "response signature verification is disabled."
             )
         return self
 
@@ -300,7 +307,17 @@ class DbProcedureSettings(BaseModel):
 
 
 class DbAdapterSettings(BaseModel):
-    dialect: Literal["postgres", "mssql", "oracle", "sqlite", "mysql", "db2", "firebird", "sqlanywhere"]
+    dialect: Literal[
+        "postgres",
+        "mssql",
+        "oracle",
+        "sqlite",
+        "mysql",
+        "db2",
+        "firebird",
+        "sqlanywhere",
+        "openedge",
+    ]
     dsn_env: str
     allow_write_operations: bool = False
     tables: list[DbTableSettings] = Field(default_factory=list)

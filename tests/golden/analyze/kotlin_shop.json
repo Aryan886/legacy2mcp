@@ -1,0 +1,1607 @@
+{
+  "schema_version": "1",
+  "project": "kotlin_shop",
+  "summary": {
+    "files": 9,
+    "lines": 150,
+    "languages": {
+      "kotlin": {
+        "files": 9,
+        "lines": 150
+      }
+    },
+    "frameworks": [
+      "spring"
+    ],
+    "entry_points": 7,
+    "functions": 10,
+    "side_effects": {
+      "db": 6,
+      "http_out": 1,
+      "payment": 1
+    },
+    "flows": 7,
+    "risk": {
+      "read_only": 1,
+      "low_risk_write": 4,
+      "high_risk": 2
+    }
+  },
+  "scan": {
+    "included_files": 9,
+    "excluded": {},
+    "ignore_files": [],
+    "exclude_patterns": [],
+    "notes": []
+  },
+  "modules": [
+    {
+      "path": "build.gradle.kts",
+      "language": "kotlin",
+      "name": "build.gradleKt",
+      "lines": 24,
+      "imports": {},
+      "exports": {},
+      "functions": [],
+      "classes": [],
+      "parse_error": null
+    },
+    {
+      "path": "settings.gradle.kts",
+      "language": "kotlin",
+      "name": "settings.gradleKt",
+      "lines": 1,
+      "imports": {},
+      "exports": {},
+      "functions": [],
+      "classes": [],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/ShopApplication.kt",
+      "language": "kotlin",
+      "name": "com.shop.ShopApplication",
+      "lines": 11,
+      "imports": {
+        "SpringBootApplication": "org.springframework.boot.autoconfigure.SpringBootApplication",
+        "runApplication": "org.springframework.boot.runApplication"
+      },
+      "exports": {},
+      "functions": [
+        {
+          "qualname": "main",
+          "line": 9,
+          "end_line": 11,
+          "params": [
+            {
+              "name": "args",
+              "type": "Array<String>",
+              "required": true,
+              "location": null
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "org.springframework.boot.runApplication"
+          ],
+          "side_effects": [],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "org.springframework.boot.runApplication": 10
+          },
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "ShopApplication",
+          "line": 6,
+          "bases": [],
+          "methods": [],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "language": "kotlin",
+      "name": "com.shop.controller.OrderController",
+      "lines": 43,
+      "imports": {
+        "Order": "com.shop.model.Order",
+        "PaymentRequest": "com.shop.model.PaymentRequest",
+        "Receipt": "com.shop.model.Receipt",
+        "OrderRepository": "com.shop.repository.OrderRepository",
+        "PaymentService": "com.shop.service.PaymentService",
+        "OrderTable": "com.shop.table.OrderTable",
+        "update": "org.jetbrains.exposed.sql.update",
+        "PreAuthorize": "org.springframework.security.access.prepost.PreAuthorize"
+      },
+      "exports": {},
+      "functions": [
+        {
+          "qualname": "OrderController.list",
+          "line": 20,
+          "end_line": 20,
+          "params": [
+            {
+              "name": "status",
+              "type": "String?",
+              "required": false,
+              "location": "query"
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.shop.repository.OrderRepository.OrderRepository.findAll"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "read",
+              "call": "orders.findAll",
+              "line": 20,
+              "detail": "OrderRepository",
+              "verb": "findAll"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.repository.OrderRepository.OrderRepository.findAll": 20
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "OrderController.create",
+          "line": 24,
+          "end_line": 24,
+          "params": [
+            {
+              "name": "order",
+              "type": "Order",
+              "required": true,
+              "location": "body"
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.shop.repository.OrderRepository.OrderRepository.save"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "orders.save",
+              "line": 24,
+              "detail": "OrderRepository",
+              "verb": "save"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.repository.OrderRepository.OrderRepository.save": 24
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "OrderController.pay",
+          "line": 28,
+          "end_line": 28,
+          "params": [
+            {
+              "name": "id",
+              "type": "Long",
+              "required": true,
+              "location": "path"
+            },
+            {
+              "name": "request",
+              "type": "PaymentRequest",
+              "required": true,
+              "location": "body"
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.shop.service.PaymentService.PaymentService.charge"
+          ],
+          "side_effects": [],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.service.PaymentService.PaymentService.charge": 28
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "OrderController.cancel",
+          "line": 32,
+          "end_line": 34,
+          "params": [
+            {
+              "name": "id",
+              "type": "Long",
+              "required": true,
+              "location": "path"
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.shop.repository.OrderRepository.OrderRepository.deleteById"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "orders.deleteById",
+              "line": 33,
+              "detail": "OrderRepository",
+              "verb": "deleteById"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.repository.OrderRepository.OrderRepository.deleteById": 33
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "OrderController.replace",
+          "line": 37,
+          "end_line": 42,
+          "params": [
+            {
+              "name": "id",
+              "type": "Long",
+              "required": true,
+              "location": "path"
+            },
+            {
+              "name": "order",
+              "type": "Order",
+              "required": true,
+              "location": "body"
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.shop.table.OrderTable.OrderTable.update"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "OrderTable.update",
+              "line": 38,
+              "detail": "OrderTable",
+              "verb": "update"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.table.OrderTable.OrderTable.update": 38
+          },
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "OrderController",
+          "line": 13,
+          "bases": [],
+          "methods": [
+            "OrderController.list",
+            "OrderController.create",
+            "OrderController.pay",
+            "OrderController.cancel",
+            "OrderController.replace"
+          ],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/job/OrderMaintenance.kt",
+      "language": "kotlin",
+      "name": "com.shop.job.OrderMaintenance",
+      "lines": 21,
+      "imports": {
+        "AuditTable": "com.shop.table.AuditTable",
+        "OrderTable": "com.shop.table.OrderTable",
+        "deleteAll": "org.jetbrains.exposed.sql.deleteAll",
+        "deleteWhere": "org.jetbrains.exposed.sql.deleteWhere",
+        "Scheduled": "org.springframework.scheduling.annotation.Scheduled",
+        "Component": "org.springframework.stereotype.Component"
+      },
+      "exports": {},
+      "functions": [
+        {
+          "qualname": "OrderMaintenance.purgeUnpaid",
+          "line": 13,
+          "end_line": 15,
+          "params": [],
+          "decorators": [],
+          "calls": [
+            "com.shop.table.OrderTable.OrderTable.deleteWhere"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "OrderTable.deleteWhere",
+              "line": 14,
+              "detail": "OrderTable",
+              "verb": "deleteWhere"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.table.OrderTable.OrderTable.deleteWhere": 14
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "OrderMaintenance.audit",
+          "line": 18,
+          "end_line": 20,
+          "params": [],
+          "decorators": [],
+          "calls": [
+            "com.shop.table.AuditTable.AuditTable.deleteAll"
+          ],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "AuditTable.deleteAll",
+              "line": 19,
+              "detail": "AuditTable",
+              "verb": "deleteAll"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "com.shop.table.AuditTable.AuditTable.deleteAll": 19
+          },
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "OrderMaintenance",
+          "line": 10,
+          "bases": [],
+          "methods": [
+            "OrderMaintenance.purgeUnpaid",
+            "OrderMaintenance.audit"
+          ],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/model/Order.kt",
+      "language": "kotlin",
+      "name": "com.shop.model.Order",
+      "lines": 12,
+      "imports": {},
+      "exports": {},
+      "functions": [],
+      "classes": [
+        {
+          "name": "Order",
+          "line": 3,
+          "bases": [],
+          "methods": [],
+          "docstring": ""
+        },
+        {
+          "name": "PaymentRequest",
+          "line": 5,
+          "bases": [],
+          "methods": [],
+          "docstring": ""
+        },
+        {
+          "name": "Receipt",
+          "line": 10,
+          "bases": [],
+          "methods": [],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/repository/OrderRepository.kt",
+      "language": "kotlin",
+      "name": "com.shop.repository.OrderRepository",
+      "lines": 10,
+      "imports": {
+        "Order": "com.shop.model.Order",
+        "JpaRepository": "org.springframework.data.jpa.repository.JpaRepository",
+        "Repository": "org.springframework.stereotype.Repository"
+      },
+      "exports": {},
+      "functions": [
+        {
+          "qualname": "OrderRepository.findAllByStatus",
+          "line": 9,
+          "end_line": 9,
+          "params": [
+            {
+              "name": "status",
+              "type": "String",
+              "required": true,
+              "location": null
+            }
+          ],
+          "decorators": [],
+          "calls": [],
+          "side_effects": [],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {},
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "OrderRepository",
+          "line": 7,
+          "bases": [
+            "JpaRepository"
+          ],
+          "methods": [
+            "OrderRepository.findAllByStatus"
+          ],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/service/PaymentService.kt",
+      "language": "kotlin",
+      "name": "com.shop.service.PaymentService",
+      "lines": 16,
+      "imports": {
+        "PaymentRequest": "com.shop.model.PaymentRequest",
+        "Receipt": "com.shop.model.Receipt",
+        "Charge": "com.stripe.model.Charge",
+        "Service": "org.springframework.stereotype.Service",
+        "RestTemplate": "org.springframework.web.client.RestTemplate"
+      },
+      "exports": {},
+      "functions": [
+        {
+          "qualname": "PaymentService.charge",
+          "line": 11,
+          "end_line": 15,
+          "params": [
+            {
+              "name": "orderId",
+              "type": "Long",
+              "required": true,
+              "location": null
+            },
+            {
+              "name": "request",
+              "type": "PaymentRequest",
+              "required": true,
+              "location": null
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "com.stripe.model.Charge.Charge.create",
+            "mapOf",
+            "org.springframework.web.client.RestTemplate.RestTemplate.postForObject"
+          ],
+          "side_effects": [
+            {
+              "kind": "http_out",
+              "op": "write",
+              "call": "restTemplate.postForObject",
+              "line": 12,
+              "detail": "https://payments.example.com/charge",
+              "verb": "POST"
+            },
+            {
+              "kind": "payment",
+              "op": "write",
+              "call": "Charge.create",
+              "line": 13,
+              "detail": "Charge",
+              "verb": "create"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "org.springframework.web.client.RestTemplate.RestTemplate.postForObject": 12,
+            "com.stripe.model.Charge.Charge.create": 13,
+            "mapOf": 13
+          },
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "PaymentService",
+          "line": 9,
+          "bases": [],
+          "methods": [
+            "PaymentService.charge"
+          ],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "src/main/kotlin/com/shop/table/OrderTable.kt",
+      "language": "kotlin",
+      "name": "com.shop.table.OrderTable",
+      "lines": 12,
+      "imports": {
+        "IntIdTable": "org.jetbrains.exposed.dao.id.IntIdTable",
+        "Table": "org.jetbrains.exposed.sql.Table"
+      },
+      "exports": {},
+      "functions": [],
+      "classes": [
+        {
+          "name": "OrderTable",
+          "line": 6,
+          "bases": [
+            "IntIdTable"
+          ],
+          "methods": [],
+          "docstring": ""
+        },
+        {
+          "name": "AuditTable",
+          "line": 10,
+          "bases": [
+            "Table"
+          ],
+          "methods": [],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    }
+  ],
+  "entry_points": [
+    {
+      "kind": "http_route",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list",
+      "file": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "line": 20,
+      "name": "GET /api/orders",
+      "method": "GET",
+      "path": "/api/orders",
+      "params": [
+        {
+          "name": "status",
+          "type": "String?",
+          "required": false,
+          "location": "query"
+        }
+      ],
+      "middleware": []
+    },
+    {
+      "kind": "http_route",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create",
+      "file": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "line": 24,
+      "name": "POST /api/orders",
+      "method": "POST",
+      "path": "/api/orders",
+      "params": [
+        {
+          "name": "order",
+          "type": "Order",
+          "required": true,
+          "location": "body"
+        }
+      ],
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ]
+    },
+    {
+      "kind": "http_route",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel",
+      "file": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "line": 32,
+      "name": "DELETE /api/orders/{id}",
+      "method": "DELETE",
+      "path": "/api/orders/{id}",
+      "params": [
+        {
+          "name": "id",
+          "type": "Long",
+          "required": true,
+          "location": "path"
+        }
+      ],
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ]
+    },
+    {
+      "kind": "http_route",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace",
+      "file": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "line": 37,
+      "name": "PUT /api/orders/{id}",
+      "method": "PUT",
+      "path": "/api/orders/{id}",
+      "params": [
+        {
+          "name": "id",
+          "type": "Long",
+          "required": true,
+          "location": "path"
+        },
+        {
+          "name": "order",
+          "type": "Order",
+          "required": true,
+          "location": "body"
+        }
+      ],
+      "middleware": []
+    },
+    {
+      "kind": "http_route",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.pay",
+      "file": "src/main/kotlin/com/shop/controller/OrderController.kt",
+      "line": 28,
+      "name": "POST /api/orders/{id}/pay",
+      "method": "POST",
+      "path": "/api/orders/{id}/pay",
+      "params": [
+        {
+          "name": "id",
+          "type": "Long",
+          "required": true,
+          "location": "path"
+        },
+        {
+          "name": "request",
+          "type": "PaymentRequest",
+          "required": true,
+          "location": "body"
+        }
+      ],
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ]
+    },
+    {
+      "kind": "scheduled_job",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit",
+      "file": "src/main/kotlin/com/shop/job/OrderMaintenance.kt",
+      "line": 18,
+      "name": "job audit",
+      "method": null,
+      "path": null,
+      "params": [],
+      "middleware": []
+    },
+    {
+      "kind": "scheduled_job",
+      "framework": "spring",
+      "handler": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid",
+      "file": "src/main/kotlin/com/shop/job/OrderMaintenance.kt",
+      "line": 13,
+      "name": "job purgeUnpaid",
+      "method": null,
+      "path": null,
+      "params": [],
+      "middleware": []
+    }
+  ],
+  "graph": {
+    "call_edges": [
+      {
+        "source": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.pay",
+        "target": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+        "kind": "call",
+        "line": 28
+      }
+    ],
+    "module_edges": [
+      {
+        "source": "src/main/kotlin/com/shop/controller/OrderController.kt",
+        "target": "src/main/kotlin/com/shop/model/Order.kt",
+        "names": [
+          "Order"
+        ]
+      },
+      {
+        "source": "src/main/kotlin/com/shop/controller/OrderController.kt",
+        "target": "src/main/kotlin/com/shop/repository/OrderRepository.kt",
+        "names": [
+          "OrderRepository"
+        ]
+      },
+      {
+        "source": "src/main/kotlin/com/shop/controller/OrderController.kt",
+        "target": "src/main/kotlin/com/shop/service/PaymentService.kt",
+        "names": [
+          "PaymentService"
+        ]
+      },
+      {
+        "source": "src/main/kotlin/com/shop/controller/OrderController.kt",
+        "target": "src/main/kotlin/com/shop/table/OrderTable.kt",
+        "names": [
+          "OrderTable"
+        ]
+      },
+      {
+        "source": "src/main/kotlin/com/shop/job/OrderMaintenance.kt",
+        "target": "src/main/kotlin/com/shop/table/OrderTable.kt",
+        "names": [
+          "OrderTable"
+        ]
+      },
+      {
+        "source": "src/main/kotlin/com/shop/repository/OrderRepository.kt",
+        "target": "src/main/kotlin/com/shop/model/Order.kt",
+        "names": [
+          "Order"
+        ]
+      }
+    ],
+    "resources": [
+      {
+        "id": "db:AuditTable",
+        "kind": "db",
+        "label": "AuditTable"
+      },
+      {
+        "id": "db:OrderRepository",
+        "kind": "db",
+        "label": "OrderRepository"
+      },
+      {
+        "id": "db:OrderTable",
+        "kind": "db",
+        "label": "OrderTable"
+      },
+      {
+        "id": "http:payments.example.com",
+        "kind": "http_out",
+        "label": "payments.example.com"
+      },
+      {
+        "id": "payment:Charge",
+        "kind": "payment",
+        "label": "Charge"
+      }
+    ],
+    "data_edges": [
+      {
+        "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel",
+        "resource": "db:OrderRepository",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create",
+        "resource": "db:OrderRepository",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list",
+        "resource": "db:OrderRepository",
+        "op": "read"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace",
+        "resource": "db:OrderTable",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit",
+        "resource": "db:AuditTable",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid",
+        "resource": "db:OrderTable",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+        "resource": "http:payments.example.com",
+        "op": "write"
+      },
+      {
+        "function": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+        "resource": "payment:Charge",
+        "op": "write"
+      }
+    ],
+    "stats": {
+      "internal_calls": 1,
+      "unresolved_calls": 10,
+      "external_packages": [
+        "com",
+        "org"
+      ]
+    }
+  },
+  "flows": [
+    {
+      "id": "get-api-orders",
+      "name": "GET /api/orders",
+      "entry_kind": "http_route",
+      "entry_name": "GET /api/orders",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list",
+      "framework": "spring",
+      "method": "GET",
+      "path": "/api/orders",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list",
+          "line": 20,
+          "label": "GET /api/orders -> OrderController.list",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list",
+          "line": 20,
+          "label": "reads OrderRepository",
+          "effect_kind": "db",
+          "op": "read",
+          "resource": "db:OrderRepository",
+          "risk": "read_only"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.list"
+      ],
+      "resources": [
+        {
+          "resource": "db:OrderRepository",
+          "op": "read"
+        }
+      ],
+      "risk": "read_only",
+      "reasons": [],
+      "authenticated": false,
+      "middleware": [],
+      "truncated": false
+    },
+    {
+      "id": "post-api-orders",
+      "name": "POST /api/orders",
+      "entry_kind": "http_route",
+      "entry_name": "POST /api/orders",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create",
+      "framework": "spring",
+      "method": "POST",
+      "path": "/api/orders",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create",
+          "line": 24,
+          "label": "POST /api/orders -> OrderController.create",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create",
+          "line": 24,
+          "label": "writes OrderRepository",
+          "effect_kind": "db",
+          "op": "write",
+          "resource": "db:OrderRepository",
+          "risk": "low_risk_write"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.create"
+      ],
+      "resources": [
+        {
+          "resource": "db:OrderRepository",
+          "op": "write"
+        }
+      ],
+      "risk": "low_risk_write",
+      "reasons": [
+        {
+          "level": "low_risk_write",
+          "text": "writes OrderRepository",
+          "where": "src/main/kotlin/com/shop/controller/OrderController.kt:24"
+        }
+      ],
+      "authenticated": true,
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ],
+      "truncated": false
+    },
+    {
+      "id": "delete-api-orders-id",
+      "name": "DELETE /api/orders/{id}",
+      "entry_kind": "http_route",
+      "entry_name": "DELETE /api/orders/{id}",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel",
+      "framework": "spring",
+      "method": "DELETE",
+      "path": "/api/orders/{id}",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel",
+          "line": 32,
+          "label": "DELETE /api/orders/{id} -> OrderController.cancel",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel",
+          "line": 33,
+          "label": "writes OrderRepository",
+          "effect_kind": "db",
+          "op": "write",
+          "resource": "db:OrderRepository",
+          "risk": "low_risk_write"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.cancel"
+      ],
+      "resources": [
+        {
+          "resource": "db:OrderRepository",
+          "op": "write"
+        }
+      ],
+      "risk": "high_risk",
+      "reasons": [
+        {
+          "level": "low_risk_write",
+          "text": "writes OrderRepository",
+          "where": "src/main/kotlin/com/shop/controller/OrderController.kt:33"
+        },
+        {
+          "level": "high_risk",
+          "text": "HTTP DELETE endpoint",
+          "where": "src/main/kotlin/com/shop/controller/OrderController.kt:32"
+        }
+      ],
+      "authenticated": true,
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ],
+      "truncated": false
+    },
+    {
+      "id": "put-api-orders-id",
+      "name": "PUT /api/orders/{id}",
+      "entry_kind": "http_route",
+      "entry_name": "PUT /api/orders/{id}",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace",
+      "framework": "spring",
+      "method": "PUT",
+      "path": "/api/orders/{id}",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace",
+          "line": 37,
+          "label": "PUT /api/orders/{id} -> OrderController.replace",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace",
+          "line": 38,
+          "label": "writes OrderTable",
+          "effect_kind": "db",
+          "op": "write",
+          "resource": "db:OrderTable",
+          "risk": "low_risk_write"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.replace"
+      ],
+      "resources": [
+        {
+          "resource": "db:OrderTable",
+          "op": "write"
+        }
+      ],
+      "risk": "low_risk_write",
+      "reasons": [
+        {
+          "level": "low_risk_write",
+          "text": "writes OrderTable",
+          "where": "src/main/kotlin/com/shop/controller/OrderController.kt:38"
+        },
+        {
+          "level": "info",
+          "text": "writes data but no authentication middleware or check was detected -- verify access control",
+          "where": "src/main/kotlin/com/shop/controller/OrderController.kt:37"
+        }
+      ],
+      "authenticated": false,
+      "middleware": [],
+      "truncated": false
+    },
+    {
+      "id": "post-api-orders-id-pay",
+      "name": "POST /api/orders/{id}/pay",
+      "entry_kind": "http_route",
+      "entry_name": "POST /api/orders/{id}/pay",
+      "handler": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.pay",
+      "framework": "spring",
+      "method": "POST",
+      "path": "/api/orders/{id}/pay",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.pay",
+          "line": 28,
+          "label": "POST /api/orders/{id}/pay -> OrderController.pay",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 1,
+          "kind": "call",
+          "function": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+          "line": 28,
+          "label": "calls PaymentService.charge",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 3,
+          "depth": 1,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+          "line": 12,
+          "label": "sends to payments.example.com",
+          "effect_kind": "http_out",
+          "op": "write",
+          "resource": "http:payments.example.com",
+          "risk": "high_risk"
+        },
+        {
+          "order": 4,
+          "depth": 1,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge",
+          "line": 13,
+          "label": "charges/changes via Charge",
+          "effect_kind": "payment",
+          "op": "write",
+          "resource": "payment:Charge",
+          "risk": "high_risk"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/controller/OrderController.kt::OrderController.pay",
+        "src/main/kotlin/com/shop/service/PaymentService.kt::PaymentService.charge"
+      ],
+      "resources": [
+        {
+          "resource": "http:payments.example.com",
+          "op": "write"
+        },
+        {
+          "resource": "payment:Charge",
+          "op": "write"
+        }
+      ],
+      "risk": "high_risk",
+      "reasons": [
+        {
+          "level": "high_risk",
+          "text": "sends data to an external service (payments.example.com)",
+          "where": "src/main/kotlin/com/shop/service/PaymentService.kt:12"
+        },
+        {
+          "level": "high_risk",
+          "text": "moves money through Charge (Charge.create)",
+          "where": "src/main/kotlin/com/shop/service/PaymentService.kt:13"
+        }
+      ],
+      "authenticated": true,
+      "middleware": [
+        "spring_security.PreAuthorize"
+      ],
+      "truncated": false
+    },
+    {
+      "id": "job-audit",
+      "name": "job audit",
+      "entry_kind": "scheduled_job",
+      "entry_name": "job audit",
+      "handler": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit",
+      "framework": "spring",
+      "method": null,
+      "path": null,
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit",
+          "line": 18,
+          "label": "job audit -> OrderMaintenance.audit",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit",
+          "line": 19,
+          "label": "writes AuditTable",
+          "effect_kind": "db",
+          "op": "write",
+          "resource": "db:AuditTable",
+          "risk": "low_risk_write"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.audit"
+      ],
+      "resources": [
+        {
+          "resource": "db:AuditTable",
+          "op": "write"
+        }
+      ],
+      "risk": "low_risk_write",
+      "reasons": [
+        {
+          "level": "low_risk_write",
+          "text": "writes AuditTable",
+          "where": "src/main/kotlin/com/shop/job/OrderMaintenance.kt:19"
+        }
+      ],
+      "authenticated": null,
+      "middleware": [],
+      "truncated": false
+    },
+    {
+      "id": "job-purgeunpaid",
+      "name": "job purgeUnpaid",
+      "entry_kind": "scheduled_job",
+      "entry_name": "job purgeUnpaid",
+      "handler": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid",
+      "framework": "spring",
+      "method": null,
+      "path": null,
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid",
+          "line": 13,
+          "label": "job purgeUnpaid -> OrderMaintenance.purgeUnpaid",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid",
+          "line": 14,
+          "label": "writes OrderTable",
+          "effect_kind": "db",
+          "op": "write",
+          "resource": "db:OrderTable",
+          "risk": "low_risk_write"
+        }
+      ],
+      "functions": [
+        "src/main/kotlin/com/shop/job/OrderMaintenance.kt::OrderMaintenance.purgeUnpaid"
+      ],
+      "resources": [
+        {
+          "resource": "db:OrderTable",
+          "op": "write"
+        }
+      ],
+      "risk": "low_risk_write",
+      "reasons": [
+        {
+          "level": "low_risk_write",
+          "text": "writes OrderTable",
+          "where": "src/main/kotlin/com/shop/job/OrderMaintenance.kt:14"
+        }
+      ],
+      "authenticated": null,
+      "middleware": [],
+      "truncated": false
+    }
+  ],
+  "tools": [
+    {
+      "name": "list_orders",
+      "flow_id": "get-api-orders",
+      "description": "GET /api/orders. Reads OrderRepository.",
+      "risk": "read_only",
+      "safe": true,
+      "include": true,
+      "exposable": true,
+      "method": "GET",
+      "path": "/api/orders",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "object",
+            "description": "String? (structure not inferred -- review); query-string parameter"
+          }
+        },
+        "additionalProperties": false
+      },
+      "notes": [],
+      "source": "rules"
+    },
+    {
+      "name": "create_orders",
+      "flow_id": "post-api-orders",
+      "description": "POST /api/orders. Changes OrderRepository.",
+      "risk": "low_risk_write",
+      "safe": false,
+      "include": false,
+      "exposable": true,
+      "method": "POST",
+      "path": "/api/orders",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "order": {
+            "type": "object",
+            "description": "Order (structure not inferred -- review); request body field"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "order"
+        ]
+      },
+      "notes": [],
+      "source": "rules"
+    },
+    {
+      "name": "delete_orders_by_id",
+      "flow_id": "delete-api-orders-id",
+      "description": "DELETE /api/orders/{id}. Changes OrderRepository.",
+      "risk": "high_risk",
+      "safe": false,
+      "include": false,
+      "exposable": true,
+      "method": "DELETE",
+      "path": "/api/orders/{id}",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "object",
+            "description": "Long (structure not inferred -- review); URL path parameter"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ]
+      },
+      "notes": [],
+      "source": "rules"
+    },
+    {
+      "name": "replace_orders_by_id",
+      "flow_id": "put-api-orders-id",
+      "description": "PUT /api/orders/{id}. Changes OrderTable.",
+      "risk": "low_risk_write",
+      "safe": false,
+      "include": false,
+      "exposable": true,
+      "method": "PUT",
+      "path": "/api/orders/{id}",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "object",
+            "description": "Long (structure not inferred -- review); URL path parameter"
+          },
+          "order": {
+            "type": "object",
+            "description": "Order (structure not inferred -- review); request body field"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "order"
+        ]
+      },
+      "notes": [
+        "no authentication detected on this write"
+      ],
+      "source": "rules"
+    },
+    {
+      "name": "pay_orders_by_id",
+      "flow_id": "post-api-orders-id-pay",
+      "description": "POST /api/orders/{id}/pay. Changes Charge, payments.example.com.",
+      "risk": "high_risk",
+      "safe": false,
+      "include": false,
+      "exposable": true,
+      "method": "POST",
+      "path": "/api/orders/{id}/pay",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "object",
+            "description": "Long (structure not inferred -- review); URL path parameter"
+          },
+          "request": {
+            "type": "object",
+            "description": "PaymentRequest (structure not inferred -- review); request body field"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "request"
+        ]
+      },
+      "notes": [],
+      "source": "rules"
+    }
+  ],
+  "orchestration": {
+    "coordinator": {
+      "id": "coordinator",
+      "name": "Coordinator",
+      "role": "coordinator",
+      "description": "Understands the user's goal, routes it to the right specialist, and gathers approvals before any write. It holds no tools itself, so every data change goes through an approval point.",
+      "domain": "",
+      "flows": [],
+      "tool_flows": [],
+      "risk": "read_only"
+    },
+    "agents": [
+      {
+        "id": "orders-agent",
+        "name": "Orders agent",
+        "role": "specialist",
+        "description": "Handles orders requests with 5 tools; 4 change data and need approval.",
+        "domain": "orders",
+        "flows": [
+          "delete-api-orders-id",
+          "get-api-orders",
+          "post-api-orders",
+          "post-api-orders-id-pay",
+          "put-api-orders-id"
+        ],
+        "tool_flows": [
+          "delete-api-orders-id",
+          "get-api-orders",
+          "post-api-orders",
+          "post-api-orders-id-pay",
+          "put-api-orders-id"
+        ],
+        "risk": "high_risk"
+      },
+      {
+        "id": "operations-agent",
+        "name": "Operations agent",
+        "role": "operations",
+        "description": "Knows the 2 background flow(s) (scheduled jobs, queue consumers, CLI commands) so other agents can explain delayed effects. It has no tools; these flows aren't exposed directly.",
+        "domain": "operations",
+        "flows": [
+          "job-audit",
+          "job-purgeunpaid"
+        ],
+        "tool_flows": [],
+        "risk": "low_risk_write"
+      }
+    ],
+    "approvals": [
+      {
+        "flow_id": "delete-api-orders-id",
+        "agent": "orders-agent",
+        "level": "human",
+        "reason": "HTTP DELETE endpoint"
+      },
+      {
+        "flow_id": "post-api-orders",
+        "agent": "orders-agent",
+        "level": "policy",
+        "reason": "writes OrderRepository"
+      },
+      {
+        "flow_id": "post-api-orders-id-pay",
+        "agent": "orders-agent",
+        "level": "human",
+        "reason": "sends data to an external service (payments.example.com)"
+      },
+      {
+        "flow_id": "put-api-orders-id",
+        "agent": "orders-agent",
+        "level": "policy",
+        "reason": "writes OrderTable"
+      }
+    ],
+    "notes": ""
+  },
+  "multimodal": [
+    {
+      "kind": "voice",
+      "title": "Voice self-service",
+      "description": "Expose the read-only lookups in these flows to a voice agent (phone or assistant), so callers can check status without waiting for staff. Keep writes behind confirmation.",
+      "flows": [
+        "get-api-orders"
+      ],
+      "evidence": [
+        "GET /api/orders: order, status"
+      ],
+      "source": "rules"
+    }
+  ],
+  "roadmap": {
+    "phases": [
+      {
+        "id": "phase-1",
+        "name": "Phase 1: Read-only tools",
+        "summary": "Expose 1 read-only tool(s) through `legacy2mcp generate`. Agents can look things up but change nothing; every call is schema-validated and audit-logged.",
+        "effort": "S",
+        "effort_days": 2,
+        "risk": "read_only",
+        "tool_flows": [
+          "get-api-orders"
+        ],
+        "prerequisites": [
+          "Review each tool's description and input schema in the report",
+          "Point the generated config at a staging base URL"
+        ],
+        "exit_criteria": [
+          "Agents answer real questions using only these tools",
+          "Audit log reviewed for a week with no surprises"
+        ]
+      },
+      {
+        "id": "phase-2",
+        "name": "Phase 2: Low-risk writes with approval",
+        "summary": "Add 2 low-risk write tool(s) with `allow_write_operations: true`, each behind a policy approval and rate limits.",
+        "effort": "S",
+        "effort_days": 4,
+        "risk": "low_risk_write",
+        "tool_flows": [
+          "post-api-orders",
+          "put-api-orders-id"
+        ],
+        "prerequisites": [
+          "Decide the approval policy (who approves, which writes are auto-approved)",
+          "Add authentication to 1 write flow(s) that showed none",
+          "Write explicit body schemas for 5 tool(s) whose fields weren't inferred"
+        ],
+        "exit_criteria": [
+          "Every write is attributable to an approver in the audit log",
+          "Rollback path tested for each write tool"
+        ]
+      },
+      {
+        "id": "phase-3",
+        "name": "Phase 3: Agent orchestration",
+        "summary": "Run a coordinator with 1 specialist agent(s); add 2 high-risk tool(s) (HTTP DELETE endpoint; moves money through Charge; sends data to an external service) behind human approval on every call, and 1 multimodal intake path(s).",
+        "effort": "M",
+        "effort_days": 12,
+        "risk": "high_risk",
+        "tool_flows": [
+          "delete-api-orders-id",
+          "post-api-orders-id-pay"
+        ],
+        "prerequisites": [
+          "Human-approval UI or chat step wired to the coordinator",
+          "Spending/deletion limits agreed with the business owner",
+          "Incident runbook for a bad agent action"
+        ],
+        "exit_criteria": [
+          "High-risk calls happen only after a recorded human approval",
+          "End-to-end flows succeed on staging data"
+        ]
+      }
+    ]
+  }
+}

@@ -17,6 +17,7 @@ from legacy2mcp.adapters.db_dialects import (
     Db2Dialect,
     FirebirdDialect,
     MySqlDialect,
+    OpenEdgeDialect,
     OracleDialect,
     PostgresDialect,
     SqlAnywhereDialect,
@@ -495,6 +496,21 @@ def test_firebird_translates_repeated_named_params_to_ordered_positional():
     assert conn.committed
 
 
+def test_openedge_translates_named_to_ordered_positional():
+    conn = FakeConnection()
+    rows = OpenEdgeDialect().execute_named(
+        conn,
+        "SELECT CustNum, Name FROM PUB.Customer WHERE Country = :country AND CustNum = :id",
+        {"country": "US", "id": 1},
+    )
+
+    sql, values = conn.cur.calls[0]
+    assert sql == "SELECT CustNum, Name FROM PUB.Customer WHERE Country = ? AND CustNum = ?"
+    assert values == ["US", 1]
+    assert rows == [{"id": 1, "status": "open"}]
+    assert conn.committed
+
+
 def test_firebird_quotes_and_qualifies_identifiers():
     dialect = FirebirdDialect()
     assert dialect.quote_ident('order "items"') == '"order ""items"""'
@@ -695,3 +711,68 @@ def test_sqlanywhere_imports_driver_only_on_connect(monkeypatch):
     assert isinstance(dialect, SqlAnywhereDialect)
     with pytest.raises(ImportError):
         dialect.connect("Legacy Orders", 5)
+
+
+def test_openedge_quotes_and_qualifies_identifiers():
+    dialect = OpenEdgeDialect()
+    assert dialect.quote_ident('cust"name') == '"cust""name"'
+    assert dialect.qualify("Customer", "PUB") == '"PUB"."Customer"'
+    assert dialect.qualify("Customer", None) == '"Customer"'
+
+
+def test_openedge_lists_base_tables_of_pub_by_default():
+    conn = FakeProcConnection([("Customer",), ("Order",)])
+
+    assert OpenEdgeDialect().list_tables(conn, None) == ["Customer", "Order"]
+    sql, params = conn.cur.calls[0]
+    assert "SYSPROGRESS.SYSTABLES" in sql and "TBLTYPE = 'T'" in sql
+    assert params == ("PUB",)
+
+    OpenEdgeDialect().list_tables(conn, "INV")
+    assert conn.cur.calls[1][1] == ("INV",)
+
+
+def test_openedge_maps_syscolumns_rows_to_column_info():
+    rows = [
+        ("CustNum", "INTEGER", "N", None),
+        ("Name", "VARCHAR", "Y", "'Anon'"),
+        ("Active", "LOGICAL", "N", "1"),
+    ]
+    conn = FakeProcConnection(rows)
+
+    columns = OpenEdgeDialect().introspect_columns(conn, "Customer", None)
+
+    sql, params = conn.cur.calls[0]
+    assert "SYSPROGRESS.SYSCOLUMNS" in sql
+    assert params == ("Customer", "PUB")
+    assert [(c.name, c.sql_type, c.nullable, c.has_default) for c in columns] == [
+        ("CustNum", "INTEGER", False, False),
+        ("Name", "VARCHAR", True, True),
+        ("Active", "LOGICAL", False, True),
+    ]
+
+
+def test_openedge_stored_procedures_report_not_supported():
+    with pytest.raises(NotImplementedError, match="not supported"):
+        OpenEdgeDialect().introspect_stored_procedures(FakeProcConnection([]), "PUB")
+
+
+def test_openedge_imports_pyodbc_only_on_connect(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyodbc", None)
+
+    dialect = build_dialect("openedge")
+    assert isinstance(dialect, OpenEdgeDialect)
+    with pytest.raises(ImportError):
+        dialect.connect("DSN=sports2000", 5)
+
+
+def test_openedge_config_accepts_tables_and_rejects_procedures():
+    from legacy2mcp.config import DbAdapterSettings
+
+    settings = DbAdapterSettings.model_validate({"dialect": "openedge", "dsn_env": "OPENEDGE_DSN"})
+    assert settings.dialect == "openedge"
+
+    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+        DbAdapterSettings.model_validate(
+            {"dialect": "openedge", "dsn_env": "OPENEDGE_DSN", "procedures": [{"name": "run_batch"}]}
+        )

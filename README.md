@@ -11,7 +11,7 @@
 # OWASP legacy2mcp
 
 **Understand any codebase, then turn the flows you approve into a safe MCP server.**<br/>
-Python, JavaScript/TypeScript and Java. Offline, no API key, nothing executed or uploaded.
+Python, JavaScript/TypeScript, Java and Kotlin. Offline, no API key, nothing executed or uploaded.
 
 <p>
   <a href="https://owasp.org/projects/legacy2mcp"><img src="https://img.shields.io/badge/level-incubator-2f80ed?style=for-the-badge" alt="Level: Incubator" /></a>
@@ -53,13 +53,13 @@ Python, JavaScript/TypeScript and Java. Offline, no API key, nothing executed or
 
 **Make your existing app AI-ready in seconds. No rewrite, no risk.**
 
-legacy2mcp is an OWASP Incubator Project that gives AI agents safe access to the applications you already have. Point it at a Python, JavaScript/TypeScript or Java codebase and it generates an MCP server, with guardrails built in, for just the parts you approve.
+legacy2mcp is an OWASP Incubator Project that gives AI agents safe access to the applications you already have. Point it at a Python, JavaScript/TypeScript, Java or Kotlin codebase and it generates an MCP server, with guardrails built in, for just the parts you approve.
 
 ### How it works
 
 ```mermaid
 flowchart LR
-  A["Your codebase<br/>Python · JS/TS · Java"] --> B["analyze<br/>entry points, flows,<br/>side effects"]
+  A["Your codebase<br/>Python · JS/TS · Java · Kotlin"] --> B["analyze<br/>entry points, flows,<br/>side effects"]
   B --> C{"Risk per flow"}
   C -->|read-only| D["report.html<br/>you tick the tools"]
   C -->|low-risk write| D
@@ -84,7 +84,7 @@ flowchart LR
 
 ## Quick start
 
-You need Python 3.10+ and a local Python, JavaScript/TypeScript or Java project.
+You need Python 3.10+ and a local Python, JavaScript/TypeScript, Java or Kotlin project.
 No API key. Nothing in your project is run or uploaded.
 
 **1. Install**
@@ -170,6 +170,8 @@ See a [sample report from a real open-source app](docs/sample-report/).
   node-cron, BullMQ, amqplib, kafkajs
 - **Java:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`),
   Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`)
+- **Kotlin:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`,
+  `@GetMapping`/…), `@Scheduled` jobs
 
 Full list, AI enrichment (optional, bring your own key) and every flag:
 [analyze guide](docs/analyze.md).

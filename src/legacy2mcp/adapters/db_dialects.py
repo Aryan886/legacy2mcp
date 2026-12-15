@@ -177,6 +177,22 @@ class DbDialect(ABC):
         columns = [col[0] for col in cursor.description]
         return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
+    def _execute_positional(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Translate `:name` placeholders to ordered positional `?` values."""
+        order: list[str] = []
+
+        def _replace(m: re.Match) -> str:
+            order.append(m.group(1))
+            return "?"
+
+        translated = _PARAM_TOKEN.sub(_replace, sql)
+        values = [params[name] for name in order]
+        cur = conn.cursor()
+        cur.execute(translated, values)
+        rows = self._rows_from_cursor(cur)
+        conn.commit()
+        return rows
+
     def _group_procedure_rows(
         self, rows: list[tuple], kind_of: Any = lambda routine_type: routine_type
     ) -> list[ProcedureInfo]:
@@ -404,19 +420,7 @@ class SqlServerDialect(DbDialect):
         return self._group_procedure_rows(rows, kind_of=lambda t: "function" if t == "FUNCTION" else "procedure")
 
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        order: list[str] = []
-
-        def _replace(m: re.Match) -> str:
-            order.append(m.group(1))
-            return "?"
-
-        translated = _PARAM_TOKEN.sub(_replace, sql)
-        values = [params[name] for name in order]
-        cur = conn.cursor()
-        cur.execute(translated, values)
-        rows = self._rows_from_cursor(cur)
-        conn.commit()
-        return rows
+        return self._execute_positional(conn, sql, params)
 
 
 class Db2Dialect(DbDialect):
@@ -1098,6 +1102,53 @@ def _sqlite_base_type(declared: str | None) -> str:
     return re.sub(r"\s*\(.*?\)", "", declared or "").strip()
 
 
+class OpenEdgeDialect(DbDialect):
+    """Progress OpenEdge SQL-92 via pyodbc; default owner is PUB."""
+
+    name = "openedge"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import pyodbc
+
+        return pyodbc.connect(dsn, timeout=int(timeout_seconds))
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        sql = (
+            "SELECT TBL FROM SYSPROGRESS.SYSTABLES "
+            "WHERE OWNER = ? AND TBLTYPE = 'T' "
+            "ORDER BY TBL"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema or "PUB",))
+        return [r[0] for r in cur.fetchall()]
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        sql = (
+            "SELECT COL, COLTYPE, NULLFLAG, DFLT_VALUE "
+            "FROM SYSPROGRESS.SYSCOLUMNS "
+            "WHERE TBL = ? AND OWNER = ? "
+            "ORDER BY ID"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (table, db_schema or "PUB"))
+        rows = cur.fetchall()
+        return [
+            ColumnInfo(
+                name=r[0],
+                sql_type=r[1],
+                nullable=(r[2] == "Y"),
+                has_default=r[3] is not None,
+            )
+            for r in rows
+        ]
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        raise NotImplementedError("OpenEdge stored-procedure introspection is not supported.")
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._execute_positional(conn, sql, params)
+
+
 _DIALECTS: dict[str, type[DbDialect]] = {
     "postgres": PostgresDialect,
     "mssql": SqlServerDialect,
@@ -1107,6 +1158,7 @@ _DIALECTS: dict[str, type[DbDialect]] = {
     "oracle": OracleDialect,
     "sqlite": SqliteDialect,
     "mysql": MySqlDialect,
+    "openedge": OpenEdgeDialect,
 }
 
 

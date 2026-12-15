@@ -34,6 +34,8 @@ adapters:
           verify_response_signature: true
           response_cert_env: "SERVICE_WSSE_SERVICE_CERT"
           timestamp_ttl_seconds: 300
+          require_response_timestamp: false
+          response_timestamp_clock_skew_seconds: 60
       allow_write_operations: false        # Create*/Update*/Delete*/… stay hidden
       include_operations: ["GetRecord", "GetRecordDetails", "SearchRecords"]
 
@@ -96,7 +98,10 @@ with RSA-SHA256 and SHA-256. The signing key, client certificate, optional key
 password, and service response certificate all come from environment
 variables. The UsernameToken itself is not covered by the signature in this
 slice. When both plugins are configured, their fixed application order is
-`UsernameToken`, then `Signature`.
+`UsernameToken`, then `Signature`. The signing key, its password, and its
+certificate are loaded and cryptographically matched while the SOAP client is
+built, so `legacy2mcp inspect` fails before the first call when that material
+is invalid.
 
 Response verification is enabled by default. In that mode,
 `response_cert_env` is required and must name the service certificate used to
@@ -111,9 +116,24 @@ responses; this explicitly accepts responses without WS-Security
 authentication. XML Signature authenticates content but does not encrypt it.
 The service certificate is used as a pinned verification certificate, not as
 a CA bundle: this mode does not perform certificate-chain or revocation
-checking, and Zeep does not enforce response Timestamp freshness. Protect and
-rotate that certificate as deployment configuration. Confidentiality and
-HTTPS server identity still come from TLS.
+checking. Protect and rotate that certificate as deployment configuration.
+Confidentiality and HTTPS server identity still come from TLS.
+
+Signed response Timestamp freshness is checked whenever the service includes
+a `wsu:Timestamp`. It must be unique, covered by the response signature, and
+contain `Created` and `Expires`; responses that are expired or not valid yet
+are rejected. The default clock skew allowance is 60 seconds and can be
+changed with `response_timestamp_clock_skew_seconds`. Body-only signatures
+remain supported by default. Set `require_response_timestamp: true` to reject
+signed responses that omit a Timestamp and require replay age enforcement on
+every response. A Timestamp that is present but unsigned is rejected even when
+`require_response_timestamp` is false. Timestamp fractions of any precision
+are accepted; values beyond microseconds are truncated for Python 3.10
+compatibility.
+
+An unsigned SOAP Fault cannot be authenticated, so it is still rejected. Its
+error is reported as an **unsigned SOAP Fault (unauthenticated)** with a
+bounded fault reason instead of the less useful generic signature failure.
 
 When any WS-Security plugin is configured, non-SOAP WSDL bindings are not
 exposed because Zeep's HTTP bindings bypass WS-Security. Calls are dispatched
@@ -122,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
 ```
 
 ```yaml
@@ -131,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere
+      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -211,6 +231,19 @@ column, primary-key, procedure, and function metadata comes from the `SYS`
 catalog; result, SQLSTATE, SQLCODE, and function-return pseudo-parameters are
 not exposed as routine inputs. A SQL Anywhere client installation providing
 the native DBCAPI library is required in addition to the Python package.
+
+`dialect: openedge` connects to Progress OpenEdge SQL92 databases over ODBC via
+`pyodbc` (`pip install "legacy2mcp[db-openedge]"`). The **Progress DataDirect
+OpenEdge ODBC driver must be installed separately** on the host. Set `dsn_env`
+to an ODBC connection string, for example:
+`Driver={Progress OpenEdge 12.8 Driver};Host=db.example.com;Port=2055;Database=sports2000;UID=sysprogress;PWD=secret`.
+A table's `schema` defaults to `PUB` (the standard OpenEdge ABL owner), identifiers
+use double quotes so hyphenated names such as `cust-num` work cleanly, and
+`discover --stored-procs` (and `procedures:`) isn't supported. Note one common
+OpenEdge SQL92 gotcha: ABL `CHARACTER` fields can store strings longer than
+their defined SQL width, and if a row exceeds that limit the OpenEdge SQL engine
+fails the whole `SELECT`. If you hit SQL-width errors against a live database,
+run Progress's `dbtool` utility to scan and widen column SQL widths first.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -503,6 +536,8 @@ against a live SAP system. Start from
 | `adapters[].config.wsse.signature.verify_response_signature` | `true` | require the response to carry a valid signature from the configured service certificate |
 | `adapters[].config.wsse.signature.response_cert_env` | required when verification is enabled | env var containing the service response-certificate file path |
 | `adapters[].config.wsse.signature.timestamp_ttl_seconds` | `300` | lifetime of the signed `wsu:Timestamp`; must be positive |
+| `adapters[].config.wsse.signature.require_response_timestamp` | `false` | reject signed responses that omit a Timestamp; any Timestamp present is always verified for freshness |
+| `adapters[].config.wsse.signature.response_timestamp_clock_skew_seconds` | `60` | non-negative clock skew allowed when checking response Timestamp freshness |
 | `adapters[].config.allow_write_operations` | `false` | expose write-like operations |
 | `adapters[].config.include_operations` | all | allowlist of operation names |
 | `adapters[].config.exclude_operations` | `[]` | denylist of operation names |
@@ -512,8 +547,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, or `sqlanywhere` |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
