@@ -200,6 +200,12 @@ functions, but `procedures:` is Postgres-only so far. `information_schema.ROUTIN
 lists the routines the user may run, so a user granted `SELECT` alone finds none: grant it
 `EXECUTE` on the database (or the global `SHOW_ROUTINE` on MySQL 8.0.20 and later) for discovery.
 
+`dialect: oracle` uses python-oracledb (`pip install "legacy2mcp[db-oracle]"`). A table's
+`name` and `schema` are matched in upper case, the way Oracle resolves an unquoted name, so
+`schema: sales` means `SALES`. A table or schema that exists only under a quoted lower- or
+mixed-case name is not supported. `columns` and `filterable_columns` must use the catalog's
+spelling, normally upper case (`[ID, STATUS]`).
+
 `dialect: db2` targets IBM Db2 LUW through `ibm_db_dbi` (`pip install
 "legacy2mcp[db-db2]"`). The DSN is the Db2 connection string held by `dsn_env`,
 for example `DATABASE=LEGACY;HOSTNAME=db.internal;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=...`.

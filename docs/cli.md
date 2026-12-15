@@ -285,7 +285,8 @@ nothing is written to the database.
 - `--db-schema` picks the schema (Oracle: the owner); the default is
   `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle and
   the DSN's database on MySQL/MariaDB (where a schema is a database).
-  Each table in the config gets that `schema`. Leave it out for SQLite: a
+  Each table in the config gets that `schema` (Oracle: written as typed,
+  matched in upper case). Leave it out for SQLite: a
   database file has the one schema, `main`.
 - `--db-tables a,b` takes only the tables named (matched without case);
   a name that isn't a base table of the schema is an error. Views are

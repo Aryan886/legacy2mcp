@@ -273,6 +273,27 @@ def test_oracle_lists_its_own_tables_or_another_owners():
     assert params == {"owner": "SALES"}
 
 
+def test_oracle_column_lookup_does_not_bind_a_reserved_word():
+    # A real Oracle refuses `:table` (ORA-01745) before the lookup even runs.
+    conn = FakeProcConnection([])
+
+    OracleDialect().introspect_columns(conn, "orders", "sales")
+    OracleDialect().introspect_columns(conn, "orders", None)
+
+    (sql, params), (own_sql, own_params) = conn.cur.calls
+    assert ":table" not in sql and "FROM all_tab_columns" in sql
+    assert params == {"tname": "ORDERS", "owner": "SALES"}
+    assert ":table" not in own_sql and "FROM user_tab_columns" in own_sql
+    assert own_params == {"tname": "ORDERS"}
+
+
+def test_oracle_qualify_uppercases_table_and_schema():
+    # The lookups above upper-case both names; the statement must not then
+    # quote the config's own spelling, which is a different Oracle object.
+    assert OracleDialect().qualify("orders", "sales") == '"SALES"."ORDERS"'
+    assert OracleDialect().qualify("orders", None) == '"ORDERS"'
+
+
 def test_mysql_translates_named_to_pyformat_and_keeps_a_literal_percent():
     conn = FakeConnection()
     rows = MySqlDialect().execute_named(

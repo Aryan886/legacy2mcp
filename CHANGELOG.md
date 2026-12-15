@@ -185,6 +185,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   validation and stopped `generate`. Such inputs are now left out of the
   generated endpoint, listed as a TODO comment in the generated config, and
   the endpoint is marked `needs_review`.
+- **Oracle table tools against a real Oracle**: the catalog lookup for a
+  table's columns bound a variable named `:table`, which Oracle rejects
+  (ORA-01745), so `init --db-dialect oracle` and a server with an Oracle
+  table failed at that lookup. `select_<table>` and `insert_<table>` now
+  also upper-case the configured table and schema the way the lookup
+  does: `name: orders` with `schema: sales` targets `SALES.ORDERS`.
 - **analyze: Flask `add_url_rule()` and `MethodView` routes** (#214): routes
   registered with `app.add_url_rule(rule, view_func=...)` (positional or
   keyword, with Blueprint prefixes and `methods=`) and class-based views via

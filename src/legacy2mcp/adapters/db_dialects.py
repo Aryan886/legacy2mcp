@@ -703,6 +703,12 @@ class OracleDialect(DbDialect):
 
         return oracledb.connect(dsn, tcp_connect_timeout=timeout_seconds)
 
+    def qualify(self, table: str, db_schema: str | None) -> str:
+        # The catalog lookups below upper-case both names, the way Oracle
+        # resolves an unquoted identifier. Quote that same spelling here so
+        # a statement runs against the table whose columns were read.
+        return super().qualify(table.upper(), db_schema.upper() if db_schema else None)
+
     def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
         # user_tables is the connecting user's own schema; all_tables with an
         # owner is another schema the user can see. Neither lists views.
@@ -721,18 +727,18 @@ class OracleDialect(DbDialect):
             sql = (
                 "SELECT column_name, data_type, nullable, data_default "
                 "FROM all_tab_columns "
-                "WHERE table_name = :table AND owner = :owner "
+                "WHERE table_name = :tname AND owner = :owner "
                 "ORDER BY column_id"
             )
-            params = {"table": table.upper(), "owner": db_schema.upper()}
+            params = {"tname": table.upper(), "owner": db_schema.upper()}
         else:
             sql = (
                 "SELECT column_name, data_type, nullable, data_default "
                 "FROM user_tab_columns "
-                "WHERE table_name = :table "
+                "WHERE table_name = :tname "
                 "ORDER BY column_id"
             )
-            params = {"table": table.upper()}
+            params = {"tname": table.upper()}
         cur = conn.cursor()
         cur.execute(sql, params)
         rows = cur.fetchall()
