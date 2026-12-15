@@ -217,6 +217,52 @@ def test_discover_resolves_ref_request_body(monkeypatch):
     assert params["status"].required is False
 
 
+def test_discover_reads_json_body_with_media_type_parameters(monkeypatch):
+    # Spring's APPLICATION_JSON_UTF8_VALUE gives `application/json;charset=UTF-8`;
+    # media types are case-insensitive too. Neither is a different body format.
+    spec = {
+        "paths": {
+            "/orders": {
+                "post": {
+                    "operationId": "createOrder",
+                    "requestBody": {
+                        "content": {
+                            "application/json;charset=UTF-8": {
+                                "schema": {"type": "object", "required": ["total"], "properties": {"total": {"type": "number"}}}
+                            }
+                        }
+                    },
+                }
+            },
+            "/notes": {
+                "post": {
+                    "operationId": "addNote",
+                    "requestBody": {"content": {"Application/JSON": {"schema": {"properties": {"text": {"type": "string"}}}}}},
+                }
+            },
+            "/upload": {
+                "post": {
+                    "operationId": "upload",
+                    "requestBody": {"content": {"application/xml": {"schema": {"properties": {"doc": {"type": "string"}}}}}},
+                }
+            },
+        }
+    }
+    monkeypatch.setattr(
+        "requests.get", lambda url, timeout, **kwargs: _FakeResponse(200, spec) if url.endswith("/openapi.json") else _FakeResponse(404)
+    )
+
+    routes = {r.name: r for r in openapi.discover("https://api.example.com")}
+
+    order = {p.name: p for p in routes["createOrder"].params}
+    assert sorted(order) == ["total"]
+    assert order["total"].location == "body"
+    assert order["total"].type == "number"
+    assert order["total"].required is True
+    assert [p.name for p in routes["addNote"].params] == ["text"]
+    assert routes["upload"].params == []
+
+
 def test_discover_resolves_ref_parameters(monkeypatch):
     spec = {
         "components": {

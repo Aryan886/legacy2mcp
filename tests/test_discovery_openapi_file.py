@@ -360,6 +360,46 @@ def test_nullable_enum_reaches_the_generated_endpoint():
     assert "enum" not in create_params["note"]
 
 
+_CHARSET_BODY_SPEC = {
+    "openapi": "3.0.1",
+    "paths": {
+        "/orders": {
+            "post": {
+                "operationId": "createOrder",
+                "requestBody": {
+                    "content": {
+                        "application/json;charset=UTF-8": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["total"],
+                                "properties": {
+                                    "total": {"type": "number"},
+                                    "channel": {"type": "string", "enum": ["web", "store"]},
+                                },
+                            }
+                        }
+                    }
+                },
+            }
+        }
+    },
+}
+
+
+def test_json_body_with_charset_reaches_the_generated_endpoint():
+    contract = contract_from_spec(_CHARSET_BODY_SPEC, "spec.json")
+    fields = {f.name: f for f in contract.operations[0].fields}
+    assert sorted(fields) == ["channel", "total"]
+    assert fields["channel"].enum == ["web", "store"]
+
+    config, _todos = build_config_from_contract(contract)
+    Legacy2McpConfig.model_validate(config)
+    endpoints = {e["name"]: e for e in config["adapters"][0]["config"]["endpoints"]}
+    params = {p["name"]: p for p in endpoints["createOrder"]["params"]}
+    assert params["total"] == {"name": "total", "location": "body", "type": "number", "required": True}
+    assert params["channel"]["enum"] == ["web", "store"]
+
+
 def test_unresolvable_ref_parameter_is_skipped():
     spec = {
         "paths": {

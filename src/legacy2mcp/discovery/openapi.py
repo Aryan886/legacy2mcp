@@ -85,13 +85,26 @@ def _parameter_schema(spec: dict, param: dict) -> dict:
     return param
 
 
+def _json_media(content: Any) -> dict:
+    """The `application/json` entry of a `content` map. Media types are
+    case-insensitive and may carry parameters, so a Spring service that
+    declares `application/json;charset=UTF-8` (or `Application/JSON`) still
+    takes the JSON body the rest adapter sends."""
+    if not isinstance(content, dict):
+        return {}
+    for media_type, media in content.items():
+        if str(media_type).split(";", 1)[0].strip().lower() == "application/json":
+            return media if isinstance(media, dict) else {}
+    return {}
+
+
 def _json_body_schema(spec: dict, operation: dict) -> dict:
     """The operation's JSON request body schema. `requestBody` itself may be
     a local `$ref` to a shared `#/components/requestBodies/...` entry rather
     than an inline object, so resolve it before reading `content`, then
     resolve the schema the same way."""
     request_body = _resolve_ref(spec, operation.get("requestBody"))
-    raw_schema = (request_body.get("content") or {}).get("application/json", {}).get("schema", {})
+    raw_schema = _json_media(request_body.get("content")).get("schema", {})
     return _resolve_ref(spec, raw_schema)
 
 

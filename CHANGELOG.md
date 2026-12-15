@@ -198,6 +198,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `nullable: true`, or 3.1 `type: [string, "null"]`) lost the whole enum,
   so the generated tool accepted any value. The `null` entry is now left
   out and the other values are kept.
+- **OpenAPI discovery reads a JSON body declared with media type
+  parameters**: a request body listed under `application/json;charset=UTF-8`
+  (what Spring's `APPLICATION_JSON_UTF8_VALUE` produces) or another casing
+  such as `Application/JSON` was not recognised as JSON, so the operation
+  came out with no body fields. Both `discover --openapi-file` and
+  `init --rest-url` now match the media type case-insensitively and ignore
+  its parameters.
 - **OpenAPI discovery resolves a `$ref` request body**: a `requestBody`
   given as `$ref: '#/components/requestBodies/Order'` has no `content` of
   its own, so the operation came out with no body fields and the generated
