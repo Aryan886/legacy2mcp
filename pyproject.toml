@@ -14,7 +14,7 @@ keywords = [
     "mcp", "model-context-protocol", "soap", "wsdl", "ai-agents", "llm",
     "legacy-modernization", "enterprise-integration", "zeep", "claude",
     "database", "postgres", "sql-server", "oracle", "mysql", "mariadb",
-    "sql-anywhere", "openedge",
+    "sql-anywhere", "openedge", "access",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -67,6 +67,7 @@ analyze = [
 # no DB driver dependency; the adapter imports these lazily per dialect.
 db-postgres = ["psycopg[binary]>=3.1,<4"]
 db-mssql = ["pyodbc>=5.0,<6"]
+db-access = ["pyodbc>=5.0,<6"]
 db-oracle = ["oracledb>=2.0,<27"]
 db-mysql = ["PyMySQL[rsa]>=1.1,<3"]
 db-db2 = ["ibm_db>=3.2,<4"]

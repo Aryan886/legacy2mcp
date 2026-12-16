@@ -1154,6 +1154,7 @@ def main() -> None:
         choices=[
             "postgres",
             "mssql",
+            "access",
             "oracle",
             "sqlite",
             "mysql",

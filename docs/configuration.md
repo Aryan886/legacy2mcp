@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -184,6 +184,23 @@ off SQLite itself refuses any statement that would change it, and a path that do
 is an error rather than a new empty database. SQLite has no stored procedures, so
 `procedures:` doesn't apply to it. The dialect needs SQLite 3.26 or newer, which is what
 `python -c "import sqlite3; print(sqlite3.sqlite_version)"` prints.
+
+`dialect: access` supports Microsoft Access `.mdb` and `.accdb` files through pyodbc
+(`pip install "legacy2mcp[db-access]"`). The Microsoft Access ODBC driver must also be
+installed on the host; Microsoft's driver is primarily available on Windows, and the
+application and driver bitness must match. Put either a DSN name or an ODBC connection
+string in the environment variable named by `db_dsn_env` (for example `ACCESS_DB_DSN`),
+never in the YAML file. Values that look like recognized ODBC attributes (`DSN=`,
+`DRIVER=`, `DBQ=`, and related keys) are treated as connection strings; other values are
+treated as DSN names. Prefix an ambiguous DSN name with `DSN:` (for example
+`DSN:DSN=archive`) to force DSN interpretation. The dialect requests ODBC read-only access and sets the Access
+driver's `READONLY=TRUE` connection option by default. Access's ODBC driver documentation
+states that the generic ODBC read-only attribute does not prevent updates; use the
+driver's file-read-only option and filesystem permissions as enforcement. Writes require
+`allow_write_operations: true`. Access has no database schemas, so omit table `schema`.
+Saved queries are not treated as stored procedures; procedure introspection is unsupported.
+The optional pyodbc package does not install the Microsoft driver, and no live Access
+integration is implied on platforms without it.
 
 `dialect: mysql` covers MySQL and MariaDB, through PyMySQL (`pip install
 "legacy2mcp[db-mysql]"`). The DSN is a URL, `mysql://user:password@host:3306/database`,
@@ -553,8 +570,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |

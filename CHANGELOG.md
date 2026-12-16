@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Microsoft Access database dialect** (#93): `dialect: access` supports
+  `.mdb` and `.accdb` table metadata and parameterized queries through optional
+  pyodbc. It requests read-only access by default and does not treat saved
+  queries as stored procedures; the Microsoft Access ODBC driver is required.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,

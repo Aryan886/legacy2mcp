@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from legacy2mcp.adapters.base import AdapterError
 from legacy2mcp.adapters.db_dialects import (
+    AccessDialect,
     Db2Dialect,
     FirebirdDialect,
     MySqlDialect,
@@ -22,6 +24,7 @@ from legacy2mcp.adapters.db_dialects import (
     PostgresDialect,
     SqlAnywhereDialect,
     SqlServerDialect,
+    _access_connection_string,
     build_dialect,
 )
 
@@ -113,6 +116,240 @@ def test_sqlserver_translates_named_to_ordered_positional():
     sql, values = conn.cur.calls[0]
     assert sql == "SELECT id, status FROM orders WHERE status = ? AND id = ?"
     assert values == ["open", 1]
+
+
+def test_access_registered_and_named_parameters_preserve_repetitions():
+    assert isinstance(build_dialect("access"), AccessDialect)
+    conn = FakeConnection()
+    rows = AccessDialect().execute_named(
+        conn, "SELECT * FROM [orders] WHERE [status]=:status OR [previous]=:status", {"status": "open"}
+    )
+    assert conn.cur.calls[0] == (
+        "SELECT * FROM [orders] WHERE [status]=? OR [previous]=?", ["open", "open"]
+    )
+    assert rows == [{"id": 1, "status": "open"}]
+
+
+def test_access_imports_pyodbc_lazily_and_sets_readonly_and_timeout(monkeypatch):
+    calls = []
+    imports = []
+    fake_driver = SimpleNamespace(SQL_ATTR_ACCESS_MODE=101, SQL_MODE_READ_ONLY=1,
+                                  connect=lambda dsn, **kwargs: calls.append((dsn, kwargs)) or "conn")
+    original_import = __import__
+
+    def tracked_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            imports.append(name)
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", tracked_import)
+    dialect = build_dialect("access")
+    assert imports == []
+    assert dialect.connect("DSN=legacy;PWD=secret;READONLY=FALSE", 4.8) == "conn"
+    assert imports == ["pyodbc"]
+    dsn, kwargs = calls[0]
+    assert dsn == "DSN=legacy;PWD=secret;READONLY=TRUE"
+    assert kwargs == {"timeout": 4, "attrs_before": {101: 1}}
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("DSN:archive}", "DSN={archive}}};READONLY=TRUE"),
+        ("DSN:{archive", "DSN={{archive};READONLY=TRUE"),
+        ("DSN:archive;backup", "DSN={archive;backup};READONLY=TRUE"),
+        (
+            "DSN:READONLY=FALSE;PWD=secret",
+            "DSN={READONLY=FALSE;PWD=secret};READONLY=TRUE",
+        ),
+    ],
+)
+def test_access_forced_dsn_is_literal_and_readonly(dsn, expected):
+    assert _access_connection_string(dsn, read_only=True) == expected
+
+
+def test_access_forced_dsn_rejects_empty_value():
+    with pytest.raises(ValueError, match="forced Access DSN name.*must not be empty"):
+        _access_connection_string("DSN:", read_only=True)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("ACCESS_DSN", "DSN=ACCESS_DSN;READONLY=TRUE"),
+        ("legacy=production", "DSN={legacy=production};READONLY=TRUE"),
+        ("legacy;production", "DSN={legacy;production};READONLY=TRUE"),
+        ("DSN:DSN=legacy", "DSN={DSN=legacy};READONLY=TRUE"),
+        (
+            "DRIVER={Microsoft Access; ACE};DBQ={C:\\data\\x}}y.accdb};pWd=secret;readonly=FALSE",
+            "DRIVER={Microsoft Access; ACE};DBQ={C:\\data\\x}}y.accdb};pWd=secret;READONLY=TRUE",
+        ),
+        (
+            "DSN=legacy;PWD={a;b}}c};ReadOnly=0",
+            "DSN=legacy;PWD={a;b}}c};READONLY=TRUE",
+        ),
+    ],
+)
+def test_access_readonly_connection_string_parsing(monkeypatch, dsn, expected):
+    calls = []
+    fake_driver = SimpleNamespace(
+        SQL_ATTR_ACCESS_MODE=101,
+        SQL_MODE_READ_ONLY=1,
+        connect=lambda value, **kwargs: calls.append((value, kwargs)),
+    )
+    original_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    AccessDialect().connect(dsn, 5)
+    assert calls[0][0] == expected
+    assert calls[0][1]["attrs_before"] == {101: 1}
+
+
+@pytest.mark.parametrize("dsn", ["DSN={broken", "DSN=broken}", "DSN={closed}}"])
+def test_access_rejects_malformed_connection_braces(monkeypatch, dsn):
+    fake_driver = SimpleNamespace(SQL_ATTR_ACCESS_MODE=101, SQL_MODE_READ_ONLY=1)
+    monkeypatch.setitem(sys.modules, "pyodbc", fake_driver)
+    with pytest.raises(ValueError, match="Malformed ODBC connection string"):
+        AccessDialect().connect(dsn, 5)
+
+
+def test_access_write_opt_in_does_not_set_readonly(monkeypatch):
+    calls = []
+    fake_driver = SimpleNamespace(connect=lambda dsn, **kwargs: calls.append((dsn, kwargs)))
+
+    original_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    AccessDialect(allow_writes=True).connect("DSN=legacy;ReadOnly=TRUE", 15)
+    assert calls == [("DSN=legacy;ReadOnly=TRUE", {"timeout": 15})]
+
+
+@pytest.mark.parametrize("identifier", ["", "bad\nname", "bad\x00name", "bad\x7fname", "bad[name", "bad]name"])
+def test_access_rejects_invalid_identifiers(identifier):
+    with pytest.raises(ValueError, match="Invalid Microsoft Access identifier"):
+        AccessDialect().quote_ident(identifier)
+
+
+def test_access_quotes_valid_identifiers_with_spaces():
+    assert AccessDialect().quote_ident("Order Details") == "[Order Details]"
+
+
+class FakeAccessCatalogCursor:
+    def __init__(self, tables=None, columns=None, primary_keys=None):
+        self.table_rows = tables or []
+        self.column_rows = columns or []
+        self.primary_key_rows = primary_keys or []
+        self.calls = []
+
+    def tables(self, **kwargs):
+        self.calls.append(("tables", kwargs))
+        return FakeProcCursor(self.table_rows)
+
+    def columns(self, **kwargs):
+        self.calls.append(("columns", kwargs))
+        return FakeProcCursor(self.column_rows)
+
+    def primaryKeys(self, **kwargs):
+        self.calls.append(("primaryKeys", kwargs))
+        return FakeProcCursor(self.primary_key_rows)
+
+
+class FakeAccessConnection:
+    def __init__(self, cursor):
+        self.cur = cursor
+
+    def cursor(self):
+        return self.cur
+
+
+def test_access_tables_uses_odbc_catalog_and_filters_non_user_objects():
+    cursor = FakeAccessCatalogCursor(tables=[
+        SimpleNamespace(table_name="Orders", table_type="TABLE"),
+        SimpleNamespace(table_name="OrdersView", table_type="VIEW"),
+        SimpleNamespace(table_name="MSysObjects", table_type="TABLE"),
+        SimpleNamespace(table_name="USysSettings", table_type="TABLE"),
+    ])
+    assert AccessDialect().list_tables(FakeAccessConnection(cursor), None) == ["Orders"]
+    assert cursor.calls == [("tables", {"tableType": "TABLE"})]
+    assert AccessDialect().list_tables(FakeAccessConnection(FakeAccessCatalogCursor()), None) == []
+
+
+def test_access_builds_without_pyodbc_and_imports_it_only_when_connecting(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyodbc", None)
+    assert isinstance(build_dialect("access"), AccessDialect)
+    with pytest.raises(ImportError):
+        build_dialect("access").connect("DSN=legacy", 5)
+
+
+def test_access_columns_map_metadata_order_nullability_defaults_and_composite_pk():
+    cursor = FakeAccessCatalogCursor(
+        columns=[
+            SimpleNamespace(column_name="second", type_name="INTEGER", nullable=0,
+                            column_def=None, ordinal_position=2),
+            SimpleNamespace(column_name="first", type_name="TEXT", nullable=2,
+                            column_def="'x'", ordinal_position=1),
+        ],
+        primary_keys=[SimpleNamespace(column_name="first"), SimpleNamespace(column_name="second")],
+    )
+    columns = AccessDialect().introspect_columns(FakeAccessConnection(cursor), "Items", None)
+    assert cursor.calls == [("columns", {"table": "Items"}), ("primaryKeys", {"table": "Items"})]
+    assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
+        ("first", "TEXT", True, True, True),
+        ("second", "INTEGER", False, False, True),
+    ]
+
+
+def test_access_missing_and_unknown_column_metadata_is_conservative():
+    cursor = FakeAccessCatalogCursor(
+        columns=[
+            SimpleNamespace(column_name="unknowns", type_name=None, nullable=2,
+                            ordinal_position=1),
+            SimpleNamespace(column_name="missing", ordinal_position=None),
+            SimpleNamespace(column_name="known_no_default", type_name="TEXT", nullable=0,
+                            column_def=None, ordinal_position=3),
+        ],
+    )
+    columns = AccessDialect().introspect_columns(FakeAccessConnection(cursor), "Items", None)
+    assert [(c.name, c.sql_type, c.nullable, c.has_default) for c in columns] == [
+        ("unknowns", "UNKNOWN", True, True),
+        ("missing", "UNKNOWN", True, True),
+        ("known_no_default", "TEXT", False, False),
+    ]
+
+
+def test_access_schema_procedures_and_identifier_rules():
+    dialect = AccessDialect()
+    assert dialect.quote_ident("Order Details") == "[Order Details]"
+    with pytest.raises(ValueError):
+        dialect.quote_ident("bad]name")
+    with pytest.raises(AdapterError, match="does not support database schemas"):
+        dialect.qualify("Items", "dbo")
+    with pytest.raises(AdapterError, match="does not support database schemas"):
+        dialect.list_tables(FakeAccessConnection(FakeAccessCatalogCursor()), "dbo")
+    with pytest.raises(NotImplementedError, match="saved queries are not stored procedures"):
+        dialect.introspect_stored_procedures(None, None)
+
+
+def test_access_config_accepts_tables_but_rejects_procedures():
+    from legacy2mcp.config import DbAdapterSettings
+
+    settings = DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
+        "tables": [{"name": "Items", "operations": ["select"], "columns": ["ID"]}]})
+    assert settings.dialect == "access"
+    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+        DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
+            "procedures": [{"name": "SavedThing"}]})
 
 
 def test_db2_translates_repeated_named_params_to_ordered_positional():

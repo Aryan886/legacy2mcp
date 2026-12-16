@@ -310,6 +310,7 @@ class DbAdapterSettings(BaseModel):
     dialect: Literal[
         "postgres",
         "mssql",
+        "access",
         "oracle",
         "sqlite",
         "mysql",
