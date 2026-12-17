@@ -12,6 +12,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
   queries as stored procedures; the Microsoft Access ODBC driver is required.
+- **Next.js server actions** (#243): the JavaScript/TypeScript analyzer now
+  treats a module whose first statement is the `"use server"` directive as a
+  server-action module and emits one entry point per exported async function,
+  kind `http_route` with method `POST`. A server action has no URL, so the
+  entry point's `path` stays unset and the action is named
+  `POST action <qualname>`: `generate` reports it for review instead of wiring
+  a route that doesn't exist. `"use client"` modules, exported synchronous
+  helpers and the directive inside a function are left alone.
+- **NestJS parameter decorators** (#237): the JavaScript/TypeScript
+  analyzer now extracts HTTP parameters declared using `@Param()`,
+  `@Query()`, and `@Body()`, including parameter names, types, and
+  requiredness. Supports aliased and namespace imports.
+- **Apache Cassandra / ScyllaDB adapter** (#100): `type: cassandra` exposes one
+  `select_<table>` tool per allowlisted table, with its columns, partition key and
+  clustering columns read from `system_schema` at startup. Every partition-key column
+  is a required argument, the first clustering column takes an optional
+  `<column>_min` / `<column>_max` range, and results are capped by `max_rows`. The
+  statement text is assembled from introspected identifiers and executed as a
+  prepared statement only, so no CQL text ever comes from the model, and the adapter
+  generates no write tools at all. Bound values are converted from their JSON form into
+  the Python types the driver's serializers need (`uuid`/`timeuuid`, `timestamp`, `date`,
+  `time`, `blob`, `decimal`, `inet`), an unparseable value is an `AdapterError` before
+  any CQL runs, prepare/execute run off the event loop, and keyspace and table names are
+  looked up case-insensitively. `cassandra-driver` is a lazy optional extra:
+  `pip install "legacy2mcp[cassandra]"`.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
@@ -36,6 +61,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
   remain environment-only, and the core install does not import the driver.
+- **Teradata database dialect** (#90): the database adapter can connect
+  through the optional `teradatasql` driver, introspect tables (including
+  NoPI tables), columns and SQL and external stored procedures from the `DBC`
+  views (primary keys from the primary index for now), and bind named query
+  values positionally. Catalog reads use the access-restricted `VX` views.
+  External procedures are untested against a live system. `max_rows` is
+  applied after rows are fetched, so the docs and the example config advise
+  a low cap (50) on large tables. DSNs remain environment-only, and the core
+  install does not import the driver.
 - **Firebird database dialect** (#92): the database adapter can connect
   through the optional `firebird-driver`, introspect user tables, columns,
   primary keys and stored procedures from the `RDB$` catalogs, and bind
@@ -196,6 +230,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
+
+- **REST endpoints with a non-GET method and no `write: true`** were exposed
+  even with `allow_write_operations: false`. A POST, PUT, PATCH or DELETE
+  endpoint now counts as a write however it was written.
 
 - **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
   a generated REST endpoint takes path, query and JSON body inputs only, so

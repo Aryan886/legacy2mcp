@@ -19,8 +19,8 @@ shows where everything lives.
 4. **Koa / koa-router routes** (`router.get("/x", handler)`). *File:* `analyzers/javascript.py`.
 5. **NestJS controllers.** `@Controller("orders")` + `@Get(":id")` decorators
    in TypeScript.
-6. **Next.js server actions.** Functions in files starting with `"use server"`
-   as entry points of kind `http_route` with method `POST`.
+6. ~~**Next.js server actions.** Functions in files starting with `"use server"`
+   as entry points of kind `http_route` with method `POST`.~~ Done (#243).
 
 ## Side effects
 

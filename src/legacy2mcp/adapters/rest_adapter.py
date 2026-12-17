@@ -77,9 +77,9 @@ class RestAdapter(BaseAdapter):
         tools: list[ToolDefinition] = []
 
         for endpoint in self.settings.endpoints:
-            if endpoint.write and not self.settings.allow_write_operations:
+            if endpoint.is_write and not self.settings.allow_write_operations:
                 logger.info(
-                    "Skipping REST endpoint '%s' on adapter '%s': marked write=true and "
+                    "Skipping REST endpoint '%s' on adapter '%s': a write (write=true or a non-GET method) and "
                     "allow_write_operations is false.",
                     endpoint.name,
                     self.adapter_id,
@@ -122,8 +122,8 @@ class RestAdapter(BaseAdapter):
                 "adapter_id": self.adapter_id,
                 "rest_method": endpoint.method,
                 "rest_path": endpoint.path,
-                "write": endpoint.write,
-                "side_effect": "write" if endpoint.write else "read",
+                "write": endpoint.is_write,
+                "side_effect": "write" if endpoint.is_write else "read",
                 "confidence": endpoint.confidence,
                 "error_codes": endpoint.error_codes,
                 "param_enums": param_enums,

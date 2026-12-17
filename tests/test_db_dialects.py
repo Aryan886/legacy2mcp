@@ -24,6 +24,7 @@ from legacy2mcp.adapters.db_dialects import (
     PostgresDialect,
     SqlAnywhereDialect,
     SqlServerDialect,
+    TeradataDialect,
     _access_connection_string,
     build_dialect,
 )
@@ -1034,3 +1035,205 @@ def test_openedge_config_accepts_tables_and_rejects_procedures():
         DbAdapterSettings.model_validate(
             {"dialect": "openedge", "dsn_env": "OPENEDGE_DSN", "procedures": [{"name": "run_batch"}]}
         )
+
+
+def test_teradata_is_a_registered_dialect_the_config_accepts():
+    from legacy2mcp.config import DbAdapterSettings
+
+    assert isinstance(build_dialect("teradata"), TeradataDialect)
+    settings = DbAdapterSettings.model_validate({"dialect": "teradata", "dsn_env": "LEGACY_DB_DSN"})
+    assert settings.dialect == "teradata"
+
+
+def test_teradata_quotes_and_qualifies_identifiers():
+    dialect = TeradataDialect()
+    assert dialect.quote_ident('order "items"') == '"order ""items"""'
+    assert dialect.qualify("ORDERS", "SALES") == '"SALES"."ORDERS"'
+    assert dialect.qualify("ORDERS", None) == '"ORDERS"'
+
+
+def test_teradata_lists_base_tables_and_uses_the_default_database_by_default():
+    conn = FakeProcConnection([("CUSTOMERS",), ("ORDERS",)])
+
+    assert TeradataDialect().list_tables(conn, None) == ["CUSTOMERS", "ORDERS"]
+    sql, params = conn.cur.calls[0]
+    assert "DBC.TablesVX" in sql and "TableKind IN ('T', 'O')" in sql  # 'O': NoPI tables
+    assert "TRIM(TableName)" in sql
+    assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
+    assert params == (None,)
+
+    TeradataDialect().list_tables(conn, "SALES")
+    assert conn.cur.calls[1][1] == ("SALES",)
+
+
+def test_teradata_maps_catalog_rows_to_column_info():
+    rows = [
+        ("ID", "I8", "N", None, "GA", 1),
+        ("STATUS", "CV", "N", "'open'", None, 0),
+        ("QTY", "I", "Y", None, None, 0),
+        ("TOTAL", "D", "N", None, None, 0),
+        ("CREATED", "TS", "Y", None, None, 0),
+        ("RATE", "N", "Y", None, None, 0),
+        ("SHIPPED_AT", "SZ", "Y", None, None, 0),
+        ("CUTOFF", "TZ", "Y", None, None, 0),
+        ("PAYLOAD", "JN", "Y", None, None, 0),
+    ]
+    conn = FakeProcConnection(rows)
+
+    columns = TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert "DBC.ColumnsVX" in sql and "DBC.IndicesVX" in sql
+    assert "ORDER BY c.ColumnId" in sql
+    assert params == ("P", "SALES", "ORDERS")
+    assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
+        ("ID", "BIGINT", False, True, True),
+        ("STATUS", "VARCHAR", False, True, False),
+        ("QTY", "INTEGER", True, False, False),
+        ("TOTAL", "DECIMAL", False, False, False),
+        ("CREATED", "TIMESTAMP", True, False, False),
+        ("RATE", "NUMBER", True, False, False),
+        ("SHIPPED_AT", "TIMESTAMP WITH TIME ZONE", True, False, False),
+        ("CUTOFF", "TIME WITH TIME ZONE", True, False, False),
+        ("PAYLOAD", "JN", True, False, False),
+    ]
+
+
+def test_teradata_maps_a_padded_type_code_and_a_view_columns_null_type():
+    # ColumnType is CHAR(2), so INTEGER can arrive as "I ". A view's columns
+    # have a NULL ColumnType, which must become "" (an open string schema)
+    # rather than None, which sql_type_to_jsonschema can't take.
+    from legacy2mcp.schema.sql_to_jsonschema import sql_type_to_jsonschema
+
+    conn = FakeProcConnection(
+        [("QTY", "I ", "Y", None, None, 0), ("V_NOTE", None, "Y", None, None, 0)]
+    )
+
+    qty, note = TeradataDialect().introspect_columns(conn, "V_ORDERS", "SALES")
+
+    assert qty.sql_type == "INTEGER"
+    assert note.sql_type == ""
+    assert sql_type_to_jsonschema(note.sql_type) == {"type": "string"}
+
+
+def test_teradata_trims_padded_type_codes_and_names_in_the_catalog_query():
+    # ColumnType is CHAR(2), so the catalog holds "I " for INTEGER. The query
+    # trims it before the code is looked up.
+    conn = FakeProcConnection([])
+
+    TeradataDialect().introspect_columns(conn, "ORDERS", None)
+
+    sql, params = conn.cur.calls[0]
+    assert "TRIM(c.ColumnType)" in sql and "TRIM(c.ColumnName)" in sql
+    assert params == ("P", None, "ORDERS")
+
+
+def test_teradata_primary_key_comes_from_the_primary_index_type():
+    conn = FakeProcConnection([])
+
+    TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert "i.IndexType = ?" in sql
+    assert params[0] == TeradataDialect.primary_key_index_type == "P"
+
+
+def test_teradata_groups_procedure_rows_and_defaults_to_the_current_database():
+    rows = [
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_ORDER_ID", "I", "IN"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NEW_TOTAL", "D", "OUT"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NOTE", "CV", "INOUT"),
+        ("PING", "PROCEDURE", None, None, None),
+    ]
+    conn = FakeProcConnection(rows)
+
+    procs = {p.name: p for p in TeradataDialect().introspect_stored_procedures(conn, None)}
+
+    sql, params = conn.cur.calls[0]
+    assert "DBC.TablesVX" in sql and "DBC.ColumnsVX" in sql
+    assert "TableKind IN ('P', 'E')" in sql and "SPParameterType" in sql  # 'E': external
+    assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
+    assert params == (None,)
+    assert all(p.kind == "procedure" for p in procs.values())
+    assert [(p.name, p.sql_type, p.mode) for p in procs["APPLY_DISCOUNT"].params] == [
+        ("P_ORDER_ID", "INTEGER", "IN"),
+        ("P_NEW_TOTAL", "DECIMAL", "OUT"),
+        ("P_NOTE", "VARCHAR", "INOUT"),
+    ]
+    assert procs["PING"].params == []
+
+
+def test_teradata_procedure_query_binds_the_database_and_trims_padded_names():
+    conn = FakeProcConnection([("PING", "PROCEDURE", "P_X", "JN", "IN")])
+
+    procs = TeradataDialect().introspect_stored_procedures(conn, "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert params == ("SALES",)
+    assert "TRIM(t.TableName)" in sql and "TRIM(c.ColumnName)" in sql
+    assert "TRIM(c.ColumnType)" in sql
+    assert "ORDER BY t.TableName, c.ColumnId" in sql
+    assert procs[0].params[0].sql_type == "JN"
+
+
+def test_teradata_translates_repeated_named_params_to_ordered_positional():
+    conn = FakeConnection()
+    rows = TeradataDialect().execute_named(
+        conn,
+        "SELECT id FROM orders WHERE status = :status OR previous_status = :status AND id = :id",
+        {"status": "open", "id": 7},
+    )
+
+    sql, values = conn.cur.calls[0]
+    assert sql == "SELECT id FROM orders WHERE status = ? OR previous_status = ? AND id = ?"
+    assert values == ["open", "open", 7]
+    assert rows == [{"id": 1, "status": "open"}]
+
+
+def test_teradata_execute_named_leaves_committing_to_auto_commit():
+    # teradatasql runs with auto-commit on, and its docs say not to call
+    # commit() then.
+    conn = FakeConnection()
+
+    TeradataDialect().execute_named(conn, "SELECT id FROM orders WHERE id = :id", {"id": 7})
+
+    assert not conn.committed
+
+
+def test_teradata_execute_named_returns_no_rows_for_a_statement_without_a_result_set():
+    conn = FakeConnection()
+    conn.cur.description = None
+
+    rows = TeradataDialect().execute_named(
+        conn, "INSERT INTO orders (id, status) VALUES (:id, :status)", {"id": 7, "status": "open"}
+    )
+
+    assert rows == []
+    assert conn.cur.calls[0] == ("INSERT INTO orders (id, status) VALUES (?, ?)", [7, "open"])
+
+
+@pytest.mark.parametrize(("timeout", "expected"), [(7.9, "7"), (0.2, "1")])
+def test_teradata_connect_passes_the_logon_timeout_and_keeps_the_dsn_opaque(
+    monkeypatch, timeout, expected
+):
+    calls = []
+
+    def connect(dsn, **kwargs):
+        calls.append((dsn, kwargs))
+        return object()
+
+    monkeypatch.setitem(sys.modules, "teradatasql", SimpleNamespace(connect=connect))
+
+    dsn = '{"host": "td.internal", "user": "app", "password": "s3cret"}'
+    TeradataDialect().connect(dsn, timeout)
+
+    assert calls == [(dsn, {"logon_timeout": expected})]
+
+
+def test_teradata_driver_is_imported_only_when_connect_is_called(monkeypatch):
+    monkeypatch.setitem(sys.modules, "teradatasql", None)
+
+    dialect = build_dialect("teradata")
+    assert isinstance(dialect, TeradataDialect)
+    with pytest.raises(ImportError):
+        dialect.connect('{"host": "td.internal"}', 5)
