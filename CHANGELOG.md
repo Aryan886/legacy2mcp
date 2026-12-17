@@ -61,6 +61,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
   remain environment-only, and the core install does not import the driver.
+- **Teradata database dialect** (#90): the database adapter can connect
+  through the optional `teradatasql` driver, introspect tables (including
+  NoPI tables), columns and SQL and external stored procedures from the `DBC`
+  views (primary keys from the primary index for now), and bind named query
+  values positionally. Catalog reads use the access-restricted `VX` views.
+  External procedures are untested against a live system. `max_rows` is
+  applied after rows are fetched, so the docs and the example config advise
+  a low cap (50) on large tables. DSNs remain environment-only, and the core
+  install does not import the driver.
 - **Firebird database dialect** (#92): the database adapter can connect
   through the optional `firebird-driver`, introspect user tables, columns,
   primary keys and stored procedures from the `RDB$` catalogs, and bind

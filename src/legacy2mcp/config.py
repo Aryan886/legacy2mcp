@@ -315,6 +315,7 @@ class DbAdapterSettings(BaseModel):
         "sqlite",
         "mysql",
         "db2",
+        "teradata",
         "firebird",
         "sqlanywhere",
         "openedge",

@@ -663,6 +663,126 @@ class Db2Dialect(DbDialect):
         return rows
 
 
+# DBC.ColumnsVX.ColumnType is a short code, not a type name. Map the common
+# ones to names sql_to_jsonschema matches on; anything else passes through.
+_TERADATA_COLUMN_TYPES: dict[str, str] = {
+    "CV": "VARCHAR",
+    "CF": "CHAR",
+    "CO": "CLOB",
+    "I": "INTEGER",
+    "I2": "SMALLINT",
+    "I8": "BIGINT",
+    "I1": "SMALLINT",
+    "D": "DECIMAL",
+    "N": "NUMBER",
+    "F": "FLOAT",
+    "DA": "DATE",
+    "AT": "TIME",
+    "TZ": "TIME WITH TIME ZONE",
+    "TS": "TIMESTAMP",
+    "SZ": "TIMESTAMP WITH TIME ZONE",
+}
+
+
+def _teradata_type_name(code: str | None) -> str:
+    # ColumnType is CHAR(2), so codes come padded ("I "), and it is NULL for
+    # a view's columns; "" falls back to an open string schema.
+    code = (code or "").strip()
+    return _TERADATA_COLUMN_TYPES.get(code, code)
+
+
+class TeradataDialect(DbDialect):
+    """Teradata Vantage through the ``teradatasql`` driver. The DSN is the
+    driver's JSON connection string."""
+
+    name = "teradata"
+
+    # DBC.IndicesVX.IndexType for the index whose columns count as the
+    # primary key: 'P' is the (nonpartitioned) primary index.
+    primary_key_index_type = "P"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import teradatasql
+
+        return teradatasql.connect(dsn, logon_timeout=str(max(1, int(timeout_seconds))))
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        sql = (
+            "SELECT TRIM(TableName) FROM DBC.TablesVX "
+            "WHERE DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND TableKind IN ('T', 'O') "
+            "ORDER BY 1"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        return [r[0] for r in cur.fetchall()]
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        sql = (
+            "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "
+            "CASE WHEN EXISTS ("
+            "  SELECT 1 FROM DBC.IndicesVX i "
+            "  WHERE i.DatabaseName = c.DatabaseName AND i.TableName = c.TableName "
+            "    AND i.ColumnName = c.ColumnName AND i.IndexType = ?"
+            ") THEN 1 ELSE 0 END "
+            "FROM DBC.ColumnsVX c "
+            "WHERE c.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND c.TableName = ? "
+            "ORDER BY c.ColumnId"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (self.primary_key_index_type, db_schema, table))
+        return [
+            ColumnInfo(
+                name=name,
+                sql_type=_teradata_type_name(type_code),
+                nullable=(nullable == "Y"),
+                has_default=default is not None or id_col_type is not None,
+                primary_key=bool(primary_key),
+            )
+            for name, type_code, nullable, default, id_col_type, primary_key in cur.fetchall()
+        ]
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        # SQL ('P') and external ('E') procedures. A procedure's parameters are
+        # DBC.ColumnsVX rows whose SPParameterType is I/O/B for IN/OUT/INOUT.
+        sql = (
+            "SELECT TRIM(t.TableName), 'PROCEDURE', TRIM(c.ColumnName), TRIM(c.ColumnType), "
+            "CASE c.SPParameterType WHEN 'I' THEN 'IN' WHEN 'O' THEN 'OUT' "
+            "WHEN 'B' THEN 'INOUT' END "
+            "FROM DBC.TablesVX t "
+            "LEFT JOIN DBC.ColumnsVX c "
+            "  ON c.DatabaseName = t.DatabaseName AND c.TableName = t.TableName "
+            "  AND c.SPParameterType IN ('I', 'O', 'B') "
+            "WHERE t.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND t.TableKind IN ('P', 'E') "
+            "ORDER BY t.TableName, c.ColumnId"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        rows = [
+            (name, kind, param, _teradata_type_name(type_code), mode)
+            for name, kind, param, type_code, mode in cur.fetchall()
+        ]
+        return self._group_procedure_rows(rows, kind_of=lambda _: "procedure")
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        order: list[str] = []
+
+        def _replace(match: re.Match) -> str:
+            order.append(match.group(1))
+            return "?"
+
+        translated = _PARAM_TOKEN.sub(_replace, sql)
+        values = [params[name] for name in order]
+        cur = conn.cursor()
+        cur.execute(translated, values)
+        # No conn.commit(): teradatasql connects with auto-commit on, which
+        # commits each request itself, and its docs say not to call commit()
+        # while auto-commit is on.
+        return self._rows_from_cursor(cur)
+
+
 class FirebirdDialect(DbDialect):
     """Firebird through the optional ``firebird-driver`` package."""
 
@@ -1314,6 +1434,7 @@ _DIALECTS: dict[str, type[DbDialect]] = {
     "mssql": SqlServerDialect,
     "access": AccessDialect,
     "db2": Db2Dialect,
+    "teradata": TeradataDialect,
     "firebird": FirebirdDialect,
     "sqlanywhere": SqlAnywhereDialect,
     "oracle": OracleDialect,

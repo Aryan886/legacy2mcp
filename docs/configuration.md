@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -233,6 +233,23 @@ with only the catalog and table `SELECT` privileges the MCP server needs: Db2 ha
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
 dialect slice; connecting to those platforms commonly also requires a Db2 Connect license.
+
+`dialect: teradata` targets Teradata through the `teradatasql` driver (`pip install
+"legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
+`dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
+Leave `schema` unset to use the session's current `DATABASE`. Tables, columns and stored
+procedures are read from the `DBC.TablesVX`, `DBC.ColumnsVX` and `DBC.IndicesVX` views. Base
+tables include tables with no primary index (NoPI). For now a column is marked as a primary
+key when it is part of the table's primary index, which on Teradata is not always unique.
+`DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
+plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
+procedures and their parameters (external procedures have not been tested against a live
+system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
+needs: the adapter is read-only by default, but the database grants are what enforce it.
+A table's `max_rows` cap is applied after the rows come back from the database, not in the
+query, so on large Teradata tables keep `max_rows` low (the example uses 50) and expose
+`filterable_columns` so callers can narrow what is read.
 
 `dialect: firebird` targets Firebird through the optional `firebird-driver` package
 (`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same
@@ -687,8 +704,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
