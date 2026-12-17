@@ -398,6 +398,64 @@ without the adapter prefix:
       denied_tool_patterns: ["peek_audit_*"]
 ```
 
+## Point it at a Redis key space
+
+```bash
+pip install "legacy2mcp[redis]"   # adds redis
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: kv
+    type: redis
+    config:
+      # Name of the environment variable holding the URL -- never the URL.
+      url_env: REDIS_URL          # redis://user:pass@host:6379/0
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_items: 100              # per-read cap for lists, sets and hash fields
+      max_value_bytes: 65536      # longer strings, hash values and list/set elements are cut, in UTF-8 bytes
+      keys:
+        - name: profile
+          key_pattern: "user:{id}:profile"
+          type: string
+          description: Public profile JSON
+        - name: session
+          key_pattern: "sess:{sid}"
+          type: hash
+        - name: recent
+          key_pattern: "recent:{uid}"
+          type: list
+          max_items: 20           # lower than the adapter's cap; cannot raise it
+        - name: tags
+          key_pattern: "tags:{uid}"
+          type: set
+          writes: true            # only matters with allow_write_operations: true
+```
+
+Each key becomes fixed tools; the model never supplies a key name:
+
+| Tool | Operation | When it exists |
+|---|---|---|
+| `get_<name>` | `GET` (string), `HGETALL` (hash), `LRANGE` capped (list), `SMEMBERS` capped (set) | always |
+| `ttl_<name>` | `TTL` | always |
+| `set_<name>` | `SET` (+ optional `ttl_seconds`) | `string` keys, with `allow_write_operations: true` **and** the key's `writes: true` |
+| `delete_<name>` | `DEL` | any key with `writes: true`, with the same two flags |
+
+The `{placeholders}` in `key_pattern` are the only arguments a tool accepts
+and the only part of the key the model controls, so `user:{id}:profile` can
+read `user:42:profile` and nothing else. Each placeholder value must be
+non-empty and match `[A-Za-z0-9_.@-]+`; a colon in a value is rejected because
+it would move the boundary (`id: "1:admin:token"` would reach
+`user:1:admin:token:profile`). Wildcards in `key_pattern` are rejected at load
+time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not implemented at all.
+Reads are bounded. A list or set read returns at most `max_items`, and a long
+string value, each hash value, and each list or set element is cut at
+`max_value_bytes` with `truncated: true` in the result. A hash read returns at
+most `max_items` fields (alphabetically first) and reports the total in
+`count`; `HGETALL` still pulls the whole hash server-side before that slice.
+
 ## Point it at a GraphQL API
 
 ```bash

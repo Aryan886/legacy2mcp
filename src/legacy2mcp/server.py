@@ -27,6 +27,7 @@ from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.adapters.db_adapter import DbAdapter
 from legacy2mcp.adapters.graphql_adapter import GraphQLAdapter
 from legacy2mcp.adapters.queue_adapter import QueueAdapter
+from legacy2mcp.adapters.redis_adapter import RedisAdapter
 from legacy2mcp.adapters.rest_adapter import RestAdapter
 from legacy2mcp.adapters.sap_rfc_adapter import SapRfcAdapter
 from legacy2mcp.adapters.soap_adapter import SoapAdapter
@@ -57,6 +58,8 @@ def build_adapter(adapter_config: AdapterConfig) -> BaseAdapter:
         return GraphQLAdapter(adapter_config.id, adapter_config.graphql_settings())
     if adapter_config.type == "sap_rfc":
         return SapRfcAdapter(adapter_config.id, adapter_config.sap_rfc_settings())
+    if adapter_config.type == "redis":
+        return RedisAdapter(adapter_config.id, adapter_config.redis_settings())
     raise ValueError(f"Unknown adapter type: '{adapter_config.type}'")
 
 
