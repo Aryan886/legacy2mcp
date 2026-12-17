@@ -325,6 +325,42 @@ def test_next_app_router_exports_and_body_params():
     ]
 
 
+def test_next_server_actions_are_post_entry_points():
+    result = _analyze("app/actions/cart.ts", """
+        // a server-action module
+        "use server";
+        export async function addItem(sku: string) { await db.insert(sku); }
+        export const removeItem = async (sku: string) => {};
+        export function total() {}
+        async function helper() {}
+    """)
+    assert sorted((e.kind, e.framework, e.method, e.name, e.path, e.handler) for e in result.entry_points) == [
+        ("http_route", "nextjs", "POST", "POST action addItem", None, "app/actions/cart.ts::addItem"),
+        ("http_route", "nextjs", "POST", "POST action removeItem", None, "app/actions/cart.ts::removeItem"),
+    ]
+    assert "nextjs" in result.frameworks
+
+
+def test_use_server_directive_only_as_first_statement():
+    # "use client" marks the module for the browser, not as a server-action module.
+    assert _analyze("lib/client.ts", """
+        "use client";
+        export async function save() {}
+    """).entry_points == []
+    # Inside a function the directive marks that function, not the whole module.
+    assert _analyze("lib/util.ts", """
+        export function load() {
+          "use server";
+        }
+        export async function save() {}
+    """).entry_points == []
+    # A route file already yields one entry point per exported method.
+    assert [e.name for e in _analyze("app/api/cart/route.ts", """
+        "use server";
+        export async function POST() {}
+    """).entry_points] == ["POST /api/cart"]
+
+
 def test_jobs_workers_consumers_cli():
     result = _analyze("jobs.js", """
         const cron = require("node-cron");
