@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Next.js server actions** (#243): the JavaScript/TypeScript analyzer now
+  treats a module whose first statement is the `"use server"` directive as a
+  server-action module and emits one entry point per exported async function,
+  kind `http_route` with method `POST`. A server action has no URL, so the
+  entry point's `path` stays unset and the action is named
+  `POST action <qualname>`: `generate` reports it for review instead of wiring
+  a route that doesn't exist. `"use client"` modules, exported synchronous
+  helpers and the directive inside a function are left alone.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
