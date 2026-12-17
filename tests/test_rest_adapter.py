@@ -241,3 +241,18 @@ async def test_tool_call_cannot_override_configured_accept(arguments):
         assert json.loads(result.text)["accept"] == "application/fhir+json"
     finally:
         app.close()
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "PATCH", "DELETE"])
+def test_non_get_endpoint_without_write_flag_is_hidden_by_default(method):
+    settings = RestAdapterSettings.model_validate(
+        {
+            "base_url": BASE_URL,
+            "endpoints": [{"name": "change_order", "method": method, "path": "/orders"}],
+        }
+    )
+    assert RestAdapter("rest", settings).discover_tools() == []
+
+    settings.allow_write_operations = True
+    (tool,) = RestAdapter("rest", settings).discover_tools()
+    assert tool.metadata["write"] is True
