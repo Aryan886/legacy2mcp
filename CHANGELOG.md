@@ -190,6 +190,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **REST path parameters stay in their segment** (#203): values are
+  percent-encoded, and empty, `.` or `..` values are rejected with an
+  `AdapterError`.
 
 - **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
   a generated REST endpoint takes path, query and JSON body inputs only, so

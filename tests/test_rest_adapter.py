@@ -241,3 +241,45 @@ async def test_tool_call_cannot_override_configured_accept(arguments):
         assert json.loads(result.text)["accept"] == "application/fhir+json"
     finally:
         app.close()
+
+
+async def test_path_param_value_is_percent_encoded(monkeypatch):
+    import requests
+
+    seen = {}
+
+    class _Resp:
+        content = b""
+
+        def raise_for_status(self):
+            return None
+
+    def fake_request(method, url, **kwargs):
+        seen["url"] = url
+        return _Resp()
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    adapter = RestAdapter("rest", RestAdapterSettings.model_validate({
+        "base_url": BASE_URL,
+        "endpoints": [{
+            "name": "item", "path": "/items/{code}",
+            "params": [{"name": "code", "location": "path", "type": "string"}],
+        }],
+    }))
+    [tool] = adapter.discover_tools()
+    await adapter.invoke(tool.name, {"code": "a/b?x=1#f"})
+    assert seen["url"] == f"{BASE_URL}/items/a%2Fb%3Fx%3D1%23f"
+
+
+@pytest.mark.parametrize("value", ["", ".", ".."])
+async def test_path_param_rejects_dot_segments_and_empty(value):
+    adapter = RestAdapter("rest", RestAdapterSettings.model_validate({
+        "base_url": BASE_URL,
+        "endpoints": [{
+            "name": "item", "path": "/items/{code}/detail",
+            "params": [{"name": "code", "location": "path", "type": "string"}],
+        }],
+    }))
+    [tool] = adapter.discover_tools()
+    with pytest.raises(AdapterError, match="Invalid path parameter"):
+        await adapter.invoke(tool.name, {"code": value})

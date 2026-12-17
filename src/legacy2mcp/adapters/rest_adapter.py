@@ -18,6 +18,7 @@ import logging
 import math
 import re
 from typing import Any
+from urllib.parse import quote
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.config import BasicAuthConfig, BearerAuthConfig, RestAdapterSettings, RestEndpointSettings
@@ -155,8 +156,12 @@ class RestAdapter(BaseAdapter):
             by_location[param_locations.get(key, "query")][key] = value
 
         path = endpoint.path
+        for key, value in by_location["path"].items():
+            if str(value) in ("", ".", ".."):
+                raise AdapterError(f"Invalid path parameter '{key}' for tool '{tool_name}': value must not be empty, '.' or '..'.")
         try:
-            path = path.format(**by_location["path"])
+            # Keep each value inside its own path segment (no extra "/", "?" or "#").
+            path = path.format(**{k: quote(str(v), safe="") for k, v in by_location["path"].items()})
         except KeyError as exc:
             raise AdapterError(f"Missing path parameter {exc} for tool '{tool_name}'.") from exc
 
