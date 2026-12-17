@@ -17,8 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
   and `@All` decorators imported from `@nestjs/common`. Controller
   prefixes and method paths are combined, with Express-style route
-  parameters normalized to `{param}`. Dynamic paths and decorators
-  from unrelated packages are ignored.
+  parameters normalized to `{param}`. Both string-form
+  `@Controller("orders")` and object-form
+  `@Controller({ path: "orders" })` declarations are supported.
+  Object-form paths must be statically known string literals; dynamic
+  paths and decorators from unrelated packages are ignored.
 
 - **`legacy2mcp analyze` reads Kotlin** via `tree-sitter-kotlin`. It detects Spring
   Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…,

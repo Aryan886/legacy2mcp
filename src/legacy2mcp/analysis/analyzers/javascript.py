@@ -526,6 +526,56 @@ def _express_path(raw: str) -> str:
     path = _EXPRESS_PATH_PARAM_RE.sub(r"{\1}", raw)
     return path if path.startswith("/") else "/" + path
 
+def _controller_options_path(options) -> str | None:
+    """Extract a statically known path from NestJS controller options.
+
+    Returns an empty string when no path is specified, the path when it is
+    a string literal, or None when the path cannot be determined safely.
+    """
+    path = None
+
+    for child in options.named_children:
+        if child.type == "comment":
+            continue
+
+        if child.type != "pair":
+            # Ignore unrelated shorthand properties, but reject spreads
+            # and other constructs that could make the path ambiguous.
+            if child.type == "shorthand_property_identifier" and _text(child) != "path":
+                continue
+            return None
+
+        key = child.child_by_field_name("key")
+        value = child.child_by_field_name("value")
+
+        name = _string_value(key) if key is not None and key.type == "string" else _text(key)
+
+        if key is not None and key.type == "computed_property_name":
+            return None
+
+        if name != "path":
+            continue
+
+        # Reject duplicate path keys rather than guessing which one wins.
+        if path is not None:
+            return None
+
+        if value is None:
+            return None
+
+        # Reject template literals containing dynamic expressions.
+        if value.type == "template_string" and any(
+            child.type == "template_substitution"
+            for child in value.named_children
+        ):
+            return None
+
+        path = _string_value(value)
+
+        if path is None:
+            return None
+
+    return path or ""
 
 def next_route_path(rel: str) -> tuple[str, str] | None:
     """('pages'|'app', '/api/orders/{id}') for a Next.js route file, else None."""
@@ -901,7 +951,11 @@ class JavaScriptAnalyzer:
 
                 args = info[1]
 
-                if args:
+                if args and args[0].type == "object":
+                    controller_prefix = _controller_options_path(args[0])
+                    if controller_prefix is None:
+                        break
+                elif args:
                     controller_prefix = _string_value(args[0])
                     if controller_prefix is None:
                         break
