@@ -53,6 +53,15 @@ this.
    sends one statement per call, so a query can't chain a second one
    with `;`. Each statement commits on its own, so a failed one never
    holds locks on the cached connection.
+9. **Access opens in read-only mode by default.** The dialect requests
+   ODBC `SQL_MODE_READ_ONLY` and sets the Microsoft Access driver's
+   `READONLY=TRUE` option. Microsoft's Access driver documentation says
+   `SQL_MODE_READ_ONLY` alone does not prevent updates, so enforce file
+   permissions (and the driver's file read-only setting) when writes must
+   be impossible. `allow_write_operations: true` opts into a writable
+   connection. Keep DSNs and credentials in the environment variable named
+   by `dsn_env`; pyodbc and the Microsoft Access ODBC driver are optional,
+   and the Microsoft driver is primarily available on Windows.
 
 What it does *not* do yet: no column-level data masking (if a column
 is allowlisted, its values are returned as-is), no query timeout

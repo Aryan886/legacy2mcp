@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from legacy2mcp.adapters.db_dialects import AccessDialect
 from legacy2mcp.discovery.contract import ContractError
 from legacy2mcp.discovery.dbtables import discover_db_tables
 from tests.sqlite_dialect import SqliteTestDialect
@@ -114,3 +115,12 @@ def test_the_connection_is_closed(db_path):
 def test_an_unknown_dialect_is_a_contract_error():
     with pytest.raises(ContractError, match="Unknown DB dialect: 'informix'"):
         discover_db_tables("informix", "x", "DSN")
+
+
+def test_access_schema_rejection_from_table_listing_is_a_contract_error():
+    class _AccessWithoutDriver(AccessDialect):
+        def connect(self, dsn, timeout_seconds):
+            return object()
+
+    with pytest.raises(ContractError, match="does not support database schemas"):
+        discover_db_tables("access", "unused", "ACCESS_DSN", db_schema="sales", dialect=_AccessWithoutDriver())

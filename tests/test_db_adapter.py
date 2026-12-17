@@ -7,6 +7,7 @@ import pytest
 from legacy2mcp.adapters.base import AdapterError
 from legacy2mcp.config import DbAdapterSettings, DbQuerySettings, DbTableSettings
 from legacy2mcp.adapters.db_adapter import DbAdapter
+from legacy2mcp.adapters.db_dialects import AccessDialect
 from tests.sqlite_dialect import SqliteTestDialect
 
 
@@ -64,6 +65,28 @@ def test_select_tool_discovered_with_introspected_schema(db_path):
     assert tool.input_schema["properties"]["status"] == {"type": "string"}
     assert tool.input_schema["properties"]["limit"]["type"] == "integer"
     adapter.close()
+
+
+def test_unsupported_access_schema_is_reported_as_adapter_error(db_path):
+    class _AccessWithoutDriver(AccessDialect):
+        def connect(self, dsn, timeout_seconds):
+            return object()
+
+    table = DbTableSettings.model_validate({"name": "orders", "schema": "sales"})
+    adapter = DbAdapter("db", _settings(db_path, tables=[table]), dialect=_AccessWithoutDriver())
+    with pytest.raises(AdapterError, match="does not support database schemas"):
+        adapter.discover_tools()
+
+
+def test_other_dialect_value_errors_are_not_rewritten_as_adapter_errors(db_path):
+    class _ValueErrorDialect(SqliteTestDialect):
+        def introspect_columns(self, conn, table, db_schema):
+            raise ValueError("dialect-specific validation")
+
+    table = DbTableSettings.model_validate({"name": "orders"})
+    adapter = DbAdapter("db", _settings(db_path, tables=[table]), dialect=_ValueErrorDialect())
+    with pytest.raises(ValueError, match="dialect-specific validation"):
+        adapter.discover_tools()
 
 
 @pytest.mark.asyncio
