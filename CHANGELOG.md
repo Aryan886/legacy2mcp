@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `POST action <qualname>`: `generate` reports it for review instead of wiring
   a route that doesn't exist. `"use client"` modules, exported synchronous
   helpers and the directive inside a function are left alone.
+- **NestJS parameter decorators** (#237): the JavaScript/TypeScript
+  analyzer now extracts HTTP parameters declared using `@Param()`,
+  `@Query()`, and `@Body()`, including parameter names, types, and
+  requiredness. Supports aliased and namespace imports.
 - **NestJS controller route detection** (#193): the JavaScript/TypeScript
   analyzer now detects HTTP routes declared using `@Controller` and
   `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
