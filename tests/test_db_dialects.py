@@ -24,10 +24,8 @@ from legacy2mcp.adapters.db_dialects import (
     PostgresDialect,
     SqlAnywhereDialect,
     SqlServerDialect,
-    _access_connection_string,
-
-
     TeradataDialect,
+    _access_connection_string,
     build_dialect,
 )
 
