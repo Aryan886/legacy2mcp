@@ -16,12 +16,12 @@ Tested on 17 December 2026 with legacy2mcp 0.8.0 against:
 | Org | Developer Edition, Winter '27, REST API `v62.0` |
 | WSDL | Partner WSDL, API `27.0`, as shipped in Salesforce's own `developerforce/Force.com-Toolkit-for-PHP` (`soapclient/partner.wsdl.xml`) |
 | Service address in that WSDL | `https://login.salesforce.com/services/Soap/u/27.0` |
-| Operations `legacy2mcp inspect` exposes from it | 27, listed below |
+| Operations `legacy2mcp inspect` exposes from it | 28, listed below |
 | Authentication | External Client App, OAuth 2.0 client credentials flow, `api` scope |
 
 Verified live against that org:
 
-- `init --wsdl-url` on the Partner WSDL, and `inspect` listing 27 operations.
+- `init --wsdl-url` on the Partner WSDL, and `inspect` listing 28 operations.
 - `login` against `login.salesforce.com`, which returns Salesforce's own
   `INVALID_LOGIN` fault through a clean `AdapterError`. Against the org's own
   instance the same call is answered too, so that org still serves `login()`.
@@ -115,7 +115,7 @@ security:
 ```
 
 `legacy2mcp inspect --config salesforce.yaml` lists the operations the WSDL
-declares. Against the Partner WSDL that is 27 of them:
+declares. Against the Partner WSDL that is 28 of them:
 
 ```text
 login  logout  invalidateSessions  resetPassword  getUserInfo
@@ -123,7 +123,7 @@ describeSObject  describeSObjects  describeGlobal  describeTabs
 describeLayout  describeSoftphoneLayout  describeDataCategoryGroups
 describeDataCategoryGroupStructures  getDeleted  getUpdated
 getServerTimestamp  query  queryAll  queryMore  search  retrieve
-process  convertLead  merge  upsert  undelete  emptyRecycleBin
+process  convertLead  merge  upsert  undelete  emptyRecycleBin  sendEmail
 ```
 
 `create`, `update`, `delete` and `setPassword` are absent because
