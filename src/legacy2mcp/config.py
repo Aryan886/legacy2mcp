@@ -388,6 +388,11 @@ class RestEndpointSettings(BaseModel):
     error_codes: list[str] = Field(default_factory=list)
     needs_review: bool = False
 
+    @property
+    def is_write(self) -> bool:
+        # A non-GET method is a write even when `write: true` was left off.
+        return self.write or self.method != "GET"
+
 
 class RestAdapterSettings(BaseModel):
     base_url: str

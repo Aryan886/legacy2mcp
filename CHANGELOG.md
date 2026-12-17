@@ -197,6 +197,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
 
+- **REST endpoints with a non-GET method and no `write: true`** were exposed
+  even with `allow_write_operations: false`. A POST, PUT, PATCH or DELETE
+  endpoint now counts as a write however it was written.
+
 - **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
   a generated REST endpoint takes path, query and JSON body inputs only, so
   a handler input such as `@RequestHeader("X-Api-Key")` failed config
