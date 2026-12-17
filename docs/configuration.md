@@ -302,6 +302,65 @@ supplies only the placeholder values a query's `params` declare or a procedure's
 parameter values, never SQL text or a procedure name. A production-shaped template lives at
 [`examples/db/config.template.yaml`](../examples/db/config.template.yaml).
 
+## Point it at Apache Cassandra or ScyllaDB
+
+Cassandra gets its own adapter (`type: cassandra`) rather than a `db` dialect: its
+catalog, its prepared-statement protocol and its query rules are different enough that
+sharing the SQL path would have meant a second implementation inside it. Install the
+optional client:
+
+```bash
+pip install "legacy2mcp[cassandra]"
+```
+
+```yaml
+adapters:
+  - id: events
+    type: cassandra
+    config:
+      hosts: [cassandra.internal]
+      port: 9042
+      keyspace: telemetry
+      username: legacy_reader
+      password_env: LEGACY_CASSANDRA_PASSWORD
+      tables:
+        - name: device_events
+          columns: [tenant, device_id, recorded_at, event_type]
+          max_rows: 200
+```
+
+Each entry under `tables:` becomes one `select_<table>` tool. Its columns, partition key
+and clustering columns are read from `system_schema.columns` at startup, so the tool's
+JSON Schema comes from the live table rather than from config. Every partition-key
+column is a required argument: a read that does not name the whole partition key would
+need `ALLOW FILTERING` and a cluster-wide scan. The first clustering column also takes
+an optional range, as `<column>_min` and `<column>_max`, and `limit` is capped by the
+table's `max_rows` (default 200).
+
+```text
+events_select_device_events({"tenant": "acme", "recorded_at_min": "2026-12-01", "limit": 50})
+-> [{"tenant": "acme", "device_id": "d-17", "recorded_at": "2026-12-01T00:02:11+00:00", "event_type": "boot"}]
+```
+
+The CQL is assembled from introspected identifiers and executed as a prepared statement
+only: the model supplies bound values, never CQL text, a table name or a column name.
+The adapter generates no write tools, so `allow_write_operations` has nothing to enable
+here. A template lives at
+[`examples/cassandra/config.template.yaml`](../examples/cassandra/config.template.yaml).
+
+Bound values arrive as JSON and are converted into the Python objects the driver's
+serializers need before the statement runs: `uuid` and `timeuuid` to `uuid.UUID`,
+`timestamp`, `date` and `time` to `datetime`, `date` and `time`, `blob` to
+base64-decoded bytes, `decimal` to `decimal.Decimal`, and `inet` to a validated address
+string. A value that does not parse is refused with an `AdapterError` that names the
+argument, before any CQL runs.
+
+Keyspace and table names are matched against the catalog case-insensitively, because
+`system_schema` stores unquoted names in lower case: `keyspace: Shop` and
+`name: Orders` find `shop.orders`, and the generated CQL uses the catalog's spelling. A
+name that was created quoted (`CREATE TABLE "Orders" ...`) is a different table from
+`orders`, and only its exact spelling matches it.
+
 ## Point it at your own REST API
 
 There's no WSDL or live database schema to introspect a plain REST/JSON API
@@ -594,8 +653,8 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `graphql` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `sap_rfc` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, or `cassandra` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `sap_rfc`, or `cassandra` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -639,6 +698,21 @@ against a live SAP system. Start from
 | `adapters[].config.tables[].max_rows` | `200` | row cap, enforced after the query runs |
 | `adapters[].config.queries[].name` / `.sql` / `.params` | — | a named query; `sql` uses `:param_name` placeholders |
 | `adapters[].config.queries[].write` | `false` | gates this query behind `allow_write_operations` |
+
+**Cassandra adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.hosts` | — | contact points, e.g. `[cassandra.internal]`; not a secret |
+| `adapters[].config.port` | `9042` | CQL native-transport port |
+| `adapters[].config.keyspace` | — | keyspace used by tables that do not name one |
+| `adapters[].config.username` | unset | Cassandra role; set together with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding that role's password |
+| `adapters[].config.allow_write_operations` | `false` | accepted for consistency; the adapter exposes read-only tools only |
+| `adapters[].config.timeout_seconds` | `15` | per-request driver timeout |
+| `adapters[].config.tables[].name` / `.keyspace` | — | table to allowlist, and optional keyspace override |
+| `adapters[].config.tables[].columns` | all introspected | returned-column allowlist |
+| `adapters[].config.tables[].max_rows` | `200` | row cap, applied as the statement's `LIMIT` |
 
 **REST adapter config:**
 

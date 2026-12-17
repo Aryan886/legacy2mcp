@@ -71,6 +71,28 @@ Postgres (see `src/legacy2mcp/adapters/db_dialects.py`) -- review the
 generated `inspect` output against your actual schema before trusting
 it in production.
 
+## Cassandra / ScyllaDB adapter
+
+1. **No arbitrary CQL from the LLM, ever.** One `select_<table>` tool per allowlisted
+   table. The statement text is assembled from identifiers read out of
+   `system_schema`, and it is executed as a prepared statement, so the model
+   contributes bound values only -- never CQL text, a table name or a column name.
+2. **The whole partition key is required.** A read that leaves out a partition-key
+   column would need `ALLOW FILTERING` and a cluster-wide scan, so the tool's JSON
+   Schema rejects it before the adapter runs anything. The optional range is limited to
+   the first clustering column, the one shape CQL always accepts.
+3. **Read-only.** The adapter generates no write tools. `allow_write_operations` is
+   accepted for config consistency and has no effect: nothing in this adapter can
+   change state.
+4. **The password never lives in the config file.** `username` may sit in YAML; the
+   password is read from the environment variable named in `password_env`, handed to
+   the driver's auth provider, and never logged.
+5. **Row counts are capped** by `max_rows`, as the statement's `LIMIT` and again in the
+   adapter after the rows come back.
+
+What it does not do yet: no column-level data masking (an allowlisted column is
+returned as-is), no pagination state between calls, and no write support at all.
+
 ## Queue adapter (RabbitMQ)
 
 1. **The LLM never names a queue.** Each queue listed under `queues:`
