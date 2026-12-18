@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ASE ODBC driver (or FreeTDS) must be installed separately.
 - **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
   index search and document retrieval with allowlisted returned fields.
+- **Read-only EDI X12 and UN/EDIFACT adapter** (#114): `type: edi` exposes
+  `list_documents` and `get_document` over allowlisted inbound folders with
+  built-in X12/EDIFACT parsing, newest-first bounded directory scans,
+  configurable `encoding` with UTF-8/Latin-1 fallback, and symlink/traversal
+  and transaction-set allowlist enforcement.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
