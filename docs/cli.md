@@ -11,7 +11,7 @@ pip install legacy2mcp
 
 Optional extras: `legacy2mcp[analyze]` for codebase analysis, `legacy2mcp[ai]`
 for AI enrichment, and `legacy2mcp[db-postgres]` / `[db-mssql]` / `[db-oracle]` /
-`[db-mysql]` for database drivers (SQLite needs none). legacy2mcp is also published to the
+`[db-mysql]` / `[db-access]` for database drivers (SQLite needs none). legacy2mcp is also published to the
 [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.OWASP/legacy2mcp)
 as `io.github.OWASP/legacy2mcp`.
 
@@ -55,8 +55,14 @@ FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
 
+Salesforce orgs describe their SOAP API in a WSDL generated per org, and publish
+no OpenAPI document at all. See
+[Connect a Salesforce org](connecting/salesforce.md) for what `init --wsdl-url`
+produces from a Salesforce WSDL, the session URL and auth handling, and a
+reviewed read-only allowlist.
+
 A live database has a flag of its own (no menu entry): `--db-dialect`
-(`postgres`, `mssql`, `oracle`, `sqlite` or `mysql`) with `--db-dsn-env`, the environment
+(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `firebird`, `sqlanywhere`, or `openedge`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
 [A live database](#a-live-database---db-dialect) below.
 

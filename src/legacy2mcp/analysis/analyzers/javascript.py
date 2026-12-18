@@ -11,6 +11,8 @@ HTTP, email, payment, queue, file, auth), and entry points:
   with `app.use("/prefix", router)` recorded as a mount.
 - Next.js API routes: `pages/api/**` default-export handlers and
   `app/**/route.(js|ts)` exported `GET`/`POST`/... functions.
+- Next.js server actions: one `POST` entry point per exported async function
+  in a module whose first statement is the `"use server"` directive.
 - node-cron / node-schedule jobs, BullMQ workers, amqplib consumers,
   kafkajs consumers and commander CLI commands.
 
@@ -526,6 +528,56 @@ def _express_path(raw: str) -> str:
     path = _EXPRESS_PATH_PARAM_RE.sub(r"{\1}", raw)
     return path if path.startswith("/") else "/" + path
 
+def _controller_options_path(options) -> str | None:
+    """Extract a statically known path from NestJS controller options.
+
+    Returns an empty string when no path is specified, the path when it is
+    a string literal, or None when the path cannot be determined safely.
+    """
+    path = None
+
+    for child in options.named_children:
+        if child.type == "comment":
+            continue
+
+        if child.type != "pair":
+            # Ignore unrelated shorthand properties, but reject spreads
+            # and other constructs that could make the path ambiguous.
+            if child.type == "shorthand_property_identifier" and _text(child) != "path":
+                continue
+            return None
+
+        key = child.child_by_field_name("key")
+        value = child.child_by_field_name("value")
+
+        name = _string_value(key) if key is not None and key.type == "string" else _text(key)
+
+        if key is not None and key.type == "computed_property_name":
+            return None
+
+        if name != "path":
+            continue
+
+        # Reject duplicate path keys rather than guessing which one wins.
+        if path is not None:
+            return None
+
+        if value is None:
+            return None
+
+        # Reject template literals containing dynamic expressions.
+        if value.type == "template_string" and any(
+            child.type == "template_substitution"
+            for child in value.named_children
+        ):
+            return None
+
+        path = _string_value(value)
+
+        if path is None:
+            return None
+
+    return path or ""
 
 def next_route_path(rel: str) -> tuple[str, str] | None:
     """('pages'|'app', '/api/orders/{id}') for a Next.js route file, else None."""
@@ -548,6 +600,18 @@ def next_route_path(rel: str) -> tuple[str, str] | None:
         m = _NEXT_SEGMENT_RE.match(s)
         out.append("{" + (m.group(1) or m.group(2)) + "}" if m else s)
     return kind, "/" + "/".join(out)
+
+
+def use_server_directive(root) -> bool:
+    """True when the module's first statement is the `"use server"` directive.
+
+    Next.js reads that directive at the top of a file as "every exported async
+    function here is a server action"; comments above it are allowed.
+    """
+    first = next((s for s in root.named_children if s.type != "comment"), None)
+    if first is None or first.type != "expression_statement" or len(first.named_children) != 1:
+        return False
+    return _string_value(first.named_children[0]) == "use server"
 
 
 class JavaScriptAnalyzer:
@@ -615,6 +679,7 @@ class JavaScriptAnalyzer:
 
         result.entry_points.extend(eps)
         result.entry_points.extend(self._next_entry_points(rel, module))
+        result.entry_points.extend(self._server_action_entry_points(root, rel, module))
         if any(e.framework == "nextjs" for e in result.entry_points):
             result.frameworks.add("nextjs")
         if any(e.framework == "express" for e in result.entry_points) or mounts:
@@ -866,6 +931,75 @@ class JavaScriptAnalyzer:
 
             return qualified.rsplit(".", 1)[-1], args
 
+        def parameter_info(method_node):
+            """Extract HTTP input parameters from NestJS parameter decorators."""
+            params_node = method_node.child_by_field_name("parameters")
+            if params_node is None:
+                return []
+
+            locations = {
+                "Param": "path",
+                "Query": "query",
+                "Body": "body",
+            }
+
+            out = []
+
+            for parameter in params_node.named_children:
+                if parameter.type not in (
+                    "required_parameter",
+                    "optional_parameter",
+                ):
+                    continue
+
+                pattern = parameter.child_by_field_name("pattern")
+                if pattern is None:
+                    continue
+
+                annotation = parameter.child_by_field_name("type")
+                type_name = (
+                    _text(annotation).lstrip(":").strip()
+                    if annotation is not None
+                    else None
+                )
+
+                required = (
+                    parameter.type == "required_parameter"
+                    and parameter.child_by_field_name("value") is None
+                )
+
+                for decorator in parameter.named_children:
+                    if decorator.type != "decorator":
+                        continue
+
+                    info = decorator_info(decorator)
+                    if info is None:
+                        continue
+
+                    decorator_name, args = info
+                    location = locations.get(decorator_name)
+
+                    if location is None:
+                        continue
+
+                    # Use the decorator's literal property name when provided.
+                    # Otherwise, fall back to the parameter's identifier.
+                    name = _string_value(args[0]) if args else None
+                    if name is None:
+                        name = _text(pattern)
+
+                    out.append(
+                        Param(
+                            name=name,
+                            type=type_name,
+                            required=required,
+                            location=location,
+                        )
+                    )
+                    break
+
+            return out
+
         for stmt in root.named_children:
             declaration = (
                 stmt.child_by_field_name("declaration")
@@ -901,7 +1035,11 @@ class JavaScriptAnalyzer:
 
                 args = info[1]
 
-                if args:
+                if args and args[0].type == "object":
+                    controller_prefix = _controller_options_path(args[0])
+                    if controller_prefix is None:
+                        break
+                elif args:
                     controller_prefix = _string_value(args[0])
                     if controller_prefix is None:
                         break
@@ -976,6 +1114,7 @@ class JavaScriptAnalyzer:
                             name=f"{method} {path}",
                             method=method,
                             path=path,
+                            params=parameter_info(child),
                         )
                     )
                     break
@@ -1161,4 +1300,26 @@ class JavaScriptAnalyzer:
                     continue
                 eps.append(EntryPoint(kind="http_route", framework="nextjs", handler=f"{rel}::{func.qualname}", file=rel,
                                       line=func.line, name=f"{method} {path}", method=method, path=path))
+        return eps
+
+    def _server_action_entry_points(self, root, rel: str, module: Module) -> list[EntryPoint]:
+        """One `POST` entry point per exported async function in a `"use server"` module.
+
+        A server action has no URL of its own -- the client calls the function
+        by reference -- so `path` stays unset rather than inventing an endpoint
+        `generate` would try to wire; the module is still carried by `file` and
+        by the `<file>::<qualname>` handler. Route files already yield one entry
+        point per exported method, so they are left to `_next_entry_points`.
+        """
+        if not use_server_directive(root) or next_route_path(rel) is not None:
+            return []
+        funcs = {f.qualname: f for f in module.functions}
+        eps = []
+        for local in sorted(set(module.exports.values())):
+            func = funcs.get(local)
+            if func is None or not func.is_async:
+                continue
+            label = func.qualname or local  # `export default async function () {}` has no name
+            eps.append(EntryPoint(kind="http_route", framework="nextjs", handler=f"{rel}::{func.qualname}",
+                                  file=rel, line=func.line, name=f"POST action {label}", method="POST"))
         return eps

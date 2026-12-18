@@ -13,7 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from legacy2mcp.adapters.base import AdapterError
 from legacy2mcp.adapters.db_dialects import (
+    AccessDialect,
     Db2Dialect,
     FirebirdDialect,
     MySqlDialect,
@@ -22,6 +24,8 @@ from legacy2mcp.adapters.db_dialects import (
     PostgresDialect,
     SqlAnywhereDialect,
     SqlServerDialect,
+    TeradataDialect,
+    _access_connection_string,
     build_dialect,
 )
 
@@ -113,6 +117,240 @@ def test_sqlserver_translates_named_to_ordered_positional():
     sql, values = conn.cur.calls[0]
     assert sql == "SELECT id, status FROM orders WHERE status = ? AND id = ?"
     assert values == ["open", 1]
+
+
+def test_access_registered_and_named_parameters_preserve_repetitions():
+    assert isinstance(build_dialect("access"), AccessDialect)
+    conn = FakeConnection()
+    rows = AccessDialect().execute_named(
+        conn, "SELECT * FROM [orders] WHERE [status]=:status OR [previous]=:status", {"status": "open"}
+    )
+    assert conn.cur.calls[0] == (
+        "SELECT * FROM [orders] WHERE [status]=? OR [previous]=?", ["open", "open"]
+    )
+    assert rows == [{"id": 1, "status": "open"}]
+
+
+def test_access_imports_pyodbc_lazily_and_sets_readonly_and_timeout(monkeypatch):
+    calls = []
+    imports = []
+    fake_driver = SimpleNamespace(SQL_ATTR_ACCESS_MODE=101, SQL_MODE_READ_ONLY=1,
+                                  connect=lambda dsn, **kwargs: calls.append((dsn, kwargs)) or "conn")
+    original_import = __import__
+
+    def tracked_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            imports.append(name)
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", tracked_import)
+    dialect = build_dialect("access")
+    assert imports == []
+    assert dialect.connect("DSN=legacy;PWD=secret;READONLY=FALSE", 4.8) == "conn"
+    assert imports == ["pyodbc"]
+    dsn, kwargs = calls[0]
+    assert dsn == "DSN=legacy;PWD=secret;READONLY=TRUE"
+    assert kwargs == {"timeout": 4, "attrs_before": {101: 1}}
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("DSN:archive}", "DSN={archive}}};READONLY=TRUE"),
+        ("DSN:{archive", "DSN={{archive};READONLY=TRUE"),
+        ("DSN:archive;backup", "DSN={archive;backup};READONLY=TRUE"),
+        (
+            "DSN:READONLY=FALSE;PWD=secret",
+            "DSN={READONLY=FALSE;PWD=secret};READONLY=TRUE",
+        ),
+    ],
+)
+def test_access_forced_dsn_is_literal_and_readonly(dsn, expected):
+    assert _access_connection_string(dsn, read_only=True) == expected
+
+
+def test_access_forced_dsn_rejects_empty_value():
+    with pytest.raises(ValueError, match="forced Access DSN name.*must not be empty"):
+        _access_connection_string("DSN:", read_only=True)
+
+
+@pytest.mark.parametrize(
+    ("dsn", "expected"),
+    [
+        ("ACCESS_DSN", "DSN=ACCESS_DSN;READONLY=TRUE"),
+        ("legacy=production", "DSN={legacy=production};READONLY=TRUE"),
+        ("legacy;production", "DSN={legacy;production};READONLY=TRUE"),
+        ("DSN:DSN=legacy", "DSN={DSN=legacy};READONLY=TRUE"),
+        (
+            "DRIVER={Microsoft Access; ACE};DBQ={C:\\data\\x}}y.accdb};pWd=secret;readonly=FALSE",
+            "DRIVER={Microsoft Access; ACE};DBQ={C:\\data\\x}}y.accdb};pWd=secret;READONLY=TRUE",
+        ),
+        (
+            "DSN=legacy;PWD={a;b}}c};ReadOnly=0",
+            "DSN=legacy;PWD={a;b}}c};READONLY=TRUE",
+        ),
+    ],
+)
+def test_access_readonly_connection_string_parsing(monkeypatch, dsn, expected):
+    calls = []
+    fake_driver = SimpleNamespace(
+        SQL_ATTR_ACCESS_MODE=101,
+        SQL_MODE_READ_ONLY=1,
+        connect=lambda value, **kwargs: calls.append((value, kwargs)),
+    )
+    original_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    AccessDialect().connect(dsn, 5)
+    assert calls[0][0] == expected
+    assert calls[0][1]["attrs_before"] == {101: 1}
+
+
+@pytest.mark.parametrize("dsn", ["DSN={broken", "DSN=broken}", "DSN={closed}}"])
+def test_access_rejects_malformed_connection_braces(monkeypatch, dsn):
+    fake_driver = SimpleNamespace(SQL_ATTR_ACCESS_MODE=101, SQL_MODE_READ_ONLY=1)
+    monkeypatch.setitem(sys.modules, "pyodbc", fake_driver)
+    with pytest.raises(ValueError, match="Malformed ODBC connection string"):
+        AccessDialect().connect(dsn, 5)
+
+
+def test_access_write_opt_in_does_not_set_readonly(monkeypatch):
+    calls = []
+    fake_driver = SimpleNamespace(connect=lambda dsn, **kwargs: calls.append((dsn, kwargs)))
+
+    original_import = __import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "pyodbc":
+            return fake_driver
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", fake_import)
+    AccessDialect(allow_writes=True).connect("DSN=legacy;ReadOnly=TRUE", 15)
+    assert calls == [("DSN=legacy;ReadOnly=TRUE", {"timeout": 15})]
+
+
+@pytest.mark.parametrize("identifier", ["", "bad\nname", "bad\x00name", "bad\x7fname", "bad[name", "bad]name"])
+def test_access_rejects_invalid_identifiers(identifier):
+    with pytest.raises(ValueError, match="Invalid Microsoft Access identifier"):
+        AccessDialect().quote_ident(identifier)
+
+
+def test_access_quotes_valid_identifiers_with_spaces():
+    assert AccessDialect().quote_ident("Order Details") == "[Order Details]"
+
+
+class FakeAccessCatalogCursor:
+    def __init__(self, tables=None, columns=None, primary_keys=None):
+        self.table_rows = tables or []
+        self.column_rows = columns or []
+        self.primary_key_rows = primary_keys or []
+        self.calls = []
+
+    def tables(self, **kwargs):
+        self.calls.append(("tables", kwargs))
+        return FakeProcCursor(self.table_rows)
+
+    def columns(self, **kwargs):
+        self.calls.append(("columns", kwargs))
+        return FakeProcCursor(self.column_rows)
+
+    def primaryKeys(self, **kwargs):
+        self.calls.append(("primaryKeys", kwargs))
+        return FakeProcCursor(self.primary_key_rows)
+
+
+class FakeAccessConnection:
+    def __init__(self, cursor):
+        self.cur = cursor
+
+    def cursor(self):
+        return self.cur
+
+
+def test_access_tables_uses_odbc_catalog_and_filters_non_user_objects():
+    cursor = FakeAccessCatalogCursor(tables=[
+        SimpleNamespace(table_name="Orders", table_type="TABLE"),
+        SimpleNamespace(table_name="OrdersView", table_type="VIEW"),
+        SimpleNamespace(table_name="MSysObjects", table_type="TABLE"),
+        SimpleNamespace(table_name="USysSettings", table_type="TABLE"),
+    ])
+    assert AccessDialect().list_tables(FakeAccessConnection(cursor), None) == ["Orders"]
+    assert cursor.calls == [("tables", {"tableType": "TABLE"})]
+    assert AccessDialect().list_tables(FakeAccessConnection(FakeAccessCatalogCursor()), None) == []
+
+
+def test_access_builds_without_pyodbc_and_imports_it_only_when_connecting(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyodbc", None)
+    assert isinstance(build_dialect("access"), AccessDialect)
+    with pytest.raises(ImportError):
+        build_dialect("access").connect("DSN=legacy", 5)
+
+
+def test_access_columns_map_metadata_order_nullability_defaults_and_composite_pk():
+    cursor = FakeAccessCatalogCursor(
+        columns=[
+            SimpleNamespace(column_name="second", type_name="INTEGER", nullable=0,
+                            column_def=None, ordinal_position=2),
+            SimpleNamespace(column_name="first", type_name="TEXT", nullable=2,
+                            column_def="'x'", ordinal_position=1),
+        ],
+        primary_keys=[SimpleNamespace(column_name="first"), SimpleNamespace(column_name="second")],
+    )
+    columns = AccessDialect().introspect_columns(FakeAccessConnection(cursor), "Items", None)
+    assert cursor.calls == [("columns", {"table": "Items"}), ("primaryKeys", {"table": "Items"})]
+    assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
+        ("first", "TEXT", True, True, True),
+        ("second", "INTEGER", False, False, True),
+    ]
+
+
+def test_access_missing_and_unknown_column_metadata_is_conservative():
+    cursor = FakeAccessCatalogCursor(
+        columns=[
+            SimpleNamespace(column_name="unknowns", type_name=None, nullable=2,
+                            ordinal_position=1),
+            SimpleNamespace(column_name="missing", ordinal_position=None),
+            SimpleNamespace(column_name="known_no_default", type_name="TEXT", nullable=0,
+                            column_def=None, ordinal_position=3),
+        ],
+    )
+    columns = AccessDialect().introspect_columns(FakeAccessConnection(cursor), "Items", None)
+    assert [(c.name, c.sql_type, c.nullable, c.has_default) for c in columns] == [
+        ("unknowns", "UNKNOWN", True, True),
+        ("missing", "UNKNOWN", True, True),
+        ("known_no_default", "TEXT", False, False),
+    ]
+
+
+def test_access_schema_procedures_and_identifier_rules():
+    dialect = AccessDialect()
+    assert dialect.quote_ident("Order Details") == "[Order Details]"
+    with pytest.raises(ValueError):
+        dialect.quote_ident("bad]name")
+    with pytest.raises(AdapterError, match="does not support database schemas"):
+        dialect.qualify("Items", "dbo")
+    with pytest.raises(AdapterError, match="does not support database schemas"):
+        dialect.list_tables(FakeAccessConnection(FakeAccessCatalogCursor()), "dbo")
+    with pytest.raises(NotImplementedError, match="saved queries are not stored procedures"):
+        dialect.introspect_stored_procedures(None, None)
+
+
+def test_access_config_accepts_tables_but_rejects_procedures():
+    from legacy2mcp.config import DbAdapterSettings
+
+    settings = DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
+        "tables": [{"name": "Items", "operations": ["select"], "columns": ["ID"]}]})
+    assert settings.dialect == "access"
+    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+        DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
+            "procedures": [{"name": "SavedThing"}]})
 
 
 def test_db2_translates_repeated_named_params_to_ordered_positional():
@@ -797,3 +1035,205 @@ def test_openedge_config_accepts_tables_and_rejects_procedures():
         DbAdapterSettings.model_validate(
             {"dialect": "openedge", "dsn_env": "OPENEDGE_DSN", "procedures": [{"name": "run_batch"}]}
         )
+
+
+def test_teradata_is_a_registered_dialect_the_config_accepts():
+    from legacy2mcp.config import DbAdapterSettings
+
+    assert isinstance(build_dialect("teradata"), TeradataDialect)
+    settings = DbAdapterSettings.model_validate({"dialect": "teradata", "dsn_env": "LEGACY_DB_DSN"})
+    assert settings.dialect == "teradata"
+
+
+def test_teradata_quotes_and_qualifies_identifiers():
+    dialect = TeradataDialect()
+    assert dialect.quote_ident('order "items"') == '"order ""items"""'
+    assert dialect.qualify("ORDERS", "SALES") == '"SALES"."ORDERS"'
+    assert dialect.qualify("ORDERS", None) == '"ORDERS"'
+
+
+def test_teradata_lists_base_tables_and_uses_the_default_database_by_default():
+    conn = FakeProcConnection([("CUSTOMERS",), ("ORDERS",)])
+
+    assert TeradataDialect().list_tables(conn, None) == ["CUSTOMERS", "ORDERS"]
+    sql, params = conn.cur.calls[0]
+    assert "DBC.TablesVX" in sql and "TableKind IN ('T', 'O')" in sql  # 'O': NoPI tables
+    assert "TRIM(TableName)" in sql
+    assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
+    assert params == (None,)
+
+    TeradataDialect().list_tables(conn, "SALES")
+    assert conn.cur.calls[1][1] == ("SALES",)
+
+
+def test_teradata_maps_catalog_rows_to_column_info():
+    rows = [
+        ("ID", "I8", "N", None, "GA", 1),
+        ("STATUS", "CV", "N", "'open'", None, 0),
+        ("QTY", "I", "Y", None, None, 0),
+        ("TOTAL", "D", "N", None, None, 0),
+        ("CREATED", "TS", "Y", None, None, 0),
+        ("RATE", "N", "Y", None, None, 0),
+        ("SHIPPED_AT", "SZ", "Y", None, None, 0),
+        ("CUTOFF", "TZ", "Y", None, None, 0),
+        ("PAYLOAD", "JN", "Y", None, None, 0),
+    ]
+    conn = FakeProcConnection(rows)
+
+    columns = TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert "DBC.ColumnsVX" in sql and "DBC.IndicesVX" in sql
+    assert "ORDER BY c.ColumnId" in sql
+    assert params == ("P", "SALES", "ORDERS")
+    assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
+        ("ID", "BIGINT", False, True, True),
+        ("STATUS", "VARCHAR", False, True, False),
+        ("QTY", "INTEGER", True, False, False),
+        ("TOTAL", "DECIMAL", False, False, False),
+        ("CREATED", "TIMESTAMP", True, False, False),
+        ("RATE", "NUMBER", True, False, False),
+        ("SHIPPED_AT", "TIMESTAMP WITH TIME ZONE", True, False, False),
+        ("CUTOFF", "TIME WITH TIME ZONE", True, False, False),
+        ("PAYLOAD", "JN", True, False, False),
+    ]
+
+
+def test_teradata_maps_a_padded_type_code_and_a_view_columns_null_type():
+    # ColumnType is CHAR(2), so INTEGER can arrive as "I ". A view's columns
+    # have a NULL ColumnType, which must become "" (an open string schema)
+    # rather than None, which sql_type_to_jsonschema can't take.
+    from legacy2mcp.schema.sql_to_jsonschema import sql_type_to_jsonschema
+
+    conn = FakeProcConnection(
+        [("QTY", "I ", "Y", None, None, 0), ("V_NOTE", None, "Y", None, None, 0)]
+    )
+
+    qty, note = TeradataDialect().introspect_columns(conn, "V_ORDERS", "SALES")
+
+    assert qty.sql_type == "INTEGER"
+    assert note.sql_type == ""
+    assert sql_type_to_jsonschema(note.sql_type) == {"type": "string"}
+
+
+def test_teradata_trims_padded_type_codes_and_names_in_the_catalog_query():
+    # ColumnType is CHAR(2), so the catalog holds "I " for INTEGER. The query
+    # trims it before the code is looked up.
+    conn = FakeProcConnection([])
+
+    TeradataDialect().introspect_columns(conn, "ORDERS", None)
+
+    sql, params = conn.cur.calls[0]
+    assert "TRIM(c.ColumnType)" in sql and "TRIM(c.ColumnName)" in sql
+    assert params == ("P", None, "ORDERS")
+
+
+def test_teradata_primary_key_comes_from_the_primary_index_type():
+    conn = FakeProcConnection([])
+
+    TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert "i.IndexType = ?" in sql
+    assert params[0] == TeradataDialect.primary_key_index_type == "P"
+
+
+def test_teradata_groups_procedure_rows_and_defaults_to_the_current_database():
+    rows = [
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_ORDER_ID", "I", "IN"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NEW_TOTAL", "D", "OUT"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "P_NOTE", "CV", "INOUT"),
+        ("PING", "PROCEDURE", None, None, None),
+    ]
+    conn = FakeProcConnection(rows)
+
+    procs = {p.name: p for p in TeradataDialect().introspect_stored_procedures(conn, None)}
+
+    sql, params = conn.cur.calls[0]
+    assert "DBC.TablesVX" in sql and "DBC.ColumnsVX" in sql
+    assert "TableKind IN ('P', 'E')" in sql and "SPParameterType" in sql  # 'E': external
+    assert "COALESCE(CAST(? AS VARCHAR(128)), DATABASE)" in sql
+    assert params == (None,)
+    assert all(p.kind == "procedure" for p in procs.values())
+    assert [(p.name, p.sql_type, p.mode) for p in procs["APPLY_DISCOUNT"].params] == [
+        ("P_ORDER_ID", "INTEGER", "IN"),
+        ("P_NEW_TOTAL", "DECIMAL", "OUT"),
+        ("P_NOTE", "VARCHAR", "INOUT"),
+    ]
+    assert procs["PING"].params == []
+
+
+def test_teradata_procedure_query_binds_the_database_and_trims_padded_names():
+    conn = FakeProcConnection([("PING", "PROCEDURE", "P_X", "JN", "IN")])
+
+    procs = TeradataDialect().introspect_stored_procedures(conn, "SALES")
+
+    sql, params = conn.cur.calls[0]
+    assert params == ("SALES",)
+    assert "TRIM(t.TableName)" in sql and "TRIM(c.ColumnName)" in sql
+    assert "TRIM(c.ColumnType)" in sql
+    assert "ORDER BY t.TableName, c.ColumnId" in sql
+    assert procs[0].params[0].sql_type == "JN"
+
+
+def test_teradata_translates_repeated_named_params_to_ordered_positional():
+    conn = FakeConnection()
+    rows = TeradataDialect().execute_named(
+        conn,
+        "SELECT id FROM orders WHERE status = :status OR previous_status = :status AND id = :id",
+        {"status": "open", "id": 7},
+    )
+
+    sql, values = conn.cur.calls[0]
+    assert sql == "SELECT id FROM orders WHERE status = ? OR previous_status = ? AND id = ?"
+    assert values == ["open", "open", 7]
+    assert rows == [{"id": 1, "status": "open"}]
+
+
+def test_teradata_execute_named_leaves_committing_to_auto_commit():
+    # teradatasql runs with auto-commit on, and its docs say not to call
+    # commit() then.
+    conn = FakeConnection()
+
+    TeradataDialect().execute_named(conn, "SELECT id FROM orders WHERE id = :id", {"id": 7})
+
+    assert not conn.committed
+
+
+def test_teradata_execute_named_returns_no_rows_for_a_statement_without_a_result_set():
+    conn = FakeConnection()
+    conn.cur.description = None
+
+    rows = TeradataDialect().execute_named(
+        conn, "INSERT INTO orders (id, status) VALUES (:id, :status)", {"id": 7, "status": "open"}
+    )
+
+    assert rows == []
+    assert conn.cur.calls[0] == ("INSERT INTO orders (id, status) VALUES (?, ?)", [7, "open"])
+
+
+@pytest.mark.parametrize(("timeout", "expected"), [(7.9, "7"), (0.2, "1")])
+def test_teradata_connect_passes_the_logon_timeout_and_keeps_the_dsn_opaque(
+    monkeypatch, timeout, expected
+):
+    calls = []
+
+    def connect(dsn, **kwargs):
+        calls.append((dsn, kwargs))
+        return object()
+
+    monkeypatch.setitem(sys.modules, "teradatasql", SimpleNamespace(connect=connect))
+
+    dsn = '{"host": "td.internal", "user": "app", "password": "s3cret"}'
+    TeradataDialect().connect(dsn, timeout)
+
+    assert calls == [(dsn, {"logon_timeout": expected})]
+
+
+def test_teradata_driver_is_imported_only_when_connect_is_called(monkeypatch):
+    monkeypatch.setitem(sys.modules, "teradatasql", None)
+
+    dialect = build_dialect("teradata")
+    assert isinstance(dialect, TeradataDialect)
+    with pytest.raises(ImportError):
+        dialect.connect('{"host": "td.internal"}', 5)

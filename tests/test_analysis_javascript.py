@@ -183,6 +183,149 @@ def test_nestjs_controller_routes():
 
     assert "nestjs" in result.frameworks
 
+def test_nestjs_parameter_decorators():
+    result = _analyze("src/orders.controller.ts", """
+        import {
+          Controller, Get, Post, Param, Query, Body
+        } from "@nestjs/common";
+
+        @Controller("orders")
+        export class OrdersController {
+          @Get(":id")
+          findOne(
+            @Param("id") id: string,
+            @Query("status") status: string,
+          ) {
+            return {};
+          }
+
+          @Post()
+          create(@Body() order: CreateOrderDto) {
+            return {};
+          }
+        }
+    """)
+
+    routes = {
+        entry.method: entry
+        for entry in result.entry_points
+    }
+
+    get_params = sorted(
+        (p.name, p.type, p.required, p.location)
+        for p in routes["GET"].params
+    )
+
+    post_params = sorted(
+        (p.name, p.type, p.required, p.location)
+        for p in routes["POST"].params
+    )
+
+    assert get_params == [
+        ("id", "string", True, "path"),
+        ("status", "string", True, "query"),
+    ]
+
+    assert post_params == [
+        ("order", "CreateOrderDto", True, "body"),
+    ]
+
+def test_nestjs_parameter_decorators_optional_and_unnamed():
+    result = _analyze("src/orders.controller.ts", """
+        import {
+          Controller, Get, Param, Query, Body
+        } from "@nestjs/common";
+
+        @Controller("orders")
+        export class OrdersController {
+          @Get(":id")
+          findOne(
+            @Param() id: string,
+            @Query() status?: string,
+            @Body() data: CreateOrderDto = {},
+          ) {
+            return {};
+          }
+        }
+    """)
+
+    entry = result.entry_points[0]
+
+    params = sorted(
+        (p.name, p.type, p.required, p.location)
+        for p in entry.params
+    )
+
+    assert params == [
+        ("data", "CreateOrderDto", False, "body"),
+        ("id", "string", True, "path"),
+        ("status", "string", False, "query"),
+    ]
+
+
+def test_nestjs_parameter_decorators_with_aliased_and_namespace_imports():
+    result = _analyze("src/orders.controller.ts", """
+        import {
+          Controller as C,
+          Get as G,
+          Param as RouteParam,
+          Query as RouteQuery,
+        } from "@nestjs/common";
+
+        @C("orders")
+        export class OrdersController {
+          @G(":id")
+          findOne(
+            @RouteParam("id") id: string,
+            @RouteQuery("status") status: string,
+          ) {}
+        }
+    """)
+
+    entry = result.entry_points[0]
+
+    assert sorted(
+        (p.name, p.location)
+        for p in entry.params
+    ) == [
+        ("id", "path"),
+        ("status", "query"),
+    ]
+
+    result = _analyze("src/users.controller.ts", """
+        import * as Nest from "@nestjs/common";
+
+        @Nest.Controller("users")
+        export class UsersController {
+          @Nest.Get(":id")
+          findOne(@Nest.Param("id") id: string) {}
+        }
+    """)
+
+    entry = result.entry_points[0]
+
+    assert [(p.name, p.location) for p in entry.params] == [
+        ("id", "path"),
+    ]
+
+
+def test_nestjs_ignores_unrelated_parameter_decorators():
+    result = _analyze("src/orders.controller.ts", """
+        import { Controller, Get } from "@nestjs/common";
+        import { CustomParam } from "some-other-package";
+
+        @Controller("orders")
+        export class OrdersController {
+          @Get(":id")
+          findOne(@CustomParam("id") id: string) {}
+        }
+    """)
+
+    entry = result.entry_points[0]
+    assert entry.params == []
+
+
+
 
 def test_nestjs_controller_and_get_without_arguments():
     result = _analyze("src/app.controller.ts", """
@@ -287,6 +430,84 @@ def test_nestjs_controller_with_namespace_import():
 
     assert "nestjs" in result.frameworks
 
+def _nest_routes(
+    controller_decorator: str,
+    imports: str = 'import { Controller, Get } from "@nestjs/common";',
+):
+    result = _analyze("src/orders.controller.ts", f"""
+        {imports}
+
+        {controller_decorator}
+        export class OrdersController {{
+            @Get(":id")
+            findOne() {{
+                return {{}};
+            }}
+        }}
+    """)
+    return [(e.name, e.handler) for e in result.entry_points]
+
+
+def test_nestjs_object_form_controller_path():
+    expected = [
+        ("GET /orders/{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+    assert _nest_routes('@Controller({ path: "orders" })') == expected
+    assert _nest_routes('@Controller({ path: "/orders" })') == expected
+    assert _nest_routes("@Controller({ 'path': `orders` })") == expected
+
+    assert _nest_routes(
+        '@C({ path: "orders" })',
+        imports='import { Controller as C, Get } from "@nestjs/common";',
+    ) == expected
+
+    assert _nest_routes(
+        '@nest.Controller({ path: "orders" })',
+        imports='''
+            import * as nest from "@nestjs/common";
+            import { Get } from "@nestjs/common";
+        ''',
+    ) == expected
+
+
+def test_nestjs_object_form_controller_without_path():
+    expected = [
+        ("GET /{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+    assert _nest_routes("@Controller({})") == expected
+    assert _nest_routes(
+        '@Controller({ host: "admin.example.com" })'
+    ) == expected
+
+
+def test_nestjs_object_form_controller_with_other_options():
+    assert _nest_routes(
+        '@Controller({ host: "admin.example.com", path: "orders", version: "1" })'
+    ) == [
+        ("GET /orders/{id}", "src/orders.controller.ts::OrdersController.findOne")
+    ]
+
+
+def test_nestjs_object_form_controller_skips_dynamic_paths():
+    assert _nest_routes("@Controller({ path: prefix })") == []
+    assert _nest_routes("@Controller({ path })") == []
+    assert _nest_routes("@Controller({ ...options })") == []
+    assert _nest_routes('@Controller({ path: ["orders", "users"] })') == []
+    assert _nest_routes('@Controller({ ["path"]: "orders" })') == []
+    assert _nest_routes(
+        '@Controller({ path: "orders", path: "users" })'
+    ) == []
+
+    assert _nest_routes(
+        "@Controller({ path: `/api/${version}` })"
+    ) == []
+
+    assert _nest_routes(
+        '@Controller({ path: `orders/${tenant}` })'
+    ) == []
+
 def test_axios_instance_named_api_is_not_a_route():
     result = _analyze("client.js", """
         import axios from "axios";
@@ -323,6 +544,42 @@ def test_next_app_router_exports_and_body_params():
     assert sorted((p.name, p.location) for p in _func(result, "POST").params if p.location) == [
         ("qty", "body"), ("sku", "body"),
     ]
+
+
+def test_next_server_actions_are_post_entry_points():
+    result = _analyze("app/actions/cart.ts", """
+        // a server-action module
+        "use server";
+        export async function addItem(sku: string) { await db.insert(sku); }
+        export const removeItem = async (sku: string) => {};
+        export function total() {}
+        async function helper() {}
+    """)
+    assert sorted((e.kind, e.framework, e.method, e.name, e.path, e.handler) for e in result.entry_points) == [
+        ("http_route", "nextjs", "POST", "POST action addItem", None, "app/actions/cart.ts::addItem"),
+        ("http_route", "nextjs", "POST", "POST action removeItem", None, "app/actions/cart.ts::removeItem"),
+    ]
+    assert "nextjs" in result.frameworks
+
+
+def test_use_server_directive_only_as_first_statement():
+    # "use client" marks the module for the browser, not as a server-action module.
+    assert _analyze("lib/client.ts", """
+        "use client";
+        export async function save() {}
+    """).entry_points == []
+    # Inside a function the directive marks that function, not the whole module.
+    assert _analyze("lib/util.ts", """
+        export function load() {
+          "use server";
+        }
+        export async function save() {}
+    """).entry_points == []
+    # A route file already yields one entry point per exported method.
+    assert [e.name for e in _analyze("app/api/cart/route.ts", """
+        "use server";
+        export async function POST() {}
+    """).entry_points] == ["POST /api/cart"]
 
 
 def test_jobs_workers_consumers_cli():

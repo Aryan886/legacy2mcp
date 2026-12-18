@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql / db-db2 / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql | db2 | firebird | sqlanywhere | openedge
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -185,6 +185,23 @@ is an error rather than a new empty database. SQLite has no stored procedures, s
 `procedures:` doesn't apply to it. The dialect needs SQLite 3.26 or newer, which is what
 `python -c "import sqlite3; print(sqlite3.sqlite_version)"` prints.
 
+`dialect: access` supports Microsoft Access `.mdb` and `.accdb` files through pyodbc
+(`pip install "legacy2mcp[db-access]"`). The Microsoft Access ODBC driver must also be
+installed on the host; Microsoft's driver is primarily available on Windows, and the
+application and driver bitness must match. Put either a DSN name or an ODBC connection
+string in the environment variable named by `db_dsn_env` (for example `ACCESS_DB_DSN`),
+never in the YAML file. Values that look like recognized ODBC attributes (`DSN=`,
+`DRIVER=`, `DBQ=`, and related keys) are treated as connection strings; other values are
+treated as DSN names. Prefix an ambiguous DSN name with `DSN:` (for example
+`DSN:DSN=archive`) to force DSN interpretation. The dialect requests ODBC read-only access and sets the Access
+driver's `READONLY=TRUE` connection option by default. Access's ODBC driver documentation
+states that the generic ODBC read-only attribute does not prevent updates; use the
+driver's file-read-only option and filesystem permissions as enforcement. Writes require
+`allow_write_operations: true`. Access has no database schemas, so omit table `schema`.
+Saved queries are not treated as stored procedures; procedure introspection is unsupported.
+The optional pyodbc package does not install the Microsoft driver, and no live Access
+integration is implied on platforms without it.
+
 `dialect: mysql` covers MySQL and MariaDB, through PyMySQL (`pip install
 "legacy2mcp[db-mysql]"`). The DSN is a URL, `mysql://user:password@host:3306/database`,
 with user, password and database percent-encoded where needed. Its query string takes
@@ -216,6 +233,23 @@ with only the catalog and table `SELECT` privileges the MCP server needs: Db2 ha
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
 dialect slice; connecting to those platforms commonly also requires a Db2 Connect license.
+
+`dialect: teradata` targets Teradata through the `teradatasql` driver (`pip install
+"legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
+`dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
+Leave `schema` unset to use the session's current `DATABASE`. Tables, columns and stored
+procedures are read from the `DBC.TablesVX`, `DBC.ColumnsVX` and `DBC.IndicesVX` views. Base
+tables include tables with no primary index (NoPI). For now a column is marked as a primary
+key when it is part of the table's primary index, which on Teradata is not always unique.
+`DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
+plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
+procedures and their parameters (external procedures have not been tested against a live
+system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
+needs: the adapter is read-only by default, but the database grants are what enforce it.
+A table's `max_rows` cap is applied after the rows come back from the database, not in the
+query, so on large Teradata tables keep `max_rows` low (the example uses 50) and expose
+`filterable_columns` so callers can narrow what is read.
 
 `dialect: firebird` targets Firebird through the optional `firebird-driver` package
 (`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same
@@ -284,6 +318,65 @@ tables listed under `tables:`, a `query_<name>` tool whose SQL you wrote under
 supplies only the placeholder values a query's `params` declare or a procedure's
 parameter values, never SQL text or a procedure name. A production-shaped template lives at
 [`examples/db/config.template.yaml`](../examples/db/config.template.yaml).
+
+## Point it at Apache Cassandra or ScyllaDB
+
+Cassandra gets its own adapter (`type: cassandra`) rather than a `db` dialect: its
+catalog, its prepared-statement protocol and its query rules are different enough that
+sharing the SQL path would have meant a second implementation inside it. Install the
+optional client:
+
+```bash
+pip install "legacy2mcp[cassandra]"
+```
+
+```yaml
+adapters:
+  - id: events
+    type: cassandra
+    config:
+      hosts: [cassandra.internal]
+      port: 9042
+      keyspace: telemetry
+      username: legacy_reader
+      password_env: LEGACY_CASSANDRA_PASSWORD
+      tables:
+        - name: device_events
+          columns: [tenant, device_id, recorded_at, event_type]
+          max_rows: 200
+```
+
+Each entry under `tables:` becomes one `select_<table>` tool. Its columns, partition key
+and clustering columns are read from `system_schema.columns` at startup, so the tool's
+JSON Schema comes from the live table rather than from config. Every partition-key
+column is a required argument: a read that does not name the whole partition key would
+need `ALLOW FILTERING` and a cluster-wide scan. The first clustering column also takes
+an optional range, as `<column>_min` and `<column>_max`, and `limit` is capped by the
+table's `max_rows` (default 200).
+
+```text
+events_select_device_events({"tenant": "acme", "recorded_at_min": "2026-12-01", "limit": 50})
+-> [{"tenant": "acme", "device_id": "d-17", "recorded_at": "2026-12-01T00:02:11+00:00", "event_type": "boot"}]
+```
+
+The CQL is assembled from introspected identifiers and executed as a prepared statement
+only: the model supplies bound values, never CQL text, a table name or a column name.
+The adapter generates no write tools, so `allow_write_operations` has nothing to enable
+here. A template lives at
+[`examples/cassandra/config.template.yaml`](../examples/cassandra/config.template.yaml).
+
+Bound values arrive as JSON and are converted into the Python objects the driver's
+serializers need before the statement runs: `uuid` and `timeuuid` to `uuid.UUID`,
+`timestamp`, `date` and `time` to `datetime`, `date` and `time`, `blob` to
+base64-decoded bytes, `decimal` to `decimal.Decimal`, and `inet` to a validated address
+string. A value that does not parse is refused with an `AdapterError` that names the
+argument, before any CQL runs.
+
+Keyspace and table names are matched against the catalog case-insensitively, because
+`system_schema` stores unquoted names in lower case: `keyspace: Shop` and
+`name: Orders` find `shop.orders`, and the generated CQL uses the catalog's spelling. A
+name that was created quoted (`CREATE TABLE "Orders" ...`) is a different table from
+`orders`, and only its exact spelling matches it.
 
 ## Point it at your own REST API
 
@@ -397,6 +490,64 @@ without the adapter prefix:
       allowed_tool_patterns: ["peek_*"]   # serve only the peek tools
       denied_tool_patterns: ["peek_audit_*"]
 ```
+
+## Point it at a Redis key space
+
+```bash
+pip install "legacy2mcp[redis]"   # adds redis
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: kv
+    type: redis
+    config:
+      # Name of the environment variable holding the URL -- never the URL.
+      url_env: REDIS_URL          # redis://user:pass@host:6379/0
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_items: 100              # per-read cap for lists, sets and hash fields
+      max_value_bytes: 65536      # longer strings, hash values and list/set elements are cut, in UTF-8 bytes
+      keys:
+        - name: profile
+          key_pattern: "user:{id}:profile"
+          type: string
+          description: Public profile JSON
+        - name: session
+          key_pattern: "sess:{sid}"
+          type: hash
+        - name: recent
+          key_pattern: "recent:{uid}"
+          type: list
+          max_items: 20           # lower than the adapter's cap; cannot raise it
+        - name: tags
+          key_pattern: "tags:{uid}"
+          type: set
+          writes: true            # only matters with allow_write_operations: true
+```
+
+Each key becomes fixed tools; the model never supplies a key name:
+
+| Tool | Operation | When it exists |
+|---|---|---|
+| `get_<name>` | `GET` (string), `HGETALL` (hash), `LRANGE` capped (list), `SMEMBERS` capped (set) | always |
+| `ttl_<name>` | `TTL` | always |
+| `set_<name>` | `SET` (+ optional `ttl_seconds`) | `string` keys, with `allow_write_operations: true` **and** the key's `writes: true` |
+| `delete_<name>` | `DEL` | any key with `writes: true`, with the same two flags |
+
+The `{placeholders}` in `key_pattern` are the only arguments a tool accepts
+and the only part of the key the model controls, so `user:{id}:profile` can
+read `user:42:profile` and nothing else. Each placeholder value must be
+non-empty and match `[A-Za-z0-9_.@-]+`; a colon in a value is rejected because
+it would move the boundary (`id: "1:admin:token"` would reach
+`user:1:admin:token:profile`). Wildcards in `key_pattern` are rejected at load
+time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not implemented at all.
+Reads are bounded. A list or set read returns at most `max_items`, and a long
+string value, each hash value, and each list or set element is cut at
+`max_value_bytes` with `truncated: true` in the result. A hash read returns at
+most `max_items` fields (alphabetically first) and reports the total in
+`count`; `HGETALL` still pulls the whole hash server-side before that slice.
 
 ## Point it at a GraphQL API
 
@@ -603,8 +754,8 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `graphql` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `sap_rfc` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, or `cassandra` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `sap_rfc`, or `cassandra` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -637,8 +788,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
@@ -648,6 +799,21 @@ against a live SAP system. Start from
 | `adapters[].config.tables[].max_rows` | `200` | row cap, enforced after the query runs |
 | `adapters[].config.queries[].name` / `.sql` / `.params` | — | a named query; `sql` uses `:param_name` placeholders |
 | `adapters[].config.queries[].write` | `false` | gates this query behind `allow_write_operations` |
+
+**Cassandra adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.hosts` | — | contact points, e.g. `[cassandra.internal]`; not a secret |
+| `adapters[].config.port` | `9042` | CQL native-transport port |
+| `adapters[].config.keyspace` | — | keyspace used by tables that do not name one |
+| `adapters[].config.username` | unset | Cassandra role; set together with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding that role's password |
+| `adapters[].config.allow_write_operations` | `false` | accepted for consistency; the adapter exposes read-only tools only |
+| `adapters[].config.timeout_seconds` | `15` | per-request driver timeout |
+| `adapters[].config.tables[].name` / `.keyspace` | — | table to allowlist, and optional keyspace override |
+| `adapters[].config.tables[].columns` | all introspected | returned-column allowlist |
+| `adapters[].config.tables[].max_rows` | `200` | row cap, applied as the statement's `LIMIT` |
 
 **REST adapter config:**
 

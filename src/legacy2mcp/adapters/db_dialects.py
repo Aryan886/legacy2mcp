@@ -28,13 +28,86 @@ call in `call_procedure()`. Only Postgres implements it so far.
 from __future__ import annotations
 
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from legacy2mcp.adapters.base import AdapterError
+
 _PARAM_TOKEN = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _split_odbc_connection_string(value: str) -> list[str]:
+    """Split ODBC attributes, honoring escaped braces and rejecting malformed input."""
+    parts: list[str] = []
+    start = 0
+    in_braces = False
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == "{" and not in_braces:
+            in_braces = True
+        elif char == "}" and in_braces and index + 1 < len(value) and value[index + 1] == "}":
+            index += 1
+        elif char == "}" and in_braces:
+            in_braces = False
+        elif char == "}":
+            raise ValueError("Malformed ODBC connection string: unmatched closing brace.")
+        elif char == ";" and not in_braces:
+            if value[start:index].strip():
+                parts.append(value[start:index])
+            start = index + 1
+        index += 1
+    if in_braces:
+        raise ValueError("Malformed ODBC connection string: unmatched opening brace.")
+    if value[start:].strip():
+        parts.append(value[start:])
+    return parts
+
+
+_ODBC_CONNECTION_KEYS = {
+    "dsn", "driver", "filedsn", "dbq", "database", "uid", "user", "pwd", "password",
+    "readonly", "systemdb", "defaultdir", "collatingsequence", "exclusive", "extendedproperties",
+}
+
+
+def _access_connection_string(dsn: str, read_only: bool) -> str:
+    """Classify explicit ODBC attributes by key; otherwise quote the whole value as a DSN.
+
+    A bare DSN may contain `=` or `;`. `DSN:<name>` forces DSN interpretation
+    when its name begins with a key such as `DSN=` and would otherwise be
+    indistinguishable from an ODBC attribute.
+    """
+    force_dsn = dsn.startswith("DSN:")
+    if force_dsn:
+        raw_dsn = dsn[4:]
+        if not raw_dsn:
+            raise ValueError("A forced Access DSN name after 'DSN:' must not be empty.")
+        encoded = "{" + raw_dsn.replace("}", "}}") + "}"
+        parts = [f"DSN={encoded}"]
+        if read_only:
+            parts.append("READONLY=TRUE")
+        return ";".join(parts)
+
+    raw_dsn = dsn
+    parts = _split_odbc_connection_string(raw_dsn)
+    is_connection_string = any(
+        "=" in part and part.partition("=")[0].strip().casefold() in _ODBC_CONNECTION_KEYS
+        for part in parts
+    )
+    if not is_connection_string:
+        if any("=" in part for part in parts) or ";" in raw_dsn or "{" in raw_dsn or "}" in raw_dsn:
+            encoded = "{" + raw_dsn.replace("}", "}}") + "}"
+        else:
+            encoded = raw_dsn
+        parts = [f"DSN={encoded}"]
+    if read_only:
+        parts = [part for part in parts if part.partition("=")[0].strip().casefold() != "readonly"]
+        parts.append("READONLY=TRUE")
+    return ";".join(parts)
 
 
 _FIREBIRD_SQL_TYPE = (
@@ -423,6 +496,87 @@ class SqlServerDialect(DbDialect):
         return self._execute_positional(conn, sql, params)
 
 
+class AccessDialect(DbDialect):
+    """Microsoft Access .mdb/.accdb through the optional pyodbc driver."""
+
+    name = "access"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import pyodbc
+
+        # SQL_ATTR_ACCESS_MODE is advisory for the Microsoft Access ODBC
+        # driver; its READONLY option is the driver's file-level setting.
+        connection_string = _access_connection_string(dsn, read_only=not self.allow_writes)
+        kwargs: dict[str, Any] = {"timeout": max(1, int(timeout_seconds))}
+        if not self.allow_writes:
+            kwargs["attrs_before"] = {pyodbc.SQL_ATTR_ACCESS_MODE: pyodbc.SQL_MODE_READ_ONLY}
+        return pyodbc.connect(connection_string, **kwargs)
+
+    @staticmethod
+    def _check_schema(db_schema: str | None) -> None:
+        if db_schema:
+            raise AdapterError("Microsoft Access does not support database schemas; omit the table schema.")
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        self._check_schema(db_schema)
+        cur = conn.cursor()
+        rows = cur.tables(tableType="TABLE").fetchall()
+        names = {
+            row.table_name
+            for row in rows
+            if getattr(row, "table_type", None) == "TABLE"
+            and isinstance(getattr(row, "table_name", None), str)
+            and not row.table_name.casefold().startswith(("msys", "usys"))
+        }
+        return sorted(names)
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        self._check_schema(db_schema)
+        cur = conn.cursor()
+        rows = cur.columns(table=table).fetchall()
+        pk_rows = cur.primaryKeys(table=table).fetchall()
+        primary_keys = {row.column_name for row in pk_rows if getattr(row, "column_name", None)}
+        positions = [getattr(row, "ordinal_position", None) for row in rows]
+        if all(isinstance(position, int) for position in positions):
+            rows = [row for _, row in sorted(zip(positions, rows), key=lambda item: item[0])]
+        return [
+            ColumnInfo(
+                name=row.column_name,
+                # The sentinel makes incomplete metadata visible while the
+                # schema mapper still falls back to a string input/output.
+                sql_type=getattr(row, "type_name", None) or "UNKNOWN",
+                # ODBC nullable=0 means NOT NULL; 1 means nullable and 2 is
+                # unknown. Missing/unknown values are treated as nullable so
+                # introspection never makes a possibly nullable field required.
+                nullable=getattr(row, "nullable", None) != 0,
+                # Missing column_def metadata cannot prove the column has no
+                # default; leave it optional. A present NULL means no default.
+                has_default=(
+                    True if not hasattr(row, "column_def") else row.column_def is not None
+                ),
+                primary_key=row.column_name in primary_keys,
+            )
+            for row in rows
+        ]
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        raise NotImplementedError("Microsoft Access saved queries are not stored procedures; introspection is unsupported.")
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._execute_positional(conn, sql, params)
+
+    def quote_ident(self, identifier: str) -> str:
+        if not identifier or any(unicodedata.category(char) == "Cc" for char in identifier) or any(
+            char in identifier for char in "[]"
+        ):
+            raise ValueError("Invalid Microsoft Access identifier.")
+        return f"[{identifier}]"
+
+    def qualify(self, table: str, db_schema: str | None) -> str:
+        self._check_schema(db_schema)
+        return self.quote_ident(table)
+
+
 class Db2Dialect(DbDialect):
     """IBM Db2 LUW through the DB-API wrapper shipped by ``ibm_db``."""
 
@@ -507,6 +661,126 @@ class Db2Dialect(DbDialect):
         rows = self._rows_from_cursor(cur)
         conn.commit()
         return rows
+
+
+# DBC.ColumnsVX.ColumnType is a short code, not a type name. Map the common
+# ones to names sql_to_jsonschema matches on; anything else passes through.
+_TERADATA_COLUMN_TYPES: dict[str, str] = {
+    "CV": "VARCHAR",
+    "CF": "CHAR",
+    "CO": "CLOB",
+    "I": "INTEGER",
+    "I2": "SMALLINT",
+    "I8": "BIGINT",
+    "I1": "SMALLINT",
+    "D": "DECIMAL",
+    "N": "NUMBER",
+    "F": "FLOAT",
+    "DA": "DATE",
+    "AT": "TIME",
+    "TZ": "TIME WITH TIME ZONE",
+    "TS": "TIMESTAMP",
+    "SZ": "TIMESTAMP WITH TIME ZONE",
+}
+
+
+def _teradata_type_name(code: str | None) -> str:
+    # ColumnType is CHAR(2), so codes come padded ("I "), and it is NULL for
+    # a view's columns; "" falls back to an open string schema.
+    code = (code or "").strip()
+    return _TERADATA_COLUMN_TYPES.get(code, code)
+
+
+class TeradataDialect(DbDialect):
+    """Teradata Vantage through the ``teradatasql`` driver. The DSN is the
+    driver's JSON connection string."""
+
+    name = "teradata"
+
+    # DBC.IndicesVX.IndexType for the index whose columns count as the
+    # primary key: 'P' is the (nonpartitioned) primary index.
+    primary_key_index_type = "P"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import teradatasql
+
+        return teradatasql.connect(dsn, logon_timeout=str(max(1, int(timeout_seconds))))
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        sql = (
+            "SELECT TRIM(TableName) FROM DBC.TablesVX "
+            "WHERE DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND TableKind IN ('T', 'O') "
+            "ORDER BY 1"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        return [r[0] for r in cur.fetchall()]
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        sql = (
+            "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "
+            "CASE WHEN EXISTS ("
+            "  SELECT 1 FROM DBC.IndicesVX i "
+            "  WHERE i.DatabaseName = c.DatabaseName AND i.TableName = c.TableName "
+            "    AND i.ColumnName = c.ColumnName AND i.IndexType = ?"
+            ") THEN 1 ELSE 0 END "
+            "FROM DBC.ColumnsVX c "
+            "WHERE c.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND c.TableName = ? "
+            "ORDER BY c.ColumnId"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (self.primary_key_index_type, db_schema, table))
+        return [
+            ColumnInfo(
+                name=name,
+                sql_type=_teradata_type_name(type_code),
+                nullable=(nullable == "Y"),
+                has_default=default is not None or id_col_type is not None,
+                primary_key=bool(primary_key),
+            )
+            for name, type_code, nullable, default, id_col_type, primary_key in cur.fetchall()
+        ]
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        # SQL ('P') and external ('E') procedures. A procedure's parameters are
+        # DBC.ColumnsVX rows whose SPParameterType is I/O/B for IN/OUT/INOUT.
+        sql = (
+            "SELECT TRIM(t.TableName), 'PROCEDURE', TRIM(c.ColumnName), TRIM(c.ColumnType), "
+            "CASE c.SPParameterType WHEN 'I' THEN 'IN' WHEN 'O' THEN 'OUT' "
+            "WHEN 'B' THEN 'INOUT' END "
+            "FROM DBC.TablesVX t "
+            "LEFT JOIN DBC.ColumnsVX c "
+            "  ON c.DatabaseName = t.DatabaseName AND c.TableName = t.TableName "
+            "  AND c.SPParameterType IN ('I', 'O', 'B') "
+            "WHERE t.DatabaseName = COALESCE(CAST(? AS VARCHAR(128)), DATABASE) "
+            "  AND t.TableKind IN ('P', 'E') "
+            "ORDER BY t.TableName, c.ColumnId"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        rows = [
+            (name, kind, param, _teradata_type_name(type_code), mode)
+            for name, kind, param, type_code, mode in cur.fetchall()
+        ]
+        return self._group_procedure_rows(rows, kind_of=lambda _: "procedure")
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        order: list[str] = []
+
+        def _replace(match: re.Match) -> str:
+            order.append(match.group(1))
+            return "?"
+
+        translated = _PARAM_TOKEN.sub(_replace, sql)
+        values = [params[name] for name in order]
+        cur = conn.cursor()
+        cur.execute(translated, values)
+        # No conn.commit(): teradatasql connects with auto-commit on, which
+        # commits each request itself, and its docs say not to call commit()
+        # while auto-commit is on.
+        return self._rows_from_cursor(cur)
 
 
 class FirebirdDialect(DbDialect):
@@ -1158,7 +1432,9 @@ class OpenEdgeDialect(DbDialect):
 _DIALECTS: dict[str, type[DbDialect]] = {
     "postgres": PostgresDialect,
     "mssql": SqlServerDialect,
+    "access": AccessDialect,
     "db2": Db2Dialect,
+    "teradata": TeradataDialect,
     "firebird": FirebirdDialect,
     "sqlanywhere": SqlAnywhereDialect,
     "oracle": OracleDialect,

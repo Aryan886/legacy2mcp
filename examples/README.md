@@ -96,6 +96,22 @@ legacy2mcp inspect --config examples/queue/config.template.yaml
 The adapter never creates a queue, so declare `order-events` on the broker
 first (for example from the RabbitMQ management UI) before calling a tool.
 
+## Key-value stores (Redis)
+
+| File | What it shows |
+|------|---------------|
+| [`redis/config.template.yaml`](redis/config.template.yaml) | **Production-shaped template**: allowlisted key patterns with read-only `get_`/`ttl_` tools, write tools kept off until `allow_write_operations: true` and the key's own `writes: true`, and audit logging |
+
+```bash
+pip install "legacy2mcp[redis]"
+docker run -d --rm -p 6379:6379 redis:7-alpine   # a local server to try it on
+export APP_REDIS_URL=redis://localhost:6379/0
+legacy2mcp inspect --config examples/redis/config.template.yaml
+```
+
+The adapter never scans for keys: only the patterns listed in the config are
+reachable, and the model only ever fills their `{placeholders}`.
+
 ## SAP RFC / BAPI
 
 | File | What it shows |

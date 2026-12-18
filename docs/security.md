@@ -53,6 +53,15 @@ this.
    sends one statement per call, so a query can't chain a second one
    with `;`. Each statement commits on its own, so a failed one never
    holds locks on the cached connection.
+9. **Access opens in read-only mode by default.** The dialect requests
+   ODBC `SQL_MODE_READ_ONLY` and sets the Microsoft Access driver's
+   `READONLY=TRUE` option. Microsoft's Access driver documentation says
+   `SQL_MODE_READ_ONLY` alone does not prevent updates, so enforce file
+   permissions (and the driver's file read-only setting) when writes must
+   be impossible. `allow_write_operations: true` opts into a writable
+   connection. Keep DSNs and credentials in the environment variable named
+   by `dsn_env`; pyodbc and the Microsoft Access ODBC driver are optional,
+   and the Microsoft driver is primarily available on Windows.
 
 What it does *not* do yet: no column-level data masking (if a column
 is allowlisted, its values are returned as-is), no query timeout
@@ -61,6 +70,28 @@ SQL Server / Oracle dialects have less real-world testing than
 Postgres (see `src/legacy2mcp/adapters/db_dialects.py`) -- review the
 generated `inspect` output against your actual schema before trusting
 it in production.
+
+## Cassandra / ScyllaDB adapter
+
+1. **No arbitrary CQL from the LLM, ever.** One `select_<table>` tool per allowlisted
+   table. The statement text is assembled from identifiers read out of
+   `system_schema`, and it is executed as a prepared statement, so the model
+   contributes bound values only -- never CQL text, a table name or a column name.
+2. **The whole partition key is required.** A read that leaves out a partition-key
+   column would need `ALLOW FILTERING` and a cluster-wide scan, so the tool's JSON
+   Schema rejects it before the adapter runs anything. The optional range is limited to
+   the first clustering column, the one shape CQL always accepts.
+3. **Read-only.** The adapter generates no write tools. `allow_write_operations` is
+   accepted for config consistency and has no effect: nothing in this adapter can
+   change state.
+4. **The password never lives in the config file.** `username` may sit in YAML; the
+   password is read from the environment variable named in `password_env`, handed to
+   the driver's auth provider, and never logged.
+5. **Row counts are capped** by `max_rows`, as the statement's `LIMIT` and again in the
+   adapter after the rows come back.
+
+What it does not do yet: no column-level data masking (an allowlisted column is
+returned as-is), no pagination state between calls, and no write support at all.
 
 ## Queue adapter (RabbitMQ)
 
@@ -109,6 +140,31 @@ it in production.
 What it does *not* do yet: Kafka and SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
 options beyond what an `amqps://` URL gives pika by default.
+
+## Redis adapter
+
+The `redis` adapter turns an allowlisted set of Redis keys into MCP tools. The
+model never supplies a key name: a key's `key_pattern` placeholders are the only
+arguments its tools accept, so `user:{id}:profile` can read `user:42:profile`
+and nothing else.
+
+- **Read-only by default.** `SET` and `DEL` exist only when the adapter has
+  `allow_write_operations: true` *and* that key has `writes: true`; `set_` is
+  only offered for `string` keys, `delete_` for any write-enabled key.
+- **No escape hatches.** `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
+  implemented. Wildcards in a key pattern are rejected when the config loads,
+  because they could only ever match a literal key name here.
+- **Bounded reads.** A list or set read returns at most `max_items` (a key's own
+  cap can only lower the adapter's), a hash read returns at most `max_items`
+  fields, and every string, hash value, or list/set element is cut at
+  `max_value_bytes` with `truncated: true`. `SMEMBERS` and `HGETALL` still read
+  the whole set or hash server-side before the output is capped, so a very large
+  set or hash costs Redis work; prefer `list` keys where that matters.
+- **Secrets.** The URL comes from the environment variable named by `url_env`,
+  never from the YAML, and connection errors never echo it.
+- **Failures** surface as `AdapterError` with the Redis exception class name, not
+  a stack trace, and every call is audit-logged by the server core like any other
+  adapter's.
 
 ## GraphQL adapter
 

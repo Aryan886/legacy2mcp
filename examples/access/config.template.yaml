@@ -1,0 +1,29 @@
+# Microsoft Access .mdb/.accdb example. Install pyodbc with
+# `pip install "legacy2mcp[db-access]"` and install the Microsoft Access ODBC
+# driver separately (primarily available on Windows).
+# Set ACCESS_DB_DSN to a DSN name or ODBC connection string outside this file.
+
+server:
+  name: access-mcp
+  transport: stdio
+
+adapters:
+  - id: inventory
+    type: db
+    enabled: true
+    config:
+      dialect: access
+      dsn_env: ACCESS_DB_DSN
+      allow_write_operations: false
+      timeout_seconds: 15
+      tables:
+        - name: Inventory
+          operations: [select]
+          columns: [ItemID, ItemName, Quantity]
+          filterable_columns: [ItemName]
+          max_rows: 100
+
+security:
+  audit:
+    enabled: true
+    path: ./legacy2mcp-audit.log
