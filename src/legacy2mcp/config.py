@@ -50,8 +50,7 @@ class BasicAuthConfig(BaseModel):
         value = os.environ.get(self.password_env)
         if value is None:
             raise ValueError(
-                f"Environment variable '{self.password_env}' is not set "
-                f"(required for basic auth)."
+                f"Environment variable '{self.password_env}' is not set (required for basic auth)."
             )
         return value
 
@@ -68,8 +67,7 @@ class BearerAuthConfig(BaseModel):
         value = os.environ.get(self.token_env)
         if value is None:
             raise ValueError(
-                f"Environment variable '{self.token_env}' is not set "
-                f"(required for bearer auth)."
+                f"Environment variable '{self.token_env}' is not set (required for bearer auth)."
             )
         return value
 
@@ -103,7 +101,9 @@ class OAuth2AuthConfig(BaseModel):
             if not client_id:
                 raise ValueError(f"Auth file '{self.file}' is missing 'client_id'.")
             if not client_secret:
-                raise ValueError(f"Auth file '{self.file}' is missing 'password' or 'client_secret'.")
+                raise ValueError(
+                    f"Auth file '{self.file}' is missing 'password' or 'client_secret'."
+                )
             return str(token_url), str(client_id), str(client_secret), scope
 
         if not self.token_url:
@@ -130,9 +130,7 @@ AuthConfig = SoapAuthConfig
 def _resolve_file_from_env(env_name: str, purpose: str) -> str:
     value = os.environ.get(env_name)
     if not value:
-        raise ValueError(
-            f"Environment variable '{env_name}' is not set (required for {purpose})."
-        )
+        raise ValueError(f"Environment variable '{env_name}' is not set (required for {purpose}).")
     if not Path(value).is_file():
         raise ValueError(
             f"File named by environment variable '{env_name}' does not exist "
@@ -194,8 +192,7 @@ class SoapSignatureSettings(BaseModel):
     def require_response_certificate(self) -> SoapSignatureSettings:
         if self.verify_response_signature and not self.response_cert_env:
             raise ValueError(
-                "SOAP WS-Security response signature verification requires "
-                "'response_cert_env'."
+                "SOAP WS-Security response signature verification requires 'response_cert_env'."
             )
         if self.require_response_timestamp and not self.verify_response_signature:
             raise ValueError(
@@ -206,9 +203,7 @@ class SoapSignatureSettings(BaseModel):
 
     def resolve(self) -> tuple[str, str, str | None, str | None]:
         key = _resolve_file_from_env(self.key_env, "the SOAP WS-Security signing key")
-        cert = _resolve_file_from_env(
-            self.cert_env, "the SOAP WS-Security signing certificate"
-        )
+        cert = _resolve_file_from_env(self.cert_env, "the SOAP WS-Security signing certificate")
         password: str | None = None
         if self.key_password_env:
             password = os.environ.get(self.key_password_env)
@@ -458,7 +453,9 @@ class RestAdapterSettings(BaseModel):
             r"[A-Za-z0-9_.+-]+/[A-Za-z0-9_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9_.+-]+=[A-Za-z0-9_.+-]+)*",
             value,
         ):
-            raise ValueError("accept must be one media type with optional unquoted parameters and no CR/LF")
+            raise ValueError(
+                "accept must be one media type with optional unquoted parameters and no CR/LF"
+            )
         return value
 
 
@@ -499,7 +496,9 @@ class GraphQLAdapterSettings(BaseModel):
     # Custom scalars a variable may use, mapped to the JSON type the server
     # accepts them as (e.g. DateTime: string). Any other non-built-in type
     # is a config error rather than an unchecked object.
-    scalars: dict[str, Literal["string", "integer", "number", "boolean"]] = Field(default_factory=dict)
+    scalars: dict[str, Literal["string", "integer", "number", "boolean"]] = Field(
+        default_factory=dict
+    )
     operations: list[GraphQLOperationSettings] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -527,6 +526,7 @@ class SearchIndexSettings(BaseModel):
     description: str = ""
     search_fields: list[str] = Field(min_length=1)
     filter_fields: list[str] = Field(default_factory=list)
+    return_fields: list[str] | None = None
     max_size: int = Field(default=50, ge=1, le=1000)
 
     @field_validator("name")
@@ -550,9 +550,11 @@ class SearchIndexSettings(BaseModel):
             raise ValueError("index name violates Elasticsearch/OpenSearch naming rules")
         return name
 
-    @field_validator("search_fields", "filter_fields")
+    @field_validator("search_fields", "filter_fields", "return_fields")
     @classmethod
-    def _unique_fields(cls, values: list[str]) -> list[str]:
+    def _unique_fields(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return values
         if any(
             not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", value)
             or any(not part for part in value.split("."))
@@ -562,6 +564,12 @@ class SearchIndexSettings(BaseModel):
         if len(values) != len(set(values)):
             raise ValueError("field names must be unique")
         return values
+
+    @model_validator(mode="after")
+    def _default_return_fields(self) -> SearchIndexSettings:
+        if self.return_fields is None:
+            self.return_fields = list(dict.fromkeys(self.search_fields + self.filter_fields))
+        return self
 
 
 class ElasticsearchAdapterSettings(BaseModel):
@@ -646,6 +654,17 @@ class ElasticsearchAdapterSettings(BaseModel):
             raise ValueError("username_env and password_env must be configured together")
         if self.api_key_env and self.username_env:
             raise ValueError("configure either api_key_env or username_env/password_env")
+        if self.api_key_env or self.username_env:
+            from urllib.parse import urlparse
+
+            for host in self.hosts:
+                parsed = urlparse(host)
+                if parsed.scheme.lower() == "http" and parsed.hostname not in {
+                    "localhost",
+                    "127.0.0.1",
+                    "::1",
+                }:
+                    raise ValueError("credentials cannot be sent to a remote HTTP host; use HTTPS")
         reserved = {"query", "size"}
         for index in self.indices:
             if reserved.intersection(index.filter_fields):
@@ -1160,7 +1179,9 @@ class Legacy2McpConfig(BaseModel):
         owner: dict[str, str] = {}
         for where, token, label in named:
             if token in tokens:
-                raise ConfigError(f"{owner[token]} and {where} hold the same token; each needs its own")
+                raise ConfigError(
+                    f"{owner[token]} and {where} hold the same token; each needs its own"
+                )
             tokens[token] = label
             owner[token] = where
         return tokens
@@ -1199,12 +1220,12 @@ def load_config(path: str) -> Legacy2McpConfig:
         cfg = Legacy2McpConfig.model_validate(raw)
         config_dir = Path(path).resolve().parent
         for adapter in cfg.adapters:
-            if adapter.type == 'soap' and isinstance(adapter.config, dict):
-                auth_cfg = adapter.config.get('auth')
-                if isinstance(auth_cfg, dict) and auth_cfg.get('type') == 'oauth2':
-                    f_val = auth_cfg.get('file')
+            if adapter.type == "soap" and isinstance(adapter.config, dict):
+                auth_cfg = adapter.config.get("auth")
+                if isinstance(auth_cfg, dict) and auth_cfg.get("type") == "oauth2":
+                    f_val = auth_cfg.get("file")
                     if f_val and not Path(f_val).is_absolute():
-                        auth_cfg['file'] = str((config_dir / f_val).resolve())
+                        auth_cfg["file"] = str((config_dir / f_val).resolve())
         return cfg
     except ValidationError as exc:
         problems = "; ".join(

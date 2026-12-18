@@ -587,13 +587,15 @@ adapters:
         - https://search.internal:9200
       username_env: ES_USERNAME
       password_env: ES_PASSWORD
-      # Alternatively use api_key_env, alone.
+      # Alternatively, replace username_env/password_env with:
+      # api_key_env: ES_API_KEY
       timeout_seconds: 15
       indices:
         - name: products
           description: Search the product catalog
           search_fields: [name, description]
           filter_fields: [category, price]
+          return_fields: [name, description, category, price]
           max_size: 50
 ```
 
@@ -603,8 +605,10 @@ object/nested fields are rejected if configured, so a typo cannot silently
 narrow the available filters. Both `search_<index>` and `get_<index>` are
 generated for each successfully mapped configured index. The adapter prefixes
 these tool names with the configured adapter ID. `get_<index>` retrieves one
-document by ID and returns its `_id` and `_source` (the document's source
-fields). Search results contain `total`, `total_relation`, and `hits`. An
+document by ID. Search and get responses expose only source fields in
+`return_fields`; if omitted, it defaults to the unique combination of
+`search_fields` and `filter_fields`. Search results contain `total`,
+`total_relation`, and `hits`. An
 integer backend total is reported with `total_relation: "eq"`; object-form
 totals preserve the backend relation (`"eq"` or `"gte"`) so a lower-bound
 count is not mistaken for an exact count.
@@ -637,6 +641,7 @@ adapters:
           description: Search the product catalog
           search_fields: [name, description]
           filter_fields: [category, price, available]
+          return_fields: [name, description, category, price, available]
           max_size: 50
 ```
 
@@ -756,8 +761,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, or `cassandra` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `sap_rfc`, or `cassandra` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -801,6 +805,23 @@ against a live SAP system. Start from
 | `adapters[].config.tables[].max_rows` | `200` | row cap, written into the query where the dialect supports it and enforced again after it runs |
 | `adapters[].config.queries[].name` / `.sql` / `.params` | — | a named query; `sql` uses `:param_name` placeholders |
 | `adapters[].config.queries[].write` | `false` | gates this query behind `allow_write_operations` |
+
+**Elasticsearch/OpenSearch adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.backend` | — | required backend: `elasticsearch` or `opensearch` |
+| `adapters[].config.hosts` | — | one or more required HTTP(S) backend URLs |
+| `adapters[].config.username_env` | unset | env var holding the username for basic authentication; configure with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding the password for basic authentication; configure with `username_env` |
+| `adapters[].config.api_key_env` | unset | env var holding the API key; use instead of username/password authentication |
+| `adapters[].config.timeout_seconds` | `15` | backend request timeout in seconds |
+| `adapters[].config.indices` | — | one or more required index allowlist entries |
+| `adapters[].config.indices[].name` | — | required concrete index name |
+| `adapters[].config.indices[].search_fields` | — | one or more required mapped fields searched by the fixed text query |
+| `adapters[].config.indices[].filter_fields` | `[]` | mapped fields available as equality filters |
+| `adapters[].config.indices[].return_fields` | unique combination of `search_fields` and `filter_fields` | source fields exposed by search and get responses |
+| `adapters[].config.indices[].max_size` | `50` | maximum search results per call (1–1000) |
 
 **Cassandra adapter config:**
 

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
+  index search and document retrieval with allowlisted returned fields.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved

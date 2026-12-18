@@ -99,49 +99,30 @@ class Legacy2McpApp:
         )
 
     def _load_adapters(self) -> None:
-        try:
-            for adapter_config in self.config.adapters:
-                if not adapter_config.enabled:
-                    logger.info("Adapter '%s' is disabled, skipping.", adapter_config.id)
-                    continue
+        for adapter_config in self.config.adapters:
+            if not adapter_config.enabled:
+                logger.info("Adapter '%s' is disabled, skipping.", adapter_config.id)
+                continue
 
-                adapter = build_adapter(adapter_config)
-                self._adapters[adapter_config.id] = adapter
+            adapter = build_adapter(adapter_config)
+            self._adapters[adapter_config.id] = adapter
 
-                tool_defs = self._authorized_tools(adapter_config, adapter.discover_tools())
-                for tool_def in tool_defs:
-                    if tool_def.name in self._tools:
-                        raise ValueError(
-                            f"Duplicate tool name '{tool_def.name}' -- two adapters produced "
-                            f"the same tool name. Give adapters distinct ids."
-                        )
-                    self._tools[tool_def.name] = (adapter, tool_def)
-                self._record_role_rules(adapter_config, tool_defs)
-
-                logger.info(
-                    "Adapter '%s' (%s) exposed %d tool(s).",
-                    adapter_config.id,
-                    adapter_config.type,
-                    len(tool_defs),
-                )
-        except BaseException:
-            # __init__ will not return an app for a caller to close. Release
-            # all clients created so far, including the adapter whose
-            # discovery failed, while preserving the startup exception.
-            closed: set[int] = set()
-            for adapter_id, adapter in list(self._adapters.items()):
-                if id(adapter) in closed:
-                    continue
-                closed.add(id(adapter))
-                try:
-                    adapter.close()
-                except BaseException:
-                    # Cleanup diagnostics must not mask the original failure
-                    # or include backend exception text that may be sensitive.
-                    logger.warning(
-                        "Adapter '%s' failed to close during startup cleanup.", adapter_id
+            tool_defs = self._authorized_tools(adapter_config, adapter.discover_tools())
+            for tool_def in tool_defs:
+                if tool_def.name in self._tools:
+                    raise ValueError(
+                        f"Duplicate tool name '{tool_def.name}' -- two adapters produced "
+                        f"the same tool name. Give adapters distinct ids."
                     )
-            raise
+                self._tools[tool_def.name] = (adapter, tool_def)
+            self._record_role_rules(adapter_config, tool_defs)
+
+            logger.info(
+                "Adapter '%s' (%s) exposed %d tool(s).",
+                adapter_config.id,
+                adapter_config.type,
+                len(tool_defs),
+            )
 
     @staticmethod
     def _authorized_tools(

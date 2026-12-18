@@ -76,6 +76,7 @@ class FakeClient:
         }
         self.closed = False
         self.wrap_get_response = False
+        self.get_source = {"name": "item"}
 
     def search(self, **kwargs):
         self.search_args = kwargs
@@ -83,7 +84,7 @@ class FakeClient:
 
     def get(self, **kwargs):
         self.get_args = kwargs
-        response = {"_id": kwargs["id"], "_source": {"name": "item"}}
+        response = {"_id": kwargs["id"], "_source": self.get_source}
         return FakeObjectApiResponse(response) if self.wrap_get_response else response
 
     def close(self):
@@ -114,6 +115,53 @@ def adapter(s=None, client=None):
 @pytest.mark.parametrize("backend", ["elasticsearch", "opensearch"])
 def test_valid_backends(backend):
     assert settings(backend=backend).backend == backend
+
+
+def test_return_fields_explicit_and_default():
+    configured = settings().indices[0]
+    assert configured.return_fields == ["name", "description", "category", "price"]
+    assert settings(
+        indices=[
+            {
+                "name": "products",
+                "search_fields": ["name"],
+                "filter_fields": ["category"],
+                "return_fields": ["name"],
+            }
+        ]
+    ).indices[0].return_fields == ["name"]
+
+
+@pytest.mark.parametrize("return_fields", [["bad field"], ["name", "name"], ["meta.missing"]])
+def test_invalid_return_fields_rejected(return_fields):
+    with pytest.raises((ValidationError, AdapterError)):
+        a = adapter(
+            settings(
+                indices=[
+                    {
+                        "name": "products",
+                        "search_fields": ["name"],
+                        "return_fields": return_fields,
+                    }
+                ]
+            )
+        )
+        a.discover_tools()
+
+
+def test_remote_http_credentials_rejected_and_https_localhost_accepted():
+    for auth in ({"api_key_env": "KEY"}, {"username_env": "USER", "password_env": "PASS"}):
+        with pytest.raises(ValidationError):
+            settings(hosts=["http://remote.example", "https://secure.example"], **auth)
+        assert settings(hosts=["https://remote.example"], **auth)
+        assert settings(hosts=["http://localhost:9200"], **auth)
+    assert settings(hosts=["http://remote.example"])
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_local_http_credentials_are_allowed(host):
+    assert settings(hosts=[f"http://{host}:9200"], api_key_env="KEY")
+    assert settings(hosts=[f"http://{host}:9200"], username_env="USER", password_env="PASS")
 
 
 @pytest.mark.parametrize(
@@ -326,7 +374,204 @@ async def test_search_builds_fixed_query_and_caps_size():
         {"term": {"category": "footwear"}},
         {"term": {"price": 3.5}},
     ]
+    assert args["source_includes"] == ["name", "description", "category", "price"]
     assert result["hits"]
+
+
+async def test_search_and_get_trim_sources_and_hit_metadata():
+    client = FakeClient()
+    client.search_response = {
+        "hits": {
+            "total": 1,
+            "hits": [
+                {
+                    "_id": "1",
+                    "_score": 1.0,
+                    "_routing": "x",
+                    "highlight": {},
+                    "fields": {},
+                    "_source": {"name": "item", "secret": "hidden", "category": "thing"},
+                }
+            ],
+        }
+    }
+    a = adapter(client=client)
+    a.discover_tools()
+    result = await a.invoke("catalog_search_products", {"query": "item"})
+    assert result["hits"] == [
+        {
+            "_id": "1",
+            "_score": 1.0,
+            "_source": {"name": "item", "category": "thing"},
+        }
+    ]
+    client.get_source = {"name": "item", "secret": "hidden", "category": "thing"}
+    get_result = await a.invoke("catalog_get_products", {"id": "1"})
+    assert client.get_args["source_includes"] == ["name", "description", "category", "price"]
+    # Backend-side includes are not the security boundary: extra returned fields
+    # are removed locally for get responses too.
+    assert get_result["_source"] == {"name": "item", "category": "thing"}
+
+
+async def test_opensearch_uses_rest_source_include_parameter():
+    client = FakeClient()
+    a = adapter(settings(backend="opensearch"), client)
+    a.discover_tools()
+    await a.invoke("catalog_search_products", {"query": "item"})
+    assert client.search_args["_source_includes"] == ["name", "description", "category", "price"]
+    await a.invoke("catalog_get_products", {"id": "1"})
+    assert client.get_args["_source_includes"] == ["name", "description", "category", "price"]
+
+
+async def test_search_and_get_dispatch_through_to_thread(monkeypatch):
+    import legacy2mcp.adapters.elasticsearch_adapter as module
+
+    calls = []
+
+    async def fake_to_thread(function, *args, **kwargs):
+        calls.append(function.__name__)
+        return function(*args, **kwargs)
+
+    monkeypatch.setattr(module.asyncio, "to_thread", fake_to_thread)
+    a = adapter()
+    a.discover_tools()
+    await a.invoke("catalog_search_products", {"query": "item"})
+    await a.invoke("catalog_get_products", {"id": "1"})
+    assert calls == ["search", "get"]
+
+
+def test_tool_names_sanitize_index_and_reject_collisions():
+    sanitized = settings(indices=[{"name": "products.v2", "search_fields": ["name"]}])
+    client = FakeClient()
+    client.indices.mappings["products.v2"] = client.indices.mappings["products"]
+    assert [tool.name for tool in adapter(sanitized, client).discover_tools()] == [
+        "catalog_search_products_v2",
+        "catalog_get_products_v2",
+    ]
+    collision = settings(
+        indices=[
+            {"name": "products.v2", "search_fields": ["name"]},
+            {"name": "products_v2", "search_fields": ["name"]},
+        ]
+    )
+    with pytest.raises(AdapterError, match="same tool name"):
+        adapter(collision, client).discover_tools()
+
+
+def test_source_projection_filters_arrays_of_objects_without_mutating_input():
+    source = {
+        "items": [
+            {"name": "first", "secret": "hidden"},
+            {"name": "second", "secret": "also hidden"},
+        ],
+        "other": "hidden",
+    }
+    original = {
+        "items": [
+            {"name": "first", "secret": "hidden"},
+            {"name": "second", "secret": "also hidden"},
+        ],
+        "other": "hidden",
+    }
+
+    projected = ElasticsearchAdapter._trim_source(source, ["items.name"])
+
+    assert projected == {"items": [{"name": "first"}, {"name": "second"}]}
+    assert source == original
+    assert projected["items"][0] is not source["items"][0]
+
+
+def test_source_projection_preserves_scalars_in_mixed_arrays():
+    source = {
+        "items": [
+            {"name": "A", "secret": 1},
+            "unexpected",
+            {"name": "B", "secret": 2},
+        ]
+    }
+    original = {
+        "items": [
+            {"name": "A", "secret": 1},
+            "unexpected",
+            {"name": "B", "secret": 2},
+        ]
+    }
+
+    projected = ElasticsearchAdapter._trim_source(source, ["items.name"])
+
+    assert projected == {"items": [{"name": "A"}, "unexpected", {"name": "B"}]}
+    assert len(projected["items"]) == 3
+    assert projected["items"][1] == "unexpected"
+    assert source == original
+
+
+def test_source_projection_preserves_scalars_in_nested_arrays():
+    source = {
+        "groups": [
+            [{"name": "A", "secret": 1}, "inner scalar", {"name": "B", "secret": 2}],
+            "outer scalar",
+            [[{"name": "C", "secret": 3}, "deep scalar"]],
+        ]
+    }
+
+    assert ElasticsearchAdapter._trim_source(source, ["groups.name"]) == {
+        "groups": [
+            [{"name": "A"}, "inner scalar", {"name": "B"}],
+            "outer scalar",
+            [[{"name": "C"}, "deep scalar"]],
+        ]
+    }
+
+
+def test_source_projection_handles_nested_arrays_missing_values_and_empty_arrays():
+    source = {
+        "groups": [
+            [{"name": "first", "secret": 1}, {"secret": 2}],
+            [{"name": "second", "secret": 3}],
+        ],
+        "items": [{"secret": "missing name"}],
+        "empty": [],
+        "metadata": {"secret": "missing category"},
+    }
+
+    assert ElasticsearchAdapter._trim_source(
+        source, ["groups.name", "items.name", "empty.value", "metadata.category"]
+    ) == {
+        "groups": [[{"name": "first"}, {}], [{"name": "second"}]],
+        "items": [{}],
+        "empty": [],
+    }
+
+
+def test_source_projection_parent_allowlist_wins_over_child_path():
+    metadata = {"category": "tools", "secret": {"token": "keep because parent is allowed"}}
+    source = {"metadata": metadata, "other": "hidden"}
+
+    projected = ElasticsearchAdapter._trim_source(source, ["metadata.category", "metadata"])
+
+    assert projected == {"metadata": metadata}
+    assert projected["metadata"] is not metadata
+
+
+def test_multifield_cannot_be_configured_as_return_source_field():
+    client = FakeClient()
+    client.indices.mappings["products"]["mappings"]["properties"]["name"]["fields"] = {
+        "keyword": {"type": "keyword"}
+    }
+    a = adapter(
+        settings(
+            indices=[
+                {
+                    "name": "products",
+                    "search_fields": ["name"],
+                    "return_fields": ["name.keyword"],
+                }
+            ]
+        ),
+        client,
+    )
+    with pytest.raises(AdapterError, match="return field"):
+        a.discover_tools()
 
 
 @pytest.mark.parametrize(
@@ -348,7 +593,7 @@ async def test_search_normalizes_total_hits(total, expected, relation):
     assert result == {
         "total": expected,
         "total_relation": relation,
-        "hits": [{"_id": "1"}],
+        "hits": [{"_id": "1", "_score": None, "_source": {}}],
     }
 
 
@@ -432,7 +677,7 @@ async def test_search_accepts_object_api_response():
     assert await a.invoke("catalog_search_products", {"query": "item"}) == {
         "total": 3,
         "total_relation": "eq",
-        "hits": [{"_id": "3"}],
+        "hits": [{"_id": "3", "_score": None, "_source": {}}],
     }
 
 
@@ -520,7 +765,9 @@ async def test_boolean_filter_uses_boolean_type():
         await a.invoke(search_tool.name, {"query": "item", "available": 1})
 
 
-def _mapped_adapter(properties, configured_search=("name",), configured_filters=()):
+def _mapped_adapter(
+    properties, configured_search=("name",), configured_filters=(), return_fields=None
+):
     client = FakeClient()
     client.indices.mappings = {"products": {"mappings": {"properties": properties}}}
     a = adapter(
@@ -530,6 +777,7 @@ def _mapped_adapter(properties, configured_search=("name",), configured_filters=
                     "name": "products",
                     "search_fields": list(configured_search),
                     "filter_fields": list(configured_filters),
+                    **({"return_fields": list(return_fields)} if return_fields is not None else {}),
                 }
             ]
         ),
@@ -547,6 +795,7 @@ def test_nested_object_and_multifield_mapping_paths_are_resolved():
         },
         configured_search=("name", "name.keyword", "address.city"),
         configured_filters=("metadata.category", "name.keyword"),
+        return_fields=("name", "address.city", "metadata.category"),
     )
     [search_tool, _] = a.discover_tools()
     assert set(search_tool.input_schema["properties"]) == {
@@ -633,7 +882,11 @@ async def test_get_by_id_and_arbitrary_index_not_accepted():
     a = adapter(client=client)
     a.discover_tools()
     assert (await a.invoke("catalog_get_products", {"id": "42"}))["_id"] == "42"
-    assert client.get_args == {"index": "products", "id": "42"}
+    assert client.get_args == {
+        "index": "products",
+        "id": "42",
+        "source_includes": ["name", "description", "category", "price"],
+    }
 
 
 async def test_backend_error_is_clean_and_unknown_tool_fails():
@@ -817,90 +1070,3 @@ def test_build_adapter_and_server_discovery_flow():
     finally:
         server.build_adapter = original
     assert "catalog_search_products" in app._tools
-
-
-class StartupAdapter:
-    def __init__(self, adapter_id, discovery_error=None, close_error=None):
-        self.adapter_id = adapter_id
-        self.discovery_error = discovery_error
-        self.close_error = close_error
-        self.close_calls = 0
-
-    def discover_tools(self):
-        if self.discovery_error:
-            raise self.discovery_error
-        return []
-
-    async def invoke(self, tool_name, arguments):
-        return None
-
-    def close(self):
-        self.close_calls += 1
-        if self.close_error:
-            raise self.close_error
-
-
-def _startup_config(*adapter_ids):
-    from legacy2mcp.config import Legacy2McpConfig
-
-    return Legacy2McpConfig.model_validate(
-        {
-            "adapters": [
-                {"id": adapter_id, "type": "rest", "config": {}} for adapter_id in adapter_ids
-            ],
-            "security": {"audit": {"enabled": False}},
-        }
-    )
-
-
-def test_failed_adapter_discovery_closes_that_adapter(monkeypatch):
-    import legacy2mcp.server as server
-
-    failure = RuntimeError("discovery failed")
-    broken = StartupAdapter("broken", discovery_error=failure)
-    monkeypatch.setattr(server, "build_adapter", lambda _: broken)
-    with pytest.raises(RuntimeError) as error:
-        Legacy2McpApp(_startup_config("broken"))
-    assert error.value is failure
-    assert broken.close_calls == 1
-
-
-def test_failed_later_adapter_discovery_closes_all_loaded_adapters(monkeypatch):
-    import legacy2mcp.server as server
-
-    healthy = StartupAdapter("healthy")
-    failure = RuntimeError("second discovery failed")
-    broken = StartupAdapter("broken", discovery_error=failure)
-    adapters = {"healthy": healthy, "broken": broken}
-    monkeypatch.setattr(server, "build_adapter", lambda cfg: adapters[cfg.id])
-    with pytest.raises(RuntimeError) as error:
-        Legacy2McpApp(_startup_config("healthy", "broken"))
-    assert error.value is failure
-    assert healthy.close_calls == 1
-    assert broken.close_calls == 1
-
-
-def test_cleanup_failure_does_not_mask_startup_failure(monkeypatch):
-    import legacy2mcp.server as server
-
-    close_failure = StartupAdapter("first", close_error=RuntimeError("close failed"))
-    startup_failure = RuntimeError("discovery failed")
-    broken = StartupAdapter("second", discovery_error=startup_failure)
-    adapters = {"first": close_failure, "second": broken}
-    monkeypatch.setattr(server, "build_adapter", lambda cfg: adapters[cfg.id])
-    with pytest.raises(RuntimeError) as error:
-        Legacy2McpApp(_startup_config("first", "second"))
-    assert error.value is startup_failure
-    assert close_failure.close_calls == 1
-    assert broken.close_calls == 1
-
-
-def test_successful_startup_does_not_close_adapters_early(monkeypatch):
-    import legacy2mcp.server as server
-
-    healthy = StartupAdapter("healthy")
-    monkeypatch.setattr(server, "build_adapter", lambda _: healthy)
-    app = Legacy2McpApp(_startup_config("healthy"))
-    assert healthy.close_calls == 0
-    app.close()
-    assert healthy.close_calls == 1

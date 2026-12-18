@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import math
 import os
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -32,6 +35,12 @@ class ElasticsearchAdapter(BaseAdapter):
     """Expose configured search and get tools; never accepts raw Query DSL."""
 
     adapter_type = "elasticsearch"
+
+    def _source_include_kwargs(self, fields: list[str] | None) -> dict[str, list[str]]:
+        # elasticsearch-py renamed the REST `_source_includes` parameter to
+        # `source_includes`; opensearch-py retains the REST parameter name.
+        key = "source_includes" if self.settings.backend == "elasticsearch" else "_source_includes"
+        return {key: fields or []}
 
     def __init__(self, adapter_id: str, settings: ElasticsearchAdapterSettings, client: Any = None):
         super().__init__(adapter_id, settings.model_dump())
@@ -155,11 +164,42 @@ class ElasticsearchAdapter(BaseAdapter):
                 return None
         return None
 
+    @staticmethod
+    def _source_field(properties: dict[str, Any], name: str) -> dict[str, Any] | None:
+        """Resolve only actual `_source` properties, never mapping multi-fields."""
+        current: Any = properties
+        parts = name.split(".")
+        for position, part in enumerate(parts):
+            if not isinstance(current, Mapping):
+                return None
+            spec = current.get(part)
+            if not isinstance(spec, Mapping):
+                return None
+            field_type = spec.get("type")
+            if position == len(parts) - 1:
+                if field_type in {None, "object", "nested"}:
+                    return None
+                return dict(spec)
+            if field_type == "nested":
+                return None
+            current = spec.get("properties")
+        return None
+
     def discover_tools(self) -> list[ToolDefinition]:
         client = self._get_client()
         tools: list[ToolDefinition] = []
         self._tools.clear()
+        generated: dict[str, str] = {}
         for index in self.settings.indices:
+            safe_index = re.sub(r"[^A-Za-z0-9_-]", "_", index.name)
+            for operation in ("search", "get"):
+                name = f"{self.adapter_id}_{operation}_{safe_index}"
+                previous = generated.get(name)
+                if previous is not None and previous != index.name:
+                    raise AdapterError(
+                        f"Configured indices '{previous}' and '{index.name}' generate the same tool name '{name}'."
+                    )
+                generated[name] = index.name
             try:
                 response = client.indices.get_mapping(index=index.name)
             except AdapterError:
@@ -197,6 +237,12 @@ class ElasticsearchAdapter(BaseAdapter):
                     )
                 filter_types[name] = field["type"]
 
+            for name in index.return_fields or []:
+                if self._source_field(properties, name) is None:
+                    raise AdapterError(
+                        f"Configured return field '{name}' on index '{index.name}' is missing or is not a source property."
+                    )
+
             tools.append(self._make_tool("search", index, search_fields, filter_types))
             tools.append(self._make_tool("get", index, search_fields, {}))
         return tools
@@ -208,7 +254,8 @@ class ElasticsearchAdapter(BaseAdapter):
         search_fields: list[str],
         filter_types: dict[str, str],
     ) -> ToolDefinition:
-        name = f"{self.adapter_id}_{operation}_{index.name}"
+        safe_index = re.sub(r"[^A-Za-z0-9_-]", "_", index.name)
+        name = f"{self.adapter_id}_{operation}_{safe_index}"
         if operation == "search":
             properties: dict[str, Any] = {
                 "query": {"type": "string", "minLength": 1},
@@ -231,6 +278,8 @@ class ElasticsearchAdapter(BaseAdapter):
                 "additionalProperties": False,
             }
             description = f"Retrieve one document by ID from configured index '{index.name}'."
+        if name in self._tools:
+            raise AdapterError(f"Generated duplicate tool name '{name}'.")
         self._tools[name] = (operation, index, search_fields, filter_types)
         return ToolDefinition(
             name=name,
@@ -263,7 +312,14 @@ class ElasticsearchAdapter(BaseAdapter):
                 if not isinstance(document_id, str) or not document_id:
                     raise AdapterError("Document id must be a non-empty string.")
                 try:
-                    result = self._normalize_response(client.get(index=index.name, id=document_id))
+                    result = self._normalize_response(
+                        await asyncio.to_thread(
+                            client.get,
+                            index=index.name,
+                            id=document_id,
+                            **self._source_include_kwargs(index.return_fields),
+                        )
+                    )
                 except ValueError as exc:
                     raise AdapterError(
                         "Search backend returned a malformed document response."
@@ -272,7 +328,10 @@ class ElasticsearchAdapter(BaseAdapter):
                 source = result.get("_source", {})
                 if not isinstance(response_id, str) or not isinstance(source, Mapping):
                     raise AdapterError("Search backend returned a malformed document response.")
-                return {"_id": response_id, "_source": dict(source)}
+                return {
+                    "_id": response_id,
+                    "_source": self._trim_source(source, index.return_fields or []),
+                }
 
             query_text = arguments.get("query")
             if not isinstance(query_text, str) or not query_text.strip():
@@ -301,7 +360,14 @@ class ElasticsearchAdapter(BaseAdapter):
                 "size": size,
             }
             try:
-                response = self._normalize_response(client.search(index=index.name, body=body))
+                response = self._normalize_response(
+                    await asyncio.to_thread(
+                        client.search,
+                        index=index.name,
+                        body=body,
+                        **self._source_include_kwargs(index.return_fields),
+                    )
+                )
             except ValueError as exc:
                 raise AdapterError("Search backend returned a malformed search response.") from exc
             hits_container = response.get("hits")
@@ -321,12 +387,71 @@ class ElasticsearchAdapter(BaseAdapter):
             hits = hits_container.get("hits")
             if not isinstance(hits, list) or any(not isinstance(hit, Mapping) for hit in hits):
                 raise AdapterError("Search backend returned malformed search hits.")
-            return {"total": total, "total_relation": relation, "hits": hits}
+            normalized_hits = []
+            for hit in hits:
+                hit_id = hit.get("_id")
+                score = hit.get("_score")
+                source = hit.get("_source", {})
+                if not isinstance(hit_id, str) or not isinstance(source, Mapping):
+                    raise AdapterError("Search backend returned malformed search hits.")
+                if score is not None and (
+                    type(score) not in {int, float} or not math.isfinite(score)
+                ):
+                    raise AdapterError("Search backend returned malformed search hits.")
+                normalized_hits.append(
+                    {
+                        "_id": hit_id,
+                        "_score": score,
+                        "_source": self._trim_source(source, index.return_fields or []),
+                    }
+                )
+            return {"total": total, "total_relation": relation, "hits": normalized_hits}
         except AdapterError:
             raise
         except Exception as exc:
             # Backend exception text may include request/auth details.
             raise AdapterError(f"Search backend failed while invoking '{tool_name}'.") from exc
+
+    @staticmethod
+    def _trim_source(source: Mapping[str, Any], fields: list[str]) -> dict[str, Any]:
+        terminal = object()
+        missing = object()
+        paths: dict[Any, Any] = {}
+        for field in fields:
+            node = paths
+            for part in field.split("."):
+                node = node.setdefault(part, {})
+            node[terminal] = True
+
+        def project(value: Any, node: dict[Any, Any], *, in_array: bool = False) -> Any:
+            if terminal in node:
+                return copy.deepcopy(value)
+            if isinstance(value, list):
+                projected = []
+                for item in value:
+                    if not isinstance(item, (Mapping, list)):
+                        projected.append(copy.deepcopy(item))
+                        continue
+                    result = project(item, node, in_array=True)
+                    if result is not missing:
+                        projected.append(result)
+                return projected
+            if not isinstance(value, Mapping):
+                return missing
+
+            projected = {}
+            for key, child_node in node.items():
+                if key is terminal or key not in value:
+                    continue
+                result = project(value[key], child_node)
+                if result is not missing:
+                    projected[key] = result
+            if not projected and not in_array:
+                return missing
+            return projected
+
+        result = project(source, paths)
+        return result if isinstance(result, dict) else {}
 
     @staticmethod
     def _valid_value(value: Any, field_type: str) -> bool:
