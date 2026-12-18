@@ -532,6 +532,15 @@ def test_oracle_qualify_uppercases_table_and_schema():
     assert OracleDialect().qualify("orders", None) == '"ORDERS"'
 
 
+def test_postgres_doubles_a_literal_percent_in_named_sql():
+    conn = FakeConnection()
+    PostgresDialect().execute_named(conn, "SELECT id FROM orders WHERE note LIKE 'rush%' AND status = :status", {"status": "open"})
+
+    sql, params = conn.cur.calls[0]
+    assert sql == "SELECT id FROM orders WHERE note LIKE 'rush%%' AND status = %(status)s"
+    assert params == {"status": "open"}
+
+
 def test_mysql_translates_named_to_pyformat_and_keeps_a_literal_percent():
     conn = FakeConnection()
     rows = MySqlDialect().execute_named(
@@ -1085,7 +1094,7 @@ def test_teradata_maps_catalog_rows_to_column_info():
     sql, params = conn.cur.calls[0]
     assert "DBC.ColumnsVX" in sql and "DBC.IndicesVX" in sql
     assert "ORDER BY c.ColumnId" in sql
-    assert params == ("P", "SALES", "ORDERS")
+    assert params == ("P", "Q", "SALES", "ORDERS")
     assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
         ("ID", "BIGINT", False, True, True),
         ("STATUS", "VARCHAR", False, True, False),
@@ -1125,17 +1134,33 @@ def test_teradata_trims_padded_type_codes_and_names_in_the_catalog_query():
 
     sql, params = conn.cur.calls[0]
     assert "TRIM(c.ColumnType)" in sql and "TRIM(c.ColumnName)" in sql
-    assert params == ("P", None, "ORDERS")
+    assert params == ("P", "Q", None, "ORDERS")
 
 
-def test_teradata_primary_key_comes_from_the_primary_index_type():
+def test_teradata_primary_key_comes_from_either_primary_index_type():
+    # 'P' is the nonpartitioned primary index and 'Q' the partitioned one
+    # (PPI): both mark key columns, so partitioned tables still get them.
     conn = FakeProcConnection([])
 
     TeradataDialect().introspect_columns(conn, "ORDERS", "SALES")
 
     sql, params = conn.cur.calls[0]
-    assert "i.IndexType = ?" in sql
-    assert params[0] == TeradataDialect.primary_key_index_type == "P"
+    assert "i.IndexType IN (?, ?)" in sql
+    assert params[:2] == TeradataDialect.primary_key_index_types == ("P", "Q")
+
+
+def test_teradata_marks_a_partitioned_tables_primary_index_columns_as_key():
+    # On a PPI table the catalog query matches IndexType 'Q', so its primary
+    # index columns come back flagged and map to primary_key=True.
+    conn = FakeProcConnection(
+        [("SALE_ID", "I8", "N", None, None, 1), ("SALE_DATE", "DA", "N", None, None, 0)]
+    )
+
+    sale_id, sale_date = TeradataDialect().introspect_columns(conn, "DAILY_SALES", "SALES")
+
+    assert "Q" in conn.cur.calls[0][1]
+    assert sale_id.primary_key is True
+    assert sale_date.primary_key is False
 
 
 def test_teradata_groups_procedure_rows_and_defaults_to_the_current_database():
@@ -1237,3 +1262,67 @@ def test_teradata_driver_is_imported_only_when_connect_is_called(monkeypatch):
     assert isinstance(dialect, TeradataDialect)
     with pytest.raises(ImportError):
         dialect.connect('{"host": "td.internal"}', 5)
+
+
+_SELECT = 'SELECT "id" FROM "orders" WHERE "status" = :status'
+
+
+@pytest.mark.parametrize(
+    ("dialect", "expected"),
+    [
+        ("postgres", _SELECT + " LIMIT 5"),
+        ("mysql", _SELECT + " LIMIT 5"),
+        ("sqlite", _SELECT + " LIMIT 5"),
+        ("db2", _SELECT + " FETCH FIRST 5 ROWS ONLY"),
+        ("mssql", 'SELECT TOP (5) "id" FROM "orders" WHERE "status" = :status'),
+        ("access", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
+        ("teradata", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
+        ("sqlanywhere", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
+        ("firebird", 'SELECT FIRST 5 "id" FROM "orders" WHERE "status" = :status'),
+        ("openedge", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
+    ],
+)
+def test_limit_select_writes_the_row_limit_in_each_dialects_syntax(dialect, expected):
+    assert build_dialect(dialect).limit_select(_SELECT, 5) == expected
+
+
+def test_limit_select_default_leaves_the_sql_unchanged():
+    assert build_dialect("oracle").limit_select(_SELECT, 5) == _SELECT
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mssql", "db2", "firebird"])
+@pytest.mark.parametrize("row_limit", [0, -1, True, 2.0, "5", "5; DROP TABLE orders"])
+def test_limit_select_refuses_anything_but_a_positive_int(dialect, row_limit):
+    with pytest.raises(ValueError, match="Row limit"):
+        build_dialect(dialect).limit_select(_SELECT, row_limit)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "mssql"])
+@pytest.mark.parametrize(
+    "sql", ["WITH x AS (SELECT 1) SELECT * FROM x", "select \"id\" FROM \"orders\"", "  SELECT \"id\" FROM \"orders\""]
+)
+def test_limit_select_refuses_a_statement_that_is_not_a_plain_select(dialect, sql):
+    with pytest.raises(ValueError, match="SELECT"):
+        build_dialect(dialect).limit_select(sql, 5)
+
+
+@pytest.mark.parametrize("dialect", ["mssql", "access", "teradata", "sqlanywhere", "firebird", "openedge"])
+@pytest.mark.parametrize("sql", ['SELECT DISTINCT "id" FROM "orders"', 'SELECT ALL "id" FROM "orders"'])
+def test_prefix_limits_refuse_distinct_and_all_rather_than_guess_the_order(dialect, sql):
+    with pytest.raises(ValueError, match="DISTINCT"):
+        build_dialect(dialect).limit_select(sql, 5)
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "db2"])
+def test_suffix_limits_go_after_an_order_by(dialect):
+    sql = 'SELECT "id" FROM "orders" ORDER BY "id"'
+    assert build_dialect(dialect).limit_select(sql, 5).startswith(sql + " ")
+
+
+def test_sqlserver_sends_the_limit_in_the_sql_and_still_binds_the_filters():
+    conn = FakeConnection()
+    dialect = SqlServerDialect()
+    dialect.execute_named(conn, dialect.limit_select(_SELECT, 5), {"status": "open"})
+    sql, params = conn.cur.calls[0]
+    assert sql == 'SELECT TOP (5) "id" FROM "orders" WHERE "status" = ?'
+    assert list(params) == ["open"]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import textwrap
 from pathlib import Path
 
 from legacy2mcp.analysis.model import Param
@@ -18,6 +19,55 @@ def test_tool_names():
     assert tool_name("POST", "/api/auth/login", used) == "login_auth"
     assert tool_name("POST", "/api/checkout", used) == "checkout"
     assert tool_name("GET", "/api/orders", used) == "list_orders_2"
+    # A server action has no URL, so the exported function names the tool.
+    used = set()
+    assert tool_name("POST", None, used, "addItem") == "add_item"
+    assert tool_name("POST", None, used, "listItems") == "list_items"
+    assert tool_name("POST", None, used, "checkout") == "checkout"
+
+
+def test_server_action_tool_proposals_keep_the_action_identity(tmp_path):
+    """A server action's exported function is its only identity.
+
+    Without the handler fallback every action in a module came out as `create`,
+    `create_2`, ... described `POST None.`, which the report can't tell apart.
+    """
+    actions = tmp_path / "app" / "actions"
+    actions.mkdir(parents=True)
+    (actions / "cart.ts").write_text(
+        textwrap.dedent("""\
+        "use server";
+
+        export async function addItem(sku: string) {
+          await db.insert(sku);
+        }
+
+        export async function listItems() {
+          return db.select();
+        }
+        """),
+        encoding="utf-8",
+    )
+    # An anonymous default export is named after its file, not `default`.
+    (actions / "checkout.ts").write_text(
+        textwrap.dedent("""\
+        "use server";
+
+        export default async function () {
+          return true;
+        }
+        """),
+        encoding="utf-8",
+    )
+
+    tools = {t.name: t for t in run_analysis(tmp_path).tools}
+    assert sorted(tools) == ["add_item", "checkout", "list_items"]
+    assert tools["add_item"].description == "POST server action addItem."
+    assert tools["list_items"].description == "POST server action listItems."
+    for tool in tools.values():
+        assert not tool.include, "a server action has no URL to wire"
+        assert not tool.exposable
+        assert any("server action has no URL" in note for note in tool.notes), tool.notes
 
 
 def test_json_types_and_schema():

@@ -580,6 +580,19 @@ def test_use_server_directive_only_as_first_statement():
         "use server";
         export async function POST() {}
     """).entry_points] == ["POST /api/cart"]
+    # Several directives share one prologue: a real Next.js build still reads
+    # "use server" after "use strict".
+    assert [e.name for e in _analyze("app/actions/strict.ts", """
+        'use strict';
+        'use server';
+        export async function addItem() {}
+    """).entry_points] == ["POST action addItem"]
+    # Any other statement before the directive ends the prologue.
+    assert _analyze("app/actions/late.ts", """
+        const routes = {};
+        'use server';
+        export async function save() {}
+    """).entry_points == []
 
 
 def test_jobs_workers_consumers_cli():
