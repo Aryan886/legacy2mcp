@@ -171,7 +171,9 @@ See a [sample report from a real open-source app](docs/sample-report/).
 - **Java:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`),
   Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`)
 - **Kotlin:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`,
-  `@GetMapping`/…), `@Scheduled` jobs
+  `@GetMapping`/…), `@Scheduled` jobs, Ktor (`routing { }` with `route(…)`,
+  `method(…)`, `authenticate { }`, the `get`/`post`/… verbs
+  and same-file `fun Route.x()` groups)
 
 Full list, AI enrichment (optional, bring your own key) and every flag:
 [analyze guide](docs/analyze.md).
