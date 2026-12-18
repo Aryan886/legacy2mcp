@@ -332,7 +332,9 @@ class PostgresDialect(DbDialect):
         return self._group_procedure_rows(rows, kind_of=lambda t: "function" if t == "FUNCTION" else "procedure")
 
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        translated = _PARAM_TOKEN.sub(lambda m: f"%({m.group(1)})s", sql)
+        # psycopg reads `%` in the SQL text as a placeholder, so a literal
+        # one (a LIKE pattern) is doubled first.
+        translated = _PARAM_TOKEN.sub(lambda m: f"%({m.group(1)})s", sql.replace("%", "%%"))
         with conn.cursor() as cur:
             cur.execute(translated, params)
             rows = self._rows_from_cursor(cur)

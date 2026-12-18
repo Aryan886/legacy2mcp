@@ -230,6 +230,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
+- **Postgres named queries with a literal `%`**: a `LIKE 'rush%'` in a
+  `queries:` entry is now doubled before psycopg sees it, instead of failing
+  as a bad placeholder.
 
 - **REST endpoints with a non-GET method and no `write: true`** were exposed
   even with `allow_write_operations: false`. A POST, PUT, PATCH or DELETE

@@ -532,6 +532,15 @@ def test_oracle_qualify_uppercases_table_and_schema():
     assert OracleDialect().qualify("orders", None) == '"ORDERS"'
 
 
+def test_postgres_doubles_a_literal_percent_in_named_sql():
+    conn = FakeConnection()
+    PostgresDialect().execute_named(conn, "SELECT id FROM orders WHERE note LIKE 'rush%' AND status = :status", {"status": "open"})
+
+    sql, params = conn.cur.calls[0]
+    assert sql == "SELECT id FROM orders WHERE note LIKE 'rush%%' AND status = %(status)s"
+    assert params == {"status": "open"}
+
+
 def test_mysql_translates_named_to_pyformat_and_keeps_a_literal_percent():
     conn = FakeConnection()
     rows = MySqlDialect().execute_named(
