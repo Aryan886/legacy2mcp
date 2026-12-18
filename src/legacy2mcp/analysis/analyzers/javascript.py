@@ -12,7 +12,7 @@ HTTP, email, payment, queue, file, auth), and entry points:
 - Next.js API routes: `pages/api/**` default-export handlers and
   `app/**/route.(js|ts)` exported `GET`/`POST`/... functions.
 - Next.js server actions: one `POST` entry point per exported async function
-  in a module whose first statement is the `"use server"` directive.
+  in a module whose leading directive prologue contains `"use server"`.
 - node-cron / node-schedule jobs, BullMQ workers, amqplib consumers,
   kafkajs consumers and commander CLI commands.
 
@@ -603,15 +603,25 @@ def next_route_path(rel: str) -> tuple[str, str] | None:
 
 
 def use_server_directive(root) -> bool:
-    """True when the module's first statement is the `"use server"` directive.
+    """True when `"use server"` is one of the module's leading directives.
 
     Next.js reads that directive at the top of a file as "every exported async
-    function here is a server action"; comments above it are allowed.
+    function here is a server action". Comments above it are allowed, and so is
+    any other directive in the same prologue: ECMAScript puts every leading
+    string-literal statement in one prologue, so `'use strict'; 'use server';`
+    still marks the module (verified against a real Next.js build).
     """
-    first = next((s for s in root.named_children if s.type != "comment"), None)
-    if first is None or first.type != "expression_statement" or len(first.named_children) != 1:
-        return False
-    return _string_value(first.named_children[0]) == "use server"
+    for stmt in root.named_children:
+        if stmt.type == "comment":
+            continue
+        if stmt.type != "expression_statement" or len(stmt.named_children) != 1:
+            return False
+        value = _string_value(stmt.named_children[0])
+        if value == "use server":
+            return True
+        if value is None:
+            return False
+    return False
 
 
 class JavaScriptAnalyzer:

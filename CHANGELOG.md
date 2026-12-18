@@ -13,13 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pyodbc. It requests read-only access by default and does not treat saved
   queries as stored procedures; the Microsoft Access ODBC driver is required.
 - **Next.js server actions** (#243): the JavaScript/TypeScript analyzer now
-  treats a module whose first statement is the `"use server"` directive as a
+  treats a module whose leading directive prologue contains `"use server"` as a
   server-action module and emits one entry point per exported async function,
   kind `http_route` with method `POST`. A server action has no URL, so the
   entry point's `path` stays unset and the action is named
   `POST action <qualname>`: `generate` reports it for review instead of wiring
-  a route that doesn't exist. `"use client"` modules, exported synchronous
-  helpers and the directive inside a function are left alone.
+  a route that doesn't exist, and the proposed tool is named after the exported
+  function (`add_item`) with a `server action has no URL` note, so two actions
+  in one module stay distinguishable. `"use client"` modules, exported
+  synchronous helpers and the directive inside a function are left alone.
 - **NestJS parameter decorators** (#237): the JavaScript/TypeScript
   analyzer now extracts HTTP parameters declared using `@Param()`,
   `@Query()`, and `@Body()`, including parameter names, types, and

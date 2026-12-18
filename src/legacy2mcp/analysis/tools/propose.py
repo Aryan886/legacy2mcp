@@ -24,7 +24,25 @@ _LOCATION_TEXT = {"path": "URL path parameter", "query": "query-string parameter
                   "form": "form field"}
 
 
-def tool_name(method: str | None, path: str | None, used: set[str]) -> str:
+def _action_name(handler: str) -> str:
+    """The action's own name from a `<file>::<qualname>` handler.
+
+    A server action has no URL, so its exported function is the only identity it
+    has. An anonymous `export default async function () {}` gets the placeholder
+    qualname `default`, so those are named after their file instead.
+    """
+    file, _, qualname = handler.partition("::")
+    if qualname and qualname != "default":
+        return qualname
+    stem = re.split(r"[\\/]", file)[-1].rsplit(".", 1)[0] if file else ""
+    return stem or qualname or "action"
+
+
+def tool_name(method: str | None, path: str | None, used: set[str], action: str = "") -> str:
+    if not (path or "").strip("/") and action:
+        # No URL to read a name from (a Next.js server action): name the tool
+        # after the exported function, so two actions don't both come out `create`.
+        return _unique_tool_name(action, used)
     segs = [s for s in (path or "").strip("/").split("/") if s and s.lower() not in _SKIP_SEGMENTS]
     verb = _METHOD_VERB.get(method or "", (method or "call").lower())
     # POST /invoices/{id}/refund -> refund_invoices_by_id: the trailing literal is the action.
@@ -41,6 +59,10 @@ def tool_name(method: str | None, path: str | None, used: set[str]) -> str:
         else:
             words.append(s)
     raw = "_".join([verb, *words]) or verb
+    return _unique_tool_name(raw, used)
+
+
+def _unique_tool_name(raw: str, used: set[str]) -> str:
     raw = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
     name = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")[:60] or "tool"
     base, n = name, 2
@@ -86,8 +108,18 @@ def input_schema(params: list[Param]) -> dict:
     return out
 
 
+def _is_server_action(flow: Flow) -> bool:
+    """A Next.js server action: a `POST` entry point with no URL of its own."""
+    return flow.framework == "nextjs" and flow.method == "POST" and not flow.path
+
+
 def _description(flow: Flow, labels: dict[str, str]) -> str:
-    lead = flow.description.rstrip(".") if flow.description else f"{flow.method} {flow.path}"
+    if flow.description:
+        lead = flow.description.rstrip(".")
+    elif _is_server_action(flow):
+        lead = f"{flow.method} server action {_action_name(flow.handler)}"
+    else:
+        lead = f"{flow.method} {flow.path}"
     reads = sorted({labels.get(r.resource, r.resource) for r in flow.resources if r.op == "read"})
     writes = sorted({labels.get(r.resource, r.resource) for r in flow.resources if r.op != "read"})
     parts = [lead + "."]
@@ -114,14 +146,17 @@ def propose_tools(analysis: Analysis) -> list[ToolProposal]:
         if flow.path and "<" in flow.path:
             notes.append("servlet URL mapping not found; set the real path before exposing")
         if not exposable and not (flow.path and "<" in flow.path):
-            notes.append(f"method {flow.method or '?'} isn't concrete; `generate` can't wire it without review")
+            if _is_server_action(flow):
+                notes.append("server action has no URL; `generate` can't wire it without review")
+            else:
+                notes.append(f"method {flow.method or '?'} isn't concrete; `generate` can't wire it without review")
         if flow.authenticated is False and not safe:
             notes.append("no authentication detected on this write")
         if not flow.steps:
             notes.append("handler not resolved; inputs may be incomplete")
         tools.append(
             ToolProposal(
-                name=tool_name(flow.method, flow.path, used),
+                name=tool_name(flow.method, flow.path, used, _action_name(flow.handler)),
                 flow_id=flow.id,
                 description=_description(flow, labels),
                 risk=flow.risk,
