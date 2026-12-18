@@ -25,6 +25,7 @@ from mcp.server.stdio import stdio_server
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.adapters.db_adapter import DbAdapter
+from legacy2mcp.adapters.elasticsearch_adapter import ElasticsearchAdapter
 from legacy2mcp.adapters.graphql_adapter import GraphQLAdapter
 from legacy2mcp.adapters.queue_adapter import QueueAdapter
 from legacy2mcp.adapters.rest_adapter import RestAdapter
@@ -55,6 +56,8 @@ def build_adapter(adapter_config: AdapterConfig) -> BaseAdapter:
         return QueueAdapter(adapter_config.id, adapter_config.queue_settings())
     if adapter_config.type == "graphql":
         return GraphQLAdapter(adapter_config.id, adapter_config.graphql_settings())
+    if adapter_config.type == "elasticsearch":
+        return ElasticsearchAdapter(adapter_config.id, adapter_config.elasticsearch_settings())
     if adapter_config.type == "sap_rfc":
         return SapRfcAdapter(adapter_config.id, adapter_config.sap_rfc_settings())
     raise ValueError(f"Unknown adapter type: '{adapter_config.type}'")
@@ -89,33 +92,54 @@ class Legacy2McpApp:
         )
 
     def _load_adapters(self) -> None:
-        for adapter_config in self.config.adapters:
-            if not adapter_config.enabled:
-                logger.info("Adapter '%s' is disabled, skipping.", adapter_config.id)
-                continue
+        try:
+            for adapter_config in self.config.adapters:
+                if not adapter_config.enabled:
+                    logger.info("Adapter '%s' is disabled, skipping.", adapter_config.id)
+                    continue
 
-            adapter = build_adapter(adapter_config)
-            self._adapters[adapter_config.id] = adapter
+                adapter = build_adapter(adapter_config)
+                self._adapters[adapter_config.id] = adapter
 
-            tool_defs = self._authorized_tools(adapter_config, adapter.discover_tools())
-            for tool_def in tool_defs:
-                if tool_def.name in self._tools:
-                    raise ValueError(
-                        f"Duplicate tool name '{tool_def.name}' -- two adapters produced "
-                        f"the same tool name. Give adapters distinct ids."
+                tool_defs = self._authorized_tools(adapter_config, adapter.discover_tools())
+                for tool_def in tool_defs:
+                    if tool_def.name in self._tools:
+                        raise ValueError(
+                            f"Duplicate tool name '{tool_def.name}' -- two adapters produced "
+                            f"the same tool name. Give adapters distinct ids."
+                        )
+                    self._tools[tool_def.name] = (adapter, tool_def)
+                self._record_role_rules(adapter_config, tool_defs)
+
+                logger.info(
+                    "Adapter '%s' (%s) exposed %d tool(s).",
+                    adapter_config.id,
+                    adapter_config.type,
+                    len(tool_defs),
+                )
+        except BaseException:
+            # __init__ will not return an app for a caller to close. Release
+            # all clients created so far, including the adapter whose
+            # discovery failed, while preserving the startup exception.
+            closed: set[int] = set()
+            for adapter_id, adapter in list(self._adapters.items()):
+                if id(adapter) in closed:
+                    continue
+                closed.add(id(adapter))
+                try:
+                    adapter.close()
+                except BaseException:
+                    # Cleanup diagnostics must not mask the original failure
+                    # or include backend exception text that may be sensitive.
+                    logger.warning(
+                        "Adapter '%s' failed to close during startup cleanup.", adapter_id
                     )
-                self._tools[tool_def.name] = (adapter, tool_def)
-            self._record_role_rules(adapter_config, tool_defs)
-
-            logger.info(
-                "Adapter '%s' (%s) exposed %d tool(s).",
-                adapter_config.id,
-                adapter_config.type,
-                len(tool_defs),
-            )
+            raise
 
     @staticmethod
-    def _authorized_tools(adapter_config: AdapterConfig, tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    def _authorized_tools(
+        adapter_config: AdapterConfig, tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
         """The adapter's `authorization` patterns applied to what its
         `discover_tools()` returned, so they can only narrow it. A hidden tool
         is never registered: it is absent from tools/list and
@@ -250,7 +274,9 @@ class Legacy2McpApp:
             ]
         )
 
-    async def _on_call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    async def _on_call_tool(
+        self, ctx: Any, params: types.CallToolRequestParams
+    ) -> types.CallToolResult:
         arguments = params.arguments or {}
         identity, role = self._caller(ctx)
         try:
@@ -260,7 +286,9 @@ class Legacy2McpApp:
             # are reported as an error *result*, not a JSON-RPC protocol
             # error -- that's what lets a client show the LLM what went
             # wrong instead of surfacing a generic transport failure.
-            return types.CallToolResult(content=[types.TextContent(type="text", text=str(exc))], isError=True)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(exc))], isError=True
+            )
         return types.CallToolResult(content=content)
 
     async def _dispatch(
@@ -293,7 +321,9 @@ class Legacy2McpApp:
             self.audit.log_call_error(name, started_at, str(exc), identity=identity)
             raise ValueError(str(exc)) from exc
         except Exception as exc:  # pragma: no cover - defensive catch-all
-            self.audit.log_call_error(name, started_at, f"Unexpected error: {exc}", identity=identity)
+            self.audit.log_call_error(
+                name, started_at, f"Unexpected error: {exc}", identity=identity
+            )
             raise
 
         self.audit.log_call_success(name, started_at, identity=identity)

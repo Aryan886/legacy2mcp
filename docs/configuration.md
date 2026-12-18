@@ -403,6 +403,90 @@ without the adapter prefix:
 ```bash
 pip install "legacy2mcp[graphql]"   # adds graphql-core
 ```
+
+## Search an Elasticsearch or OpenSearch index
+
+Install the client for the selected backend:
+
+```bash
+pip install "legacy2mcp[elasticsearch]"  # Elasticsearch Python client
+pip install "legacy2mcp[opensearch]"     # OpenSearch client
+```
+
+Each listed index is an explicit read-only allowlist. Mapping inspection
+validates every configured search and filter field at startup. Search fields
+must have supported string-like mappings (`text`, `match_only_text`, `keyword`,
+or `constant_keyword`); filter fields must have mapped supported scalar types.
+Object property paths such as `address.city` and multi-fields such as
+`name.keyword` are resolved from mappings. Nested-object descendants are not
+exposed as simple filters. The model supplies a text query, configured
+equality filters, and an optional result size capped by `max_size`. It cannot
+send query DSL, choose an index, run scripts, or change documents. Credentials
+are read only from environment variables:
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: elasticsearch # or opensearch
+      hosts:
+        - https://search.internal:9200
+      username_env: ES_USERNAME
+      password_env: ES_PASSWORD
+      # Alternatively use api_key_env, alone.
+      timeout_seconds: 15
+      indices:
+        - name: products
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price]
+          max_size: 50
+```
+
+Supported equality filter mappings are keyword, integer, long, short, byte,
+float, double, half_float, scaled_float, boolean, and date. Unsupported and
+object/nested fields are rejected if configured, so a typo cannot silently
+narrow the available filters. Both `search_<index>` and `get_<index>` are
+generated for each successfully mapped configured index. The adapter prefixes
+these tool names with the configured adapter ID. `get_<index>` retrieves one
+document by ID and returns its `_id` and `_source` (the document's source
+fields). Search results contain `total`, `total_relation`, and `hits`. An
+integer backend total is reported with `total_relation: "eq"`; object-form
+totals preserve the backend relation (`"eq"` or `"gte"`) so a lower-bound
+count is not mistaken for an exact count.
+
+Configure concrete index names. Index aliases are not supported: mapping
+discovery requires a response under the configured index name and will fail if
+the target resolves to concrete backing indices instead. This avoids selecting
+one mapping arbitrarily when an alias spans multiple indices.
+
+OpenSearch uses the same shape with `backend: opensearch` and its separately
+installable client:
+
+```bash
+pip install "legacy2mcp[opensearch]"
+```
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: opensearch
+      hosts:
+        - https://search.example.internal:9200
+        - https://search-backup.example.internal:9200
+      api_key_env: OPENSEARCH_API_KEY
+      timeout_seconds: 15
+      indices:
+        - name: products-v2
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price, available]
+          max_size: 50
+```
+
 ## SAP RFC / BAPI
 
 > [!WARNING]
