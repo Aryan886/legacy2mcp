@@ -16,12 +16,12 @@ Tested on 17 December 2026 with legacy2mcp 0.8.0 against:
 | Org | Developer Edition, Winter '27, REST API `v62.0` |
 | WSDL | Partner WSDL, API `27.0`, as shipped in Salesforce's own `developerforce/Force.com-Toolkit-for-PHP` (`soapclient/partner.wsdl.xml`) |
 | Service address in that WSDL | `https://login.salesforce.com/services/Soap/u/27.0` |
-| Operations `legacy2mcp inspect` exposes from it | 28, listed below |
+| Operations `legacy2mcp inspect` exposes from it | 19, listed below |
 | Authentication | External Client App, OAuth 2.0 client credentials flow, `api` scope |
 
 Verified live against that org:
 
-- `init --wsdl-url` on the Partner WSDL, and `inspect` listing 28 operations.
+- `init --wsdl-url` on the Partner WSDL, and `inspect` listing 19 operations.
 - `login` against `login.salesforce.com`, which returns Salesforce's own
   `INVALID_LOGIN` fault through a clean `AdapterError`. Against the org's own
   instance the same call is answered too, so that org still serves `login()`.
@@ -115,19 +115,19 @@ security:
 ```
 
 `legacy2mcp inspect --config salesforce.yaml` lists the operations the WSDL
-declares. Against the Partner WSDL that is 28 of them:
+declares. Against the Partner WSDL that is 19 of them:
 
 ```text
-login  logout  invalidateSessions  resetPassword  getUserInfo
+login  logout  getUserInfo
 describeSObject  describeSObjects  describeGlobal  describeTabs
 describeLayout  describeSoftphoneLayout  describeDataCategoryGroups
 describeDataCategoryGroupStructures  getDeleted  getUpdated
 getServerTimestamp  query  queryAll  queryMore  search  retrieve
-process  convertLead  merge  upsert  undelete  emptyRecycleBin  sendEmail
 ```
 
 `create`, `update`, `delete` and `setPassword` are absent because
-`allow_write_operations` is `false`. That is not enough on Salesforce: see
+`allow_write_operations` is `false`, and so are the nine state-changing
+operations listed under
 [Operations that write but do not look like it](#operations-that-write-but-do-not-look-like-it).
 
 ## The service address
@@ -319,8 +319,7 @@ learns the schema from the org rather than from a file.
 
 `allow_write_operations: false` hides operations whose names start with a
 write verb (`create`, `update`, `delete`, `set`, ...). The Partner WSDL has
-nine more operations that change state without one of those prefixes, and they
-stay in the tool list:
+nine more operations that change state without one of those prefixes:
 
 ```text
 sendEmail  resetPassword  merge  upsert  undelete
@@ -330,9 +329,18 @@ emptyRecycleBin  invalidateSessions  process  convertLead
 `sendEmail` sends mail from the org. `resetPassword` resets a user's password.
 `emptyRecycleBin` destroys records permanently. `process` submits records for
 approval and `convertLead` converts leads, both of which change business data.
-Treat a Salesforce config as write-enabled until these are excluded, which is
-the other reason to prefer `include_operations`
-([#241](https://github.com/OWASP/legacy2mcp/issues/241)):
+`send`, `reset`, `merge`, `upsert`, `undelete`, `empty`, `invalidate`,
+`process` and `convert` are in the shared write-verb list, so with
+`allow_write_operations: false` these nine are no longer exposed.
+
+The check is a name prefix, so it also hides a read-only operation that happens
+to start with one of those verbs, such as `ConvertTemperature` or
+`processStatus`. That is the fail-closed direction, and `set` has always
+behaved this way. `include_operations` does not override the check: an adapter
+that needs such an operation exposed sets `allow_write_operations: true` and
+uses `include_operations` to name what it wants, which turns the switch on for
+the whole adapter. A per-operation override is tracked in
+[#241](https://github.com/OWASP/legacy2mcp/issues/241):
 
 ```yaml
 adapters:
@@ -343,41 +351,6 @@ adapters:
       allow_write_operations: false
       include_operations:
         - query
-        - queryMore
-        - describeGlobal
-        - describeSObject
-        - getUserInfo
-        - getServerTimestamp
-```
-
-With that config, `legacy2mcp inspect` lists exactly `sf_query`,
-`sf_queryMore`, `sf_describeGlobal`, `sf_describeSObject`, `sf_getUserInfo`
-and `sf_getServerTimestamp`.
-
-## Gotchas
-
-- **A client credentials app is a standing credential.** The consumer key and
-  secret can act as the Run As user until the app is deleted or the user
-  loses access, with no user in the loop. Scope it to `api`, keep the secret
-  in the environment, and delete the app when you are done.
-- **Salesforce emails a verification code** before it shows the consumer
-  secret, so whoever sets the app up needs access to the Run As user's inbox.
-- **The WSDL version is the org's object model.** An old WSDL describes an old
-  schema. Regenerate after object or field changes, and check the version is
-  one your org still serves.
-- **Sandbox and production are separate hosts.** Sandboxes log in at
-  `test.salesforce.com`, and their instance URLs are not the production ones.
-- **SOQL ends up in the audit log.** `sf_query_records` takes the query as an
-  argument, and the audit log records tool arguments. A `WHERE` clause can
-  contain names, emails and record ids.
-- **Queries are paged.** REST returns `nextRecordsUrl` when there is more,
-  and SOAP returns a `queryLocator`. One response is not the whole result set.
-- **Salesforce faults are readable.** The adapter turns a SOAP fault into an
-  `AdapterError` with Salesforce's own message, which is why the errors quoted
-  above are useful rather than a stack trace.
-- **Visibility is per object and per field.** `sf_list_objects` and
-  `sf_describeGlobal` list what the caller can see, not everything in the org,
-  and field-level security can still empty a result.
 
 ## Open gaps
 
@@ -386,7 +359,10 @@ and `sf_getServerTimestamp`.
   ([#240](https://github.com/OWASP/legacy2mcp/issues/240)).
 - The adapter cannot set a SOAP `SessionHeader`, so the SOAP API cannot be
   authenticated at all. Verified on a real org, not inferred.
-- The write-operation check misses the nine operations listed above
+- The write-operation check is a name prefix, so an operation that changes
+  state without a write verb in its name (`archiveRecord`, `purgeRecords`) is
+  still exposed, and a read-only one that starts with a write verb cannot be
+  exposed without `allow_write_operations: true` for the whole adapter
   ([#241](https://github.com/OWASP/legacy2mcp/issues/241)).
 - An Enterprise WSDL generated by a real org was not tested.
 
