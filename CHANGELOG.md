@@ -410,6 +410,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   params and body fields came out as `string` flagged for review. A list
   with one type besides `null` now maps to that type; a list of two or
   more real types is still flagged.
+- **More SOAP operations are treated as writes** (#254): the shared
+  write-verb list now covers `send`, `reset`, `merge`, `upsert`, `undelete`,
+  `empty`, `invalidate`, `process` and `convert`, so a config with
+  `allow_write_operations: false` no longer exposes `sendEmail`,
+  `resetPassword`, `merge`, `upsert`, `undelete`, `emptyRecycleBin`,
+  `invalidateSessions`, `process` or `convertLead`. This changes which tools an
+  existing SOAP config exposes: against Salesforce's Partner WSDL, `inspect`
+  lists 19 operations instead of 28. The check is a name prefix, so a read-only
+  operation such as `ConvertTemperature` is hidden too; `include_operations`
+  does not override it, and a per-operation override is tracked in #241.
+  The same name check also feeds `analyze`'s risk rules and the REST, OpenAPI
+  and Postman generators, so an operation named `processX` or `convertX` now
+  rates as a write in `analyze` reports too.
 
 ## [0.8.0] - 2026-11-30
 

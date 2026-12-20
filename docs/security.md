@@ -487,11 +487,14 @@ allow/deny glob patterns, for every caller or per role (see
   anything with a role's token has that role. Don't expose the server to
   untrusted callers.
 - **The write-operation filter is a name heuristic, not semantic
-  analysis.** A WSDL operation named `ProcessRecord` that actually
-  deletes data would not be caught by the `_looks_like_write()` check.
-  Review `include_operations` / `exclude_operations` explicitly for
-  any adapter pointed at a system where a wrong call has real
-  consequences -- don't rely on the heuristic alone.
+  analysis.** A WSDL operation named `archiveRecord` or `purgeRecords`
+  that deletes data does not start with a write verb, so
+  `_looks_like_write()` does not catch it. The reverse also happens: a
+  read-only `ConvertTemperature` starts with `convert` and is hidden
+  until `allow_write_operations` is turned on. Review
+  `include_operations` / `exclude_operations` explicitly for any adapter
+  pointed at a system where a wrong call has real consequences -- don't
+  rely on the heuristic alone.
 - **No rate limiting.** A misbehaving or malicious caller can call a
   tool as fast as the underlying SOAP service allows.
 - **No XML encryption.** WS-Security Signature authenticates the Body and
