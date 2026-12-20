@@ -487,11 +487,14 @@ allow/deny glob patterns, for every caller or per role (see
   anything with a role's token has that role. Don't expose the server to
   untrusted callers.
 - **The write-operation filter is a name heuristic, not semantic
-  analysis.** A WSDL operation named `ProcessRecord` that actually
-  deletes data would not be caught by the `_looks_like_write()` check.
-  Review `include_operations` / `exclude_operations` explicitly for
-  any adapter pointed at a system where a wrong call has real
-  consequences -- don't rely on the heuristic alone.
+  analysis.** A WSDL operation named `archiveRecord` or `purgeRecords`
+  that deletes data does not start with a write verb, so
+  `_looks_like_write()` does not catch it. The reverse also happens: a
+  read-only `ConvertTemperature` starts with `convert` and is hidden
+  until `allow_write_operations` is turned on. Review
+  `include_operations` / `exclude_operations` explicitly for any adapter
+  pointed at a system where a wrong call has real consequences -- don't
+  rely on the heuristic alone.
 - **No rate limiting.** A misbehaving or malicious caller can call a
   tool as fast as the underlying SOAP service allows.
 - **No XML encryption.** WS-Security Signature authenticates the Body and
@@ -506,7 +509,7 @@ allow/deny glob patterns, for every caller or per role (see
 ## Data flow and privacy
 
 - **No telemetry.** legacy2mcp collects no usage data and phones home to nothing. Every network call it makes is one you configured it to make — verified by checking every outbound HTTP call site in the source before writing this sentence.
-- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url`, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
 - **`legacy2mcp init`'s discovery calls are scoped to what you gave it.** The WSDL path only contacts the URL you passed. The REST path probes the usual OpenAPI/Swagger locations under that URL. `--webpage-url` crawls same-site pages from the URL you passed, bounded by `--max-pages` and `--max-depth`; `--html-file` reads the file you passed and makes no network call. `--db-dialect` connects to the DSN in the environment variable named by `--db-dsn-env` and reads only the system catalog (table and column names); it selects no rows, writes nothing, and records the variable's name, never the DSN. Both the REST and webpage paths follow HTTP redirects, so a server that redirects can send a request to another host. The GitHub/source-code path clones the repo you specify and parses it locally with `ast` — nothing from it is ever executed.
 - **The optional LLM-assist step sends only already-detected, ambiguous fragments — never your repo.** It only runs on the GitHub/source-code path of `legacy2mcp init`, only if you provide an API key, and only sends the specific route names/paths/params the static scan already flagged as ambiguous, not a dump of your source. Skip it entirely with `--scan-only`.
 - **`legacy2mcp discover` reads local files, except `--stored-procs` and `--webpage-url`.** Postman, OpenAPI, HAR, queue and `--html-file` sources never touch the network — they read a file you passed. `--stored-procs` connects to the DSN in the env var you named, the same way the `db` adapter does, only to read the procedure/function catalog. `--webpage-url` fetches the URL you passed and same-site pages linked from it, following HTTP redirects. No raw secret or sampled value is ever written into the resulting `contract.yaml` — see [docs/security.md](security.md).

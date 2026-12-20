@@ -82,10 +82,11 @@ class Resolver:
 
     def function(self, name: str, caller_module: Module | None = None, caller_qualname: str = "") -> str | None:
         """Resolve a call name to `<file>::<qualname>`, or None."""
+        if "::" in name:
+            # An exact registered key: its file or function name may hold `()` or `[]`.
+            return name if name in self.functions else None
         if "()" in name or "[]" in name:
             return None
-        if "::" in name:
-            return name if name in self.functions else None
         if name.startswith("plsql:"):
             matches = self.plsql_functions.get(name[6:], [])
             return matches[0] if len(matches) == 1 else None

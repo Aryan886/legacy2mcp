@@ -171,7 +171,9 @@ See a [sample report from a real open-source app](docs/sample-report/).
 - **Java:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`),
   Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`)
 - **Kotlin:** Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`,
-  `@GetMapping`/…), `@Scheduled` jobs
+  `@GetMapping`/…), `@Scheduled` jobs, Ktor (`routing { }` with `route(…)`,
+  `method(…)`, `authenticate { }`, the `get`/`post`/… verbs
+  and same-file `fun Route.x()` groups)
 
 - **Oracle PL/SQL:** Package procedures and functions, ORDS REST
   handlers, Oracle Scheduler and legacy `DBMS_JOB` jobs.

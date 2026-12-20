@@ -75,10 +75,10 @@ envelopes. With `digest: false`, the envelope uses `PasswordText`; with
 `digest: true`, it sends a password digest, nonce, and timestamp. In both modes
 the source password comes only from `password_env`. A digest does not encrypt
 the message, so use TLS in either mode. PasswordText is refused when the WSDL
-URL or a SOAP service address uses plain HTTP. A local WSDL is allowed when its
-service addresses use HTTPS. HTTPS-to-HTTP redirects are also refused before
-Requests follows them, so a PasswordText envelope is never sent on the
-downgraded connection.
+URL, the WSDL's service address, or a configured `service_address` override
+uses plain HTTP. A local WSDL is allowed when its service addresses use HTTPS.
+HTTPS-to-HTTP redirects are also refused before Requests follows them, so a
+PasswordText envelope is never sent on the downgraded connection.
 
 Install the optional dependency before enabling XML Signature:
 
@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -286,6 +286,20 @@ their defined SQL width, and if a row exceeds that limit the OpenEdge SQL engine
 fails the whole `SELECT`. If you hit SQL-width errors against a live database,
 run Progress's `dbtool` utility to scan and widen column SQL widths first. Table
 selects send their row cap as `SELECT TOP n`, which needs OpenEdge 10.1B or later.
+
+`dialect: sybase` connects to SAP Adaptive Server Enterprise (Sybase ASE) over
+ODBC via `pyodbc` (`pip install "legacy2mcp[db-sybase]"`). The **SAP ASE ODBC
+driver (or FreeTDS) must be installed separately** on the host. Set `dsn_env` to
+an ODBC connection string, for example:
+`Driver={Adaptive Server Enterprise};Server=db.example;Port=5000;Database=legacy;UID=app;PWD=secret`.
+Identifiers are bracketed, so they work regardless of the session's
+`quoted_identifier` setting. A table's `schema` is its owner and defaults to the
+connecting user (`user_name()`). Tables, columns, and stored-procedure parameters
+come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
+columns come from `sysindexes` and `index_col()`, because ASE only fills the
+legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
+supports ASE procedures, while exposing configured `procedures:` for calls
+remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -556,6 +570,95 @@ most `max_items` fields (alphabetically first) and reports the total in
 ```bash
 pip install "legacy2mcp[graphql]"   # adds graphql-core
 ```
+
+## Search an Elasticsearch or OpenSearch index
+
+Install the client for the selected backend:
+
+```bash
+pip install "legacy2mcp[elasticsearch]"  # Elasticsearch Python client
+pip install "legacy2mcp[opensearch]"     # OpenSearch client
+```
+
+Each listed index is an explicit read-only allowlist. Mapping inspection
+validates every configured search and filter field at startup. Search fields
+must have supported string-like mappings (`text`, `match_only_text`, `keyword`,
+or `constant_keyword`); filter fields must have mapped supported scalar types.
+Object property paths such as `address.city` and multi-fields such as
+`name.keyword` are resolved from mappings. Nested-object descendants are not
+exposed as simple filters. The model supplies a text query, configured
+equality filters, and an optional result size capped by `max_size`. It cannot
+send query DSL, choose an index, run scripts, or change documents. Credentials
+are read only from environment variables:
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: elasticsearch # or opensearch
+      hosts:
+        - https://search.internal:9200
+      username_env: ES_USERNAME
+      password_env: ES_PASSWORD
+      # Alternatively, replace username_env/password_env with:
+      # api_key_env: ES_API_KEY
+      timeout_seconds: 15
+      indices:
+        - name: products
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price]
+          return_fields: [name, description, category, price]
+          max_size: 50
+```
+
+Supported equality filter mappings are keyword, integer, long, short, byte,
+float, double, half_float, scaled_float, boolean, and date. Unsupported and
+object/nested fields are rejected if configured, so a typo cannot silently
+narrow the available filters. Both `search_<index>` and `get_<index>` are
+generated for each successfully mapped configured index. The adapter prefixes
+these tool names with the configured adapter ID. `get_<index>` retrieves one
+document by ID. Search and get responses expose only source fields in
+`return_fields`; if omitted, it defaults to the unique combination of
+`search_fields` and `filter_fields`. Search results contain `total`,
+`total_relation`, and `hits`. An
+integer backend total is reported with `total_relation: "eq"`; object-form
+totals preserve the backend relation (`"eq"` or `"gte"`) so a lower-bound
+count is not mistaken for an exact count.
+
+Configure concrete index names. Index aliases are not supported: mapping
+discovery requires a response under the configured index name and will fail if
+the target resolves to concrete backing indices instead. This avoids selecting
+one mapping arbitrarily when an alias spans multiple indices.
+
+OpenSearch uses the same shape with `backend: opensearch` and its separately
+installable client:
+
+```bash
+pip install "legacy2mcp[opensearch]"
+```
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: opensearch
+      hosts:
+        - https://search.example.internal:9200
+        - https://search-backup.example.internal:9200
+      api_key_env: OPENSEARCH_API_KEY
+      timeout_seconds: 15
+      indices:
+        - name: products-v2
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price, available]
+          return_fields: [name, description, category, price, available]
+          max_size: 50
+```
+
 ## SAP RFC / BAPI
 
 > [!WARNING]
@@ -672,8 +775,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, or `cassandra` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `sap_rfc`, or `cassandra` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -682,6 +784,7 @@ against a live SAP system. Start from
 | Key | Default | Meaning |
 |---|---|---|
 | `adapters[].config.wsdl_url` | — | WSDL location (`http(s)://…?wsdl` or a file path) |
+| `adapters[].config.service_address` | unset | optional endpoint override for SOAP calls; replaces the address in the WSDL without editing it. An `http://` override is refused when PasswordText is configured |
 | `adapters[].config.auth` | `{type: none}` | `none`, `{type: basic, username, password_env}`, or `{type: oauth2, file: "auth.json"}` |
 | `adapters[].config.tls.client_cert_env` | unset | env var containing the client certificate file path; requires `client_key_env` |
 | `adapters[].config.tls.client_key_env` | unset | env var containing the unencrypted client private-key file path |
@@ -706,8 +809,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, `openedge` (Progress OpenEdge), or `sybase` (SAP ASE) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string; for `sybase`, an ODBC connection string for the SAP ASE ODBC driver or FreeTDS) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
@@ -717,6 +820,23 @@ against a live SAP system. Start from
 | `adapters[].config.tables[].max_rows` | `200` | row cap, written into the query where the dialect supports it and enforced again after it runs |
 | `adapters[].config.queries[].name` / `.sql` / `.params` | — | a named query; `sql` uses `:param_name` placeholders |
 | `adapters[].config.queries[].write` | `false` | gates this query behind `allow_write_operations` |
+
+**Elasticsearch/OpenSearch adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.backend` | — | required backend: `elasticsearch` or `opensearch` |
+| `adapters[].config.hosts` | — | one or more required HTTP(S) backend URLs |
+| `adapters[].config.username_env` | unset | env var holding the username for basic authentication; configure with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding the password for basic authentication; configure with `username_env` |
+| `adapters[].config.api_key_env` | unset | env var holding the API key; use instead of username/password authentication |
+| `adapters[].config.timeout_seconds` | `15` | backend request timeout in seconds |
+| `adapters[].config.indices` | — | one or more required index allowlist entries |
+| `adapters[].config.indices[].name` | — | required concrete index name |
+| `adapters[].config.indices[].search_fields` | — | one or more required mapped fields searched by the fixed text query |
+| `adapters[].config.indices[].filter_fields` | `[]` | mapped fields available as equality filters |
+| `adapters[].config.indices[].return_fields` | unique combination of `search_fields` and `filter_fields` | source fields exposed by search and get responses |
+| `adapters[].config.indices[].max_size` | `50` | maximum search results per call (1–1000) |
 
 **Cassandra adapter config:**
 

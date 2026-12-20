@@ -1502,6 +1502,119 @@ class OpenEdgeDialect(DbDialect):
         return self._execute_positional(conn, sql, params)
 
 
+class SybaseAseDialect(DbDialect):
+    """SAP Adaptive Server Enterprise (Sybase ASE) through the optional
+    ``pyodbc`` driver. The DSN is an ODBC connection string for the SAP ASE
+    ODBC driver (or an equivalent FreeTDS driver)."""
+
+    name = "sybase"
+
+    def connect(self, dsn: str, timeout_seconds: float) -> Any:
+        import pyodbc
+
+        return pyodbc.connect(dsn, timeout=int(timeout_seconds))
+
+    def list_tables(self, conn: Any, db_schema: str | None) -> list[str]:
+        # In ASE a schema is an object owner. Default to the connecting
+        # user, the way unqualified object names resolve.
+        sql = (
+            "SELECT o.name FROM sysobjects o "
+            "JOIN sysusers u ON o.uid = u.uid "
+            "WHERE o.type = 'U' "
+            "  AND u.name = COALESCE(CAST(? AS varchar(128)), user_name()) "
+            "ORDER BY o.name"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        return [r[0] for r in cur.fetchall()]
+
+    def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
+        sql = (
+            "SELECT c.name, t.name, c.status, c.cdefault "
+            "FROM syscolumns c "
+            "JOIN sysobjects o ON c.id = o.id "
+            "JOIN sysusers u ON o.uid = u.uid "
+            "JOIN systypes t ON c.usertype = t.usertype "
+            "WHERE o.type = 'U' AND c.number = 0 AND o.name = ? "
+            "  AND u.name = COALESCE(CAST(? AS varchar(128)), user_name()) "
+            "ORDER BY c.colid"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (table, db_schema))
+        rows = cur.fetchall()
+        if not rows:
+            return []
+        primary_keys = self._primary_key_columns(cur, table, db_schema)
+        return [
+            ColumnInfo(
+                name=name,
+                sql_type=sql_type,
+                nullable=bool((status or 0) & 8),
+                has_default=(default_id not in (None, 0)) or bool((status or 0) & 128),
+                primary_key=name in primary_keys,
+            )
+            for name, sql_type, status, default_id in rows
+        ]
+
+    @staticmethod
+    def _primary_key_columns(cur: Any, table: str, db_schema: str | None) -> set[str]:
+        # sysindexes.status bit 2048 marks the primary-key index, and
+        # index_col() names each key column. syskeys is not used because
+        # ASE only fills it through sp_primarykey, not declared constraints.
+        cur.execute(
+            "SELECT i.indid, i.keycnt, u.uid "
+            "FROM sysindexes i "
+            "JOIN sysobjects o ON i.id = o.id "
+            "JOIN sysusers u ON o.uid = u.uid "
+            "WHERE o.type = 'U' AND o.name = ? AND (i.status & 2048) <> 0 "
+            "  AND u.name = COALESCE(CAST(? AS varchar(128)), user_name())",
+            (table, db_schema),
+        )
+        names: set[str] = set()
+        for indid, keycnt, owner_uid in cur.fetchall():
+            if keycnt is None:
+                continue
+            for key_number in range(1, min(int(keycnt), 32) + 1):
+                cur.execute(
+                    "SELECT index_col(?, ?, ?, ?)",
+                    (table, indid, key_number, owner_uid),
+                )
+                for (name,) in cur.fetchall():
+                    if name:
+                        names.add(name)
+        return names
+
+    def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
+        # Procedures store their parameters as syscolumns rows in group 1.
+        # status2 = 2 marks a T-SQL OUTPUT parameter, which can also take an
+        # input value, so it is exposed as INOUT.
+        sql = (
+            "SELECT o.name, 'PROCEDURE', c.name, t.name, "
+            "  CASE WHEN c.status2 = 2 THEN 'INOUT' ELSE 'IN' END "
+            "FROM sysobjects o "
+            "JOIN sysusers u ON o.uid = u.uid "
+            "LEFT JOIN syscolumns c ON c.id = o.id AND c.number = 1 "
+            "LEFT JOIN systypes t ON c.usertype = t.usertype "
+            "WHERE o.type = 'P' "
+            "  AND u.name = COALESCE(CAST(? AS varchar(128)), user_name()) "
+            "ORDER BY o.name, c.colid"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, (db_schema,))
+        return self._group_procedure_rows(cur.fetchall(), kind_of=lambda _: "procedure")
+
+    def limit_select(self, sql: str, row_limit: int) -> str:
+        return _select_with_prefix(sql, "TOP {n}", row_limit)
+
+    def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return self._execute_positional(conn, sql, params)
+
+    def quote_ident(self, identifier: str) -> str:
+        # Bracketed identifiers work regardless of the session's
+        # quoted_identifier setting, which is off by default in ASE.
+        return "[" + identifier.replace("]", "]]") + "]"
+
+
 _DIALECTS: dict[str, type[DbDialect]] = {
     "postgres": PostgresDialect,
     "mssql": SqlServerDialect,
@@ -1514,6 +1627,7 @@ _DIALECTS: dict[str, type[DbDialect]] = {
     "sqlite": SqliteDialect,
     "mysql": MySqlDialect,
     "openedge": OpenEdgeDialect,
+    "sybase": SybaseAseDialect,
 }
 
 

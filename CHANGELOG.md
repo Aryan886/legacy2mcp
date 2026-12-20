@@ -8,7 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-
+- **SOAP service address override** (#240): `service_address` on a SOAP adapter
+  replaces the endpoint address declared in the WSDL without editing the WSDL.
+  The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
+  shows the effective address in each tool's metadata.
+- **SAP ASE (Sybase) database dialect** (#88): `dialect: sybase` reads tables,
+  columns, primary keys, and stored-procedure parameters from the SAP ASE
+  catalogs over optional `pyodbc` (`pip install "legacy2mcp[db-sybase]"`),
+  translates `:name` parameters to ordered `?` placeholders, caps table
+  selects with `SELECT TOP n`, and quotes identifiers with brackets. The SAP
+  ASE ODBC driver (or FreeTDS) must be installed separately.
+- **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
+  index search and document retrieval with allowlisted returned fields.
 - **Oracle PL/SQL source analyzer** (#80): detects public package
   procedures and functions, ORDS REST handlers, `DBMS_SCHEDULER`
   and `DBMS_JOB` jobs. Resolves calls across package files and traces
@@ -16,7 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   source locations. Dynamic SQL and database row locks are flagged
   for review. Includes regression tests and a PL/SQL billing fixture;
   requires no Oracle connection or additional parser dependency.
-
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
@@ -68,6 +78,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
   the parser cannot fully read is flagged, and entry points it could not reach
   (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
+- **`legacy2mcp analyze` reads Ktor routes in Kotlin files**: the analyzer
+  now walks the `routing { }` builder — nesting through `route(…)`,
+  `method(…)` and `authenticate { }` — and reports `get`/`post`/… routes
+  with resolved handlers, authentication and inputs, including same-file
+  `fun Route.x()` groups mounted at a literal prefix. Ktor `HttpClient`
+  calls (`get` reads; `post`/`put`/… and `submitForm` writes;
+  `send`/`exchange` with an unknown operation and no URL) are classified
+  as effects. Routes in the plugin and type-safe authentication builders
+  (`rateLimit(…)`, `resource<T>`, `port(…)`, `authenticateWith(…)` and its
+  variants) are not found. Dynamic paths (`GET /<LEGACY_ORDERS>`), optional
+  or tailcard segments, a wildcard segment, `HEAD`, `OPTIONS` and `QUERY`
+  routes and `handle { }` routes without an `HttpMethod.X` method
+  (shown as `ANY`) are listed for review and never made exposable;
+  optional-authentication-only routes are reported as not authenticated, and
+  on a parse-error file, visible literal-path verb lines without reported
+  routes may be listed by line as a coverage warning, not an inventory.
 - **IBM Db2 LUW database dialect** (#66): the database adapter can connect
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
@@ -247,6 +273,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
+  `@router.get(path="/orders")` are now detected like their positional forms;
+  a non-literal value is still skipped.
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
@@ -388,6 +417,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   params and body fields came out as `string` flagged for review. A list
   with one type besides `null` now maps to that type; a list of two or
   more real types is still flagged.
+- **More SOAP operations are treated as writes** (#254): the shared
+  write-verb list now covers `send`, `reset`, `merge`, `upsert`, `undelete`,
+  `empty`, `invalidate`, `process` and `convert`, so a config with
+  `allow_write_operations: false` no longer exposes `sendEmail`,
+  `resetPassword`, `merge`, `upsert`, `undelete`, `emptyRecycleBin`,
+  `invalidateSessions`, `process` or `convertLead`. This changes which tools an
+  existing SOAP config exposes: against Salesforce's Partner WSDL, `inspect`
+  lists 19 operations instead of 28. The check is a name prefix, so a read-only
+  operation such as `ConvertTemperature` is hidden too; `include_operations`
+  does not override it, and a per-operation override is tracked in #241.
+  The same name check also feeds `analyze`'s risk rules and the REST, OpenAPI
+  and Postman generators, so an operation named `processX` or `convertX` now
+  rates as a write in `analyze` reports too.
 
 ## [0.8.0] - 2026-11-30
 

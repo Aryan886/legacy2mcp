@@ -43,13 +43,17 @@ class SideEffect:
     verb: str = ""  # the operation: SQL verb (DELETE) or method name (destroy, refunds.create -> create)
 
 
+VALID_PARAM_LOCATIONS = ("path", "query", "body", "form", "header", "cookie")
+
+
 @dataclass
 class Param:
     name: str
     type: str | None = None  # annotation as written, if any
     required: bool = True
-    # Where a caller supplies it, when known: "path" | "query" | "body" | "form".
-    # None for a plain function parameter that isn't an HTTP input.
+    # Where a caller supplies it, when known: one of VALID_PARAM_LOCATIONS
+    # ("path" | "query" | "body" | "form" | "header" | "cookie").
+    # None for a plain function parameter that isn't an HTTP input (unlocated).
     location: str | None = None
 
 
