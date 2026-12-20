@@ -51,6 +51,12 @@ documents, download and review a reduced local spec with `discover --openapi-fil
 generated endpoint list before `inspect` or `run`, rather than exposing
 thousands of tools to a client.
 
+For Swagger 2.0, both `init --rest-url` and `discover --openapi-file` read
+the properties of an `in: body` object when `consumes` includes `application/json`.
+An operation's `consumes` overrides the document-wide list. If a body property
+shares a name with a path or query parameter, only the path or query parameter
+is kept because the tool takes one argument per name.
+
 FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
