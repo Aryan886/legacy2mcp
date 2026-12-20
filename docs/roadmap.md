@@ -207,10 +207,13 @@ milestone by milestone in [v2-gap-analysis.md](v2-gap-analysis.md):
 
 - **Queue adapter, the rest of it** (`type: queue`): RabbitMQ publish and
   peek tools ship today (see [configuration.md](configuration.md#point-it-at-a-rabbitmq-queue)),
-  and `init --from-contract` turns a `discover --queue-config` contract
-  into one. Still to do: Kafka peek (a throwaway consumer group with no
-  commits), SQS, named exchanges, and consuming for real (ack/commit) as a
-  write behind `allow_write_operations`, opted into per queue. Streaming subscriptions are out
+  IBM MQ browse and put tools ship alongside them
+  ([configuration.md](configuration.md#point-it-at-an-ibm-mq-queue)), and
+  `init --from-contract` turns a `discover --queue-config` contract into a
+  RabbitMQ one. Still to do: Kafka peek (a throwaway consumer group with no
+  commits), SQS, named exchanges, MQ message properties and `SSLPEER` on the
+  IBM MQ side, and consuming for real (ack/commit) as a write behind
+  `allow_write_operations`, opted into per queue. Streaming subscriptions are out
   of scope for request/response tools.
 - **Stored-procedure calling, the rest of it** (`type: db`, extended): the
   `db` adapter can call a Postgres procedure or function listed under
