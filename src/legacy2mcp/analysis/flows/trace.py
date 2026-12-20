@@ -86,9 +86,19 @@ class _Tracer:
             middleware=list(entry.middleware),
         )
         if handler is None:
-            flow.reasons.append(RiskReason("info", "handler could not be resolved to a function in this repo",
-                                           f"{entry.file}:{entry.line}"))
+            where = f"{entry.file}:{entry.line}"
+            flow.reasons.append(RiskReason("info", "handler could not be resolved to a function in this repo", where))
+            if entry.kind == "http_route" and entry.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                # An unresolved write endpoint cannot be certified read-only.
+                flow.risk = rules.HIGH if entry.method == "DELETE" else rules.LOW
+                flow.reasons.append(RiskReason(
+                    flow.risk, "write route handler is unresolved; effects and risk are unverified", where
+                ))
             flow.authenticated = rules.is_authenticated(entry, False)
+            if flow.authenticated is False and entry.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                flow.reasons.append(RiskReason(
+                    "info", "writes data but no authentication middleware or check was detected -- verify access control", where
+                ))
             return flow
 
         expanded: set[str] = set()

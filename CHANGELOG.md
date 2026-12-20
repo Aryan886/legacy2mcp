@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Elixir / Phoenix analysis** (#75): optional Tree-sitter support extracts
+  Elixir modules and functions, Phoenix routes and scoped auth pipeline usage,
+  Ecto/SQL and selected HTTP, email, payment, file, Oban and Broadway callback
+  patterns. Install with `pip install "legacy2mcp[analyze]"`. Literal Quantum
+  `jobs` MFA tuples are resolved; dynamic job lists and callbacks are skipped.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`

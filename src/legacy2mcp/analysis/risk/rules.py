@@ -17,9 +17,28 @@ from legacy2mcp.discovery.heuristics import looks_like_write
 READ_ONLY, LOW, HIGH = RISK_LEVELS
 
 DELETE_VERBS = {
-    "delete", "destroy", "remove", "deletemany", "deleteone", "delete_one", "delete_many", "del", "truncate",
-    "drop", "findbyidanddelete", "findoneanddelete", "find_one_and_delete", "unlink", "unlinksync", "rm",
-    "rmsync", "rmtree", "rmdir", "rmdirsync", "bulk_delete",
+    "delete",
+    "destroy",
+    "remove",
+    "deletemany",
+    "deleteone",
+    "delete_one",
+    "delete_many",
+    "del",
+    "truncate",
+    "drop",
+    "delete_all",
+    "findbyidanddelete",
+    "findoneanddelete",
+    "find_one_and_delete",
+    "unlink",
+    "unlinksync",
+    "rm",
+    "rmsync",
+    "rmtree",
+    "rmdir",
+    "rmdirsync",
+    "bulk_delete",
 }
 _AUTH_MIDDLEWARE_RE = re.compile(
     r"(auth|login|jwt|token|permission|session|protect|guard|require_?user|verify|passport|current_user|admin)",
@@ -45,17 +64,30 @@ def _middleware_name(qualified: str) -> str:
 def is_auth_middleware(qualified: str) -> bool:
     name = _middleware_name(qualified)
     return bool(_AUTH_MIDDLEWARE_RE.search(name)) and not _NOT_AUTH_MIDDLEWARE_RE.search(name)
+
+
 _HTTP_WRITE_METHODS = {"POST", "PUT", "PATCH"}
 # Routes that are public by design: asking them to require authentication is wrong advice.
 PUBLIC_AUTH_ROUTE_RE = re.compile(
     r"/(login|logout|signin|sign-in|signup|sign-up|register|forgot[-_]?password|reset[-_]?password\w*|"
-    r"password[-_]?reset|oauth|callback|verify[-_]?email|confirm)(/|$|\{)", re.IGNORECASE)
+    r"password[-_]?reset|oauth|callback|verify[-_]?email|confirm)(/|$|\{)",
+    re.IGNORECASE,
+)
 
 
 # Auth reads that verify the *caller* (a token or session), as opposed to a
 # credential check that is itself the login (check_password, bcrypt.compare).
-CALLER_AUTH_VERBS = {"verify", "decode", "get_jwt_identity", "verify_jwt_in_request", "getServerSession",
-                     "getSession", "auth", "currentUser", "requireAuth"}
+CALLER_AUTH_VERBS = {
+    "verify",
+    "decode",
+    "get_jwt_identity",
+    "verify_jwt_in_request",
+    "getServerSession",
+    "getSession",
+    "auth",
+    "currentUser",
+    "requireAuth",
+}
 
 
 def verifies_caller(effect: SideEffect) -> bool:
@@ -114,7 +146,11 @@ def entry_reasons(entry: EntryPoint, level_so_far: str, handler_name: str) -> li
         if entry.method == "DELETE":
             reasons.append(RiskReason(HIGH, "HTTP DELETE endpoint", where))
         elif entry.method in _HTTP_WRITE_METHODS and level_so_far == READ_ONLY:
-            reasons.append(RiskReason(LOW, f"{entry.method} endpoint, but no write was detected -- verify", where))
+            reasons.append(
+                RiskReason(
+                    LOW, f"{entry.method} endpoint, but no write was detected -- verify", where
+                )
+            )
     if level_so_far == READ_ONLY and looks_like_write(handler_name.split(".")[-1].strip("<>")):
         reasons.append(RiskReason(LOW, f"handler name suggests a write ({handler_name})", where))
     return reasons

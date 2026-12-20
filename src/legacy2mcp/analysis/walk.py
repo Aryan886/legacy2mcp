@@ -31,6 +31,8 @@ LANGUAGE_BY_EXT = {
     ".java": "java",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".ex": "elixir",
+    ".exs": "elixir",
 }
 
 # Never application code, whatever the ignore files say.

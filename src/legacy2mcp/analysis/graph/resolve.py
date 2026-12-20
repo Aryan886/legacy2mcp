@@ -44,7 +44,7 @@ class Resolver:
             return found
         for prefix in ("@/", "~/"):
             if spec.startswith(prefix):
-                rest = spec[len(prefix):]
+                rest = spec[len(prefix) :]
                 for candidate in (rest, f"src/{rest}"):
                     if candidate in self.by_name:
                         return self.by_name[candidate]
@@ -73,24 +73,70 @@ class Resolver:
         key = f"{mod.path}::{qualname}"
         if key in self.functions:
             return key
+        if mod.language == "elixir" and mod.name:
+            key = f"{mod.path}::{mod.name}.{qualname}"
+            if key in self.functions:
+                return key
         return None
 
-    def function(self, name: str, caller_module: Module | None = None, caller_qualname: str = "") -> str | None:
+    def function(
+        self, name: str, caller_module: Module | None = None, caller_qualname: str = ""
+    ) -> str | None:
         """Resolve a call name to `<file>::<qualname>`, or None."""
         if "::" in name:
             # An exact registered key: its file or function name may hold `()` or `[]`.
             return name if name in self.functions else None
         if "()" in name or "[]" in name:
             return None
+        call_arity = None
+        if caller_module is not None and caller_module.language == "elixir":
+            base, sep, raw_arity = name.rpartition("/")
+            if sep and raw_arity.isdigit():
+                name, call_arity = base, int(raw_arity)
+            if caller_module.language == "elixir" and "." in name:
+                head, suffix = name.split(".", 1)
+                owner = caller_qualname.rpartition(".")[0]
+                imported = caller_module.imports.get(
+                    f"{owner}::{head}"
+                ) or caller_module.imports.get(head)
+                if imported:
+                    name = f"{imported}.{suffix}"
+        exact = [
+            f"{mod.path}::{func.qualname}"
+            for mod in self.modules
+            for func in mod.functions
+            if mod.language == "elixir"
+            and (
+                func.qualname == name
+                and (call_arity is None or len(func.params) == call_arity)
+                or call_arity is not None
+                and func.qualname == f"{name}/{call_arity}"
+                or call_arity is None
+                and func.qualname.startswith(f"{name}/")
+            )
+        ]
+        if len(exact) == 1:
+            return exact[0]
         if caller_module is not None:
             if "." not in name:
                 key = f"{caller_module.path}::{name}"
                 if key in self.functions:
                     return key
+                if caller_module.language == "elixir" and caller_module.name:
+                    owner = caller_qualname.rpartition(".")[0] or caller_module.name
+                    suffix = f"/{call_arity}" if call_arity is not None else ""
+                    key = f"{caller_module.path}::{owner}.{name}{suffix}"
+                    if key in self.functions:
+                        return key
+                    key = f"{caller_module.path}::{owner}.{name}"
+                    if key in self.functions:
+                        target = self.functions[key]
+                        if call_arity is None or len(target[1].params) == call_arity:
+                            return key
             for prefix in ("self.", "this.", "cls."):
                 if name.startswith(prefix) and "." in caller_qualname:
                     cls = caller_qualname.split(".")[0]
-                    key = f"{caller_module.path}::{cls}.{name[len(prefix):]}"
+                    key = f"{caller_module.path}::{cls}.{name[len(prefix) :]}"
                     if key in self.functions:
                         return key
         found = self.split(name)
@@ -114,4 +160,6 @@ class Resolver:
         if found is None:
             return None
         mod, attr = found
-        return self.classes.get(f"{mod.path}::{mod.exports.get(attr, attr) if mod.exports else attr}")
+        return self.classes.get(
+            f"{mod.path}::{mod.exports.get(attr, attr) if mod.exports else attr}"
+        )
