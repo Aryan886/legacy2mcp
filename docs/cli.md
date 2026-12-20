@@ -55,6 +55,9 @@ FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
 
+For MuleSoft APIs, see [Connect a MuleSoft API](connecting/mulesoft.md) for
+the OpenAPI discovery workflow, RAML limitations, and tested-system details.
+
 A live database has a flag of its own (no menu entry): `--db-dialect`
 (`postgres`, `mssql`, `oracle`, `sqlite` or `mysql`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
