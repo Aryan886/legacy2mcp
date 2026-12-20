@@ -237,6 +237,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   lists 19 operations instead of 28. The check is a name prefix, so a read-only
   operation such as `ConvertTemperature` is hidden too; `include_operations`
   does not override it, and a per-operation override is tracked in #241.
+  The same name check also feeds `analyze`'s risk rules and the REST, OpenAPI
+  and Postman generators, so an operation named `processX` or `convertX` now
+  rates as a write in `analyze` reports too.
 
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
