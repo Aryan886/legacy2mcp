@@ -126,45 +126,39 @@ getServerTimestamp  query  queryAll  queryMore  search  retrieve
 ```
 
 `create`, `update`, `delete` and `setPassword` are absent because
-`allow_write_operations` is `false`, and so are the nine state-changing
-operations listed under
-[Operations that write but do not look like it](#operations-that-write-but-do-not-look-like-it).
+`allow_write_operations` is `false`, and so are the nine state-changing operations
+listed under [Operations that write but do not look like it](#operations-that-write-but-do-not-look-like-it).
 
 ## The service address
 
 `login` returns a `serverUrl`, and Salesforce expects every later call to go
-to that URL rather than to the address in the WSDL. The adapter has no
-endpoint setting, so it calls whatever address the WSDL names. Against the
-Partner WSDL, whose address is the login server, a `query` comes back as:
+to that URL rather than to the address in the WSDL. Set the adapter's
+`service_address` to that URL and leave the WSDL unchanged. Against the
+Partner WSDL, whose address is the login server, a `query` with no override
+comes back as:
 
 ```text
 SOAP fault from operation 'query': UNKNOWN_EXCEPTION: Destination URL not
 reset. The URL returned from login must be set in the SforceService
 ```
 
-The workaround is a local copy of the WSDL with the address rewritten to your
-instance ([#240](https://github.com/OWASP/legacy2mcp/issues/240) tracks a
-config setting for it):
-
-```bash
-sed 's#https://login.salesforce.com/services/Soap/u/27.0#https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0#g' \
-  partner.wsdl > partner-instance.wsdl
-```
+Point the adapter at your instance without editing the WSDL:
 
 ```yaml
 adapters:
   - id: sf
     type: soap
     config:
-      wsdl_url: ./partner-instance.wsdl
+      wsdl_url: ./partner.wsdl
+      service_address: "https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0"
 ```
 
-The rewrite really does move the request: pointing the address at a closed
-local port produced a connection error naming that port, so the address in the
-WSDL is what gets called. An Enterprise WSDL usually needs the same check
-rather than the same edit: it is generated for your org, so its address may
-already be your instance, but a WSDL generated from the login server carries
-`login.salesforce.com` and needs the rewrite too.
+The override replaces the address used for SOAP calls, and `legacy2mcp inspect`
+shows that effective address in each tool's metadata. When no override is set,
+the address declared in the WSDL is what gets called: pointing it at a closed
+local port produced a connection error naming that port. An Enterprise WSDL
+generated for your org may already carry your instance address; one generated
+from the login server needs the same override.
 
 With the address fixed, the next wall is authentication.
 
@@ -347,16 +341,49 @@ adapters:
   - id: sf
     type: soap
     config:
-      wsdl_url: ./partner-instance.wsdl
+      wsdl_url: ./partner.wsdl
+      service_address: "https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0"
       allow_write_operations: false
       include_operations:
         - query
+        - queryMore
+        - describeGlobal
+        - describeSObject
+        - getUserInfo
+        - getServerTimestamp
+```
+
+With that config, `legacy2mcp inspect` lists exactly `sf_query`,
+`sf_queryMore`, `sf_describeGlobal`, `sf_describeSObject`, `sf_getUserInfo`
+and `sf_getServerTimestamp`.
+
+## Gotchas
+
+- **A client credentials app is a standing credential.** The consumer key and
+  secret can act as the Run As user until the app is deleted or the user
+  loses access, with no user in the loop. Scope it to `api`, keep the secret
+  in the environment, and delete the app when you are done.
+- **Salesforce emails a verification code** before it shows the consumer
+  secret, so whoever sets the app up needs access to the Run As user's inbox.
+- **The WSDL version is the org's object model.** An old WSDL describes an old
+  schema. Regenerate after object or field changes, and check the version is
+  one your org still serves.
+- **Sandbox and production are separate hosts.** Sandboxes log in at
+  `test.salesforce.com`, and their instance URLs are not the production ones.
+- **SOQL ends up in the audit log.** `sf_query_records` takes the query as an
+  argument, and the audit log records tool arguments. A `WHERE` clause can
+  contain names, emails and record ids.
+- **Queries are paged.** REST returns `nextRecordsUrl` when there is more,
+  and SOAP returns a `queryLocator`. One response is not the whole result set.
+- **Salesforce faults are readable.** The adapter turns a SOAP fault into an
+  `AdapterError` with Salesforce's own message, which is why the errors quoted
+  above are useful rather than a stack trace.
+- **Visibility is per object and per field.** `sf_list_objects` and
+  `sf_describeGlobal` list what the caller can see, not everything in the org,
+  and field-level security can still empty a result.
 
 ## Open gaps
 
-- The adapter has no setting for the SOAP service address, which is why the
-  instance URL needs the WSDL rewrite above
-  ([#240](https://github.com/OWASP/legacy2mcp/issues/240)).
 - The adapter cannot set a SOAP `SessionHeader`, so the SOAP API cannot be
   authenticated at all. Verified on a real org, not inferred.
 - The write-operation check is a name prefix, so an operation that changes
