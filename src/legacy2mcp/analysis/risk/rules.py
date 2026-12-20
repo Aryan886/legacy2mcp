@@ -91,6 +91,12 @@ def classify_effect(effect: SideEffect, resource_label: str = "") -> tuple[str, 
         return HIGH, f"sends data to an external service ({target})"
     if kind == "db":
         if op == "unknown":
+            if effect.verb == "select for update":
+                return LOW, "locks database rows (SELECT FOR UPDATE)"
+            if effect.verb == "execute immediate":
+                return LOW, "runs dynamic SQL (EXECUTE IMMEDIATE); verify its effects"
+            if effect.verb == "unresolved source":
+                return LOW, "PL/SQL source could not be resolved; verify its effects"
             return LOW, "runs SQL that couldn't be classified as read or write"
         if is_delete(effect):
             return HIGH, f"deletes {target} records"

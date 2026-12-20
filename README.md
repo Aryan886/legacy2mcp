@@ -188,6 +188,9 @@ See a [sample report from a real open-source app](docs/sample-report/).
   `method(…)`, `authenticate { }`, the `get`/`post`/… verbs
   and same-file `fun Route.x()` groups)
 
+- **Oracle PL/SQL:** Package procedures and functions, ORDS REST
+  handlers, Oracle Scheduler and legacy `DBMS_JOB` jobs.
+
 Full list, AI enrichment (optional, bring your own key) and every flag:
 [analyze guide](docs/analyze.md).
 
