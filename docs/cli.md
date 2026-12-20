@@ -15,6 +15,16 @@ for AI enrichment, and `legacy2mcp[db-postgres]` / `[db-mssql]` / `[db-oracle]` 
 [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.OWASP/legacy2mcp)
 as `io.github.OWASP/legacy2mcp`.
 
+## Getting started
+
+```bash
+legacy2mcp start    # asks what you have (codebase, WSDL, REST API, website) and runs the right command
+legacy2mcp doctor   # checks Python, extras and drivers; prints the exact fix for anything missing
+legacy2mcp doctor --config config.yaml   # also checks that a config loads and validates
+```
+
+`doctor` exits 1 only for problems that stop legacy2mcp working (old Python, missing core packages, a config that doesn't load). Missing optional extras are warnings.
+
 ## Generate a config automatically
 
 `legacy2mcp init` asks what to point it at, then writes a starting

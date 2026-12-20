@@ -304,10 +304,15 @@ class DbAdapter(BaseAdapter):
     ) -> list[dict[str, Any]]:
         limit = arguments.get("limit", table.max_rows)
         filters = {k: v for k, v in arguments.items() if k != "limit"}
+        # Defense in depth: filter names are interpolated into the SQL text, so
+        # never rely on upstream schema validation alone.
+        unknown = [k for k in filters if k not in allowed_names]
+        if unknown:
+            raise AdapterError(f"Table '{table.name}': column(s) {sorted(unknown)} are not selectable.")
 
         cols_sql = ", ".join(self.dialect.quote_ident(c) for c in allowed_names)
         qualified = self.dialect.qualify(table.name, table.db_schema)
-        sql = f"SELECT {cols_sql} FROM {qualified}"
+        sql = f"SELECT {cols_sql} FROM {qualified}"  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
         if filters:
             where = " AND ".join(f"{self.dialect.quote_ident(c)} = :{c}" for c in filters)
             sql += f" WHERE {where}"
@@ -324,7 +329,7 @@ class DbAdapter(BaseAdapter):
         cols_sql = ", ".join(self.dialect.quote_ident(c) for c in cols)
         placeholders = ", ".join(f":{c}" for c in cols)
         qualified = self.dialect.qualify(table.name, table.db_schema)
-        sql = f"INSERT INTO {qualified} ({cols_sql}) VALUES ({placeholders})"
+        sql = f"INSERT INTO {qualified} ({cols_sql}) VALUES ({placeholders})"  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
 
         self.dialect.execute_named(conn, sql, {c: arguments[c] for c in cols})
         return {"inserted": True}

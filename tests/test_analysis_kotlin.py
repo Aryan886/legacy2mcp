@@ -4096,20 +4096,28 @@ def test_ktor_routing_many_escapes_stay_linear():
     # 100,000 0.41 s, 200,000 0.92 s, seconds at the 1 MB path cap. The
     # decoded escape text now joins the pending run (one join per run), and
     # the simple-template `$` detection stays node-based.
-    body = (
-        "fun Application.module() {\n"
-        "    routing {\n"
-        '        get("' + "\\$" * 300_000 + '") {\n'
-        "        }\n"
-        "    }\n"
-        "}\n"
-    )
-    start = time.perf_counter()
     assert kotlin.available()
-    tree = kotlin._PARSER.parse(body.encode("utf-8"))
-    discovery = kotlin._ktor_routes(tree.root_node, body)
-    elapsed = time.perf_counter() - start
-    assert elapsed < 1.0, f"adjacent escapes too slow: {elapsed:.2f}s"
+
+    def run(n: int):
+        body = (
+            "fun Application.module() {\n"
+            "    routing {\n"
+            '        get("' + "\\$" * n + '") {\n'
+            "        }\n"
+            "    }\n"
+            "}\n"
+        )
+        start = time.perf_counter()
+        tree = kotlin._PARSER.parse(body.encode("utf-8"))
+        result = kotlin._ktor_routes(tree.root_node, body)
+        return time.perf_counter() - start, result
+
+    # Compare scaling, not wall-clock: 4x the input must cost well under the
+    # 16x a quadratic implementation would (linear is ~4x). Absolute limits
+    # flake on slow CI runners.
+    small = min(run(75_000)[0] for _ in range(3))
+    elapsed, discovery = run(300_000)
+    assert elapsed < small * 10, f"adjacent escapes not linear: {small:.2f}s -> {elapsed:.2f}s"
     assert [(r.method, r.path) for r in discovery.routes] == [
         ("GET", "/" + "$" * 252 + "<…>"),
     ]

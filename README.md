@@ -84,6 +84,19 @@ flowchart LR
 
 ## Quick start
 
+**New here?** Run `legacy2mcp start`. It asks what you have and runs the right command. If something doesn't work, `legacy2mcp doctor` checks your install and prints the exact fix.
+
+| You have | Run |
+|---|---|
+| A codebase on your computer (Python, JS/TS, Java, Kotlin) | `legacy2mcp analyze ./my-app` |
+| A SOAP service (WSDL URL) | `legacy2mcp init --wsdl-url <url>` |
+| A REST API | `legacy2mcp init --rest-url <url>` |
+| A website or web app | `legacy2mcp init --webpage-url <url>` |
+| A database | `legacy2mcp init --db-dialect <dialect> --db-dsn-env <ENV_VAR>` |
+| No idea yet | `legacy2mcp start` |
+
+No install? `uvx legacy2mcp start` runs it without installing anything.
+
 You need Python 3.10+ and a local Python, JavaScript/TypeScript, Java or Kotlin project.
 No API key. Nothing in your project is run or uploaded.
 
