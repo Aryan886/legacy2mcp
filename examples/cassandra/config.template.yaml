@@ -1,0 +1,36 @@
+# Apache Cassandra / ScyllaDB adapter. The password stays in the environment;
+# this file is safe to commit after reviewing its allowlists.
+#
+#   pip install "legacy2mcp[cassandra]"
+#   export LEGACY_CASSANDRA_PASSWORD='...'
+#   legacy2mcp inspect --config config.yaml
+
+server:
+  name: cassandra-mcp
+  transport: stdio
+
+adapters:
+  - id: events
+    type: cassandra
+    config:
+      hosts: [cassandra.internal]        # contact points; not a secret
+      port: 9042
+      keyspace: telemetry
+      username: legacy_reader
+      password_env: LEGACY_CASSANDRA_PASSWORD
+      allow_write_operations: false       # read-only adapter: no write tools exist
+      timeout_seconds: 15
+      tables:
+        - name: device_events
+          columns: [tenant, device_id, recorded_at, event_type]
+          max_rows: 200
+        # One `select_<table>` tool per entry. Every call must pass the whole
+        # partition key; the first clustering column can also take a range:
+        #   events_select_device_events {"tenant": "acme",
+        #                                "recorded_at_min": "2026-12-01",
+        #                                "limit": 50}
+
+security:
+  audit:
+    enabled: true
+    path: ./legacy2mcp-audit.log

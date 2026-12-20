@@ -28,6 +28,11 @@ adapters:
     config:
       wsdl_url: "https://service.example.com/LegacyService?wsdl"
 
+      # Optional endpoint override. Use this when the WSDL was generated
+      # against another host (for example a shared login server) but calls
+      # must go to your instance. The WSDL itself is left untouched.
+      # service_address: "https://service.example.com/LegacyService"
+
       auth:
         type: basic
         username: "svc-mcp-readonly"
@@ -69,6 +74,10 @@ adapters:
           # service certificate, not our client signing certificate.
           response_cert_env: "SERVICE_WSSE_SERVICE_CERT"
           timestamp_ttl_seconds: 300
+          # Any service Timestamp is required to be signed and current.
+          # Set true to reject signed responses that omit a Timestamp.
+          require_response_timestamp: false
+          response_timestamp_clock_skew_seconds: 60
 
       # Safe by default: operations whose names look like writes
       # (Create*, Update*, Delete*, Cancel*, Submit*, Pay*, ...) are

@@ -36,6 +36,7 @@ WSSE = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secex
 WSU = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 FIXTURES = Path(__file__).parent / "fixtures" / "wsse"
 CLIENT_KEY = FIXTURES / "TEST-ONLY-client.key"
+CLIENT_ENCRYPTED_KEY = FIXTURES / "TEST-ONLY-client-encrypted.key"
 CLIENT_CERT = FIXTURES / "TEST-ONLY-client.crt"
 SERVICE_KEY = FIXTURES / "TEST-ONLY-service.key"
 SERVICE_CERT = FIXTURES / "TEST-ONLY-service.crt"
@@ -51,6 +52,8 @@ def _set_signature_env(monkeypatch) -> None:
 def _settings(
     *,
     verify_response: bool = True,
+    require_response_timestamp: bool = False,
+    response_timestamp_clock_skew_seconds: int = 60,
     username_token: bool = False,
     wsdl_url: str = "https://example.test/calculator?wsdl",
 ) -> SoapAdapterSettings:
@@ -60,6 +63,10 @@ def _settings(
             "cert_env": "SOAP_SIGNING_CERT",
             "verify_response_signature": verify_response,
             "timestamp_ttl_seconds": 300,
+            "require_response_timestamp": require_response_timestamp,
+            "response_timestamp_clock_skew_seconds": (
+                response_timestamp_clock_skew_seconds
+            ),
         }
     }
     if verify_response:
@@ -96,6 +103,33 @@ def _envelope(value: str = "5") -> etree._Element:
   <soap:Header/>
   <soap:Body><Result>{value}</Result></soap:Body>
 </soap:Envelope>""".encode()
+    )
+
+
+def _timestamped_envelope(
+    created: dt.datetime,
+    expires: dt.datetime,
+    *,
+    value: str = "5",
+) -> etree._Element:
+    envelope = _envelope(value)
+    header = envelope.find(f"{{{SOAP_ENV}}}Header")
+    security = etree.SubElement(header, f"{{{WSSE}}}Security")
+    timestamp = etree.SubElement(security, f"{{{WSU}}}Timestamp")
+    etree.SubElement(timestamp, f"{{{WSU}}}Created").text = created.isoformat()
+    etree.SubElement(timestamp, f"{{{WSU}}}Expires").text = expires.isoformat()
+    return envelope
+
+
+def _body_only_response_signer():
+    xmlsec = pytest.importorskip("xmlsec")
+    from zeep.wsse.signature import Signature
+
+    return Signature(
+        str(SERVICE_KEY),
+        str(SERVICE_CERT),
+        signature_method=xmlsec.Transform.RSA_SHA256,
+        digest_method=xmlsec.Transform.SHA256,
     )
 
 
@@ -164,6 +198,40 @@ def test_signature_settings_reject_unknown_keys():
         )
 
 
+def test_signature_settings_reject_negative_response_clock_skew():
+    with pytest.raises(ValidationError, match="response_timestamp_clock_skew_seconds"):
+        SoapAdapterSettings.model_validate(
+            {
+                "wsdl_url": "https://example.test/service?wsdl",
+                "wsse": {
+                    "signature": {
+                        "key_env": "SOAP_SIGNING_KEY",
+                        "cert_env": "SOAP_SIGNING_CERT",
+                        "verify_response_signature": False,
+                        "response_timestamp_clock_skew_seconds": -1,
+                    }
+                },
+            }
+        )
+
+
+def test_required_response_timestamp_needs_signature_verification():
+    with pytest.raises(ValidationError, match="cannot require a response Timestamp"):
+        SoapAdapterSettings.model_validate(
+            {
+                "wsdl_url": "https://example.test/service?wsdl",
+                "wsse": {
+                    "signature": {
+                        "key_env": "SOAP_SIGNING_KEY",
+                        "cert_env": "SOAP_SIGNING_CERT",
+                        "verify_response_signature": False,
+                        "require_response_timestamp": True,
+                    }
+                },
+            }
+        )
+
+
 def test_response_certificate_errors_name_the_env_var_not_the_path(
     tmp_path, monkeypatch
 ):
@@ -184,6 +252,69 @@ def test_missing_xmlsec_has_a_clean_install_error(monkeypatch):
 
     with pytest.raises(AdapterError, match=r"legacy2mcp\[wsse\]"):
         SoapAdapter("secure", _settings())._build_wsse()
+
+
+def test_signing_material_with_wrong_key_password_fails_during_build(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    monkeypatch.setenv("SOAP_SIGNING_KEY", str(CLIENT_ENCRYPTED_KEY))
+    monkeypatch.setenv("SOAP_SIGNING_KEY_PASSWORD", "wrong-password")
+    settings = _settings()
+    settings.wsse.signature.key_password_env = "SOAP_SIGNING_KEY_PASSWORD"
+
+    with pytest.raises(AdapterError, match="signing key password") as error:
+        SoapAdapter("secure", settings)._build_wsse()
+
+    assert "wrong-password" not in str(error.value)
+    assert str(CLIENT_ENCRYPTED_KEY) not in str(error.value)
+
+
+def test_encrypted_signing_key_without_password_fails_without_prompting(
+    monkeypatch, capfd
+):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    monkeypatch.setenv("SOAP_SIGNING_KEY", str(CLIENT_ENCRYPTED_KEY))
+
+    with pytest.raises(AdapterError, match="signing key password"):
+        SoapAdapter("secure", _settings())._build_wsse()
+
+    captured = capfd.readouterr()
+    assert "pass phrase" not in captured.out.lower()
+    assert "pass phrase" not in captured.err.lower()
+
+
+def test_mismatched_signing_key_and_certificate_fail_during_build(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    monkeypatch.setenv("SOAP_SIGNING_CERT", str(SERVICE_CERT))
+
+    with pytest.raises(AdapterError, match="signing key matches its certificate"):
+        SoapAdapter("secure", _settings())._build_wsse()
+
+
+def test_malformed_response_certificate_has_a_specific_safe_error(tmp_path, monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    malformed_cert = tmp_path / "private-service-location.pem"
+    malformed_cert.write_text("not a certificate", encoding="utf-8")
+    monkeypatch.setenv("SOAP_SERVICE_CERT", str(malformed_cert))
+
+    with pytest.raises(AdapterError, match="service response certificate") as error:
+        SoapAdapter("secure", _settings())._build_wsse()
+
+    assert str(malformed_cert) not in str(error.value)
+
+
+def test_encrypted_signing_key_with_correct_password_loads_during_build(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    monkeypatch.setenv("SOAP_SIGNING_KEY", str(CLIENT_ENCRYPTED_KEY))
+    monkeypatch.setenv("SOAP_SIGNING_KEY_PASSWORD", "test-only-password")
+    settings = _settings()
+    settings.wsse.signature.key_password_env = "SOAP_SIGNING_KEY_PASSWORD"
+
+    assert SoapAdapter("secure", settings)._build_wsse() is not None
 
 
 def test_signature_alone_signs_body_and_fresh_timestamp_with_sha256(monkeypatch):
@@ -250,6 +381,209 @@ def test_response_signed_by_service_certificate_is_accepted(monkeypatch):
     response = _apply(_response_signer(monkeypatch), _envelope())
 
     assert verifier.verify(response) is response
+
+
+@pytest.mark.parametrize(
+    ("soap_env", "fault_xml"),
+    [
+        (
+            SOAP_ENV,
+            "<soap:Fault><faultcode>soap:Client</faultcode>"
+            "<faultstring>Invalid customer id</faultstring></soap:Fault>",
+        ),
+        (
+            "http://www.w3.org/2003/05/soap-envelope",
+            '<soap:Fault><soap:Code><soap:Value>soap:Sender</soap:Value></soap:Code>'
+            '<soap:Reason><soap:Text xml:lang="en">Invalid customer id</soap:Text>'
+            "</soap:Reason></soap:Fault>",
+        ),
+    ],
+)
+def test_unsigned_soap_fault_is_reported_as_unauthenticated(
+    monkeypatch, soap_env, fault_xml
+):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    response = etree.fromstring(
+        f'<soap:Envelope xmlns:soap="{soap_env}"><soap:Header/>'
+        f"<soap:Body>{fault_xml}</soap:Body></soap:Envelope>".encode()
+    )
+
+    with pytest.raises(
+        AdapterError,
+        match=r"unsigned SOAP Fault \(unauthenticated\): Invalid customer id",
+    ):
+        verifier.verify(response)
+
+
+def test_non_soap_fault_shaped_document_keeps_generic_verification_error(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    response = etree.fromstring(
+        b"<Envelope xmlns='urn:not-soap'><Header/><Body>"
+        b"<Fault><faultstring>Untrusted text</faultstring></Fault>"
+        b"</Body></Envelope>"
+    )
+
+    with pytest.raises(
+        AdapterError,
+        match=r"^SOAP response signature verification failed\.$",
+    ):
+        verifier.verify(response)
+
+
+def test_expired_signed_response_timestamp_is_rejected(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    now = dt.datetime.now(dt.timezone.utc)
+    response = _apply(
+        _response_signer(monkeypatch),
+        _timestamped_envelope(
+            now - dt.timedelta(minutes=10),
+            now - dt.timedelta(minutes=5),
+        ),
+    )
+
+    with pytest.raises(AdapterError, match="response signature verification failed"):
+        verifier.verify(response)
+
+
+def test_response_timestamp_too_far_in_the_future_is_rejected(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    now = dt.datetime.now(dt.timezone.utc)
+    response = _apply(
+        _response_signer(monkeypatch),
+        _timestamped_envelope(
+            now + dt.timedelta(minutes=5),
+            now + dt.timedelta(minutes=10),
+        ),
+    )
+
+    with pytest.raises(AdapterError, match="response signature verification failed"):
+        verifier.verify(response)
+
+
+def test_response_timestamp_within_clock_skew_is_accepted(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter(
+        "secure",
+        _settings(response_timestamp_clock_skew_seconds=60),
+    )._build_wsse()
+    now = dt.datetime.now(dt.timezone.utc)
+    response = _apply(
+        _response_signer(monkeypatch),
+        _timestamped_envelope(
+            now - dt.timedelta(minutes=2),
+            now - dt.timedelta(seconds=30),
+        ),
+    )
+
+    assert verifier.verify(response) is response
+
+
+@pytest.mark.parametrize("fraction", ["", ".1", ".12", ".1234567", ".123456789"])
+def test_response_timestamp_accepts_common_fractional_precisions(monkeypatch, fraction):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    response = _timestamped_envelope(
+        now - dt.timedelta(minutes=1),
+        now + dt.timedelta(minutes=1),
+    )
+    timestamp = response.find(f".//{{{WSU}}}Timestamp")
+    timestamp.find(f"{{{WSU}}}Created").text = (
+        now - dt.timedelta(minutes=1)
+    ).strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
+    timestamp.find(f"{{{WSU}}}Expires").text = (
+        now + dt.timedelta(minutes=1)
+    ).strftime("%Y-%m-%dT%H:%M:%S") + fraction + "Z"
+    response = _apply(_response_signer(monkeypatch), response)
+
+    assert verifier.verify(response) is response
+
+
+def test_signed_response_without_timestamp_preserves_existing_behavior(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    response = _apply(_body_only_response_signer(), _envelope())
+
+    assert verifier.verify(response) is response
+
+
+def test_response_timestamp_can_be_explicitly_required(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter(
+        "secure",
+        _settings(require_response_timestamp=True),
+    )._build_wsse()
+    response = _apply(_body_only_response_signer(), _envelope())
+
+    with pytest.raises(AdapterError, match="response signature verification failed"):
+        verifier.verify(response)
+
+
+def test_present_but_unsigned_response_timestamp_is_rejected(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    now = dt.datetime.now(dt.timezone.utc)
+    response = _apply(_body_only_response_signer(), _envelope())
+    security = response.find(f".//{{{WSSE}}}Security")
+    timestamp = etree.SubElement(security, f"{{{WSU}}}Timestamp")
+    timestamp.set(f"{{{WSU}}}Id", "unsigned-timestamp")
+    etree.SubElement(timestamp, f"{{{WSU}}}Created").text = now.isoformat()
+    etree.SubElement(timestamp, f"{{{WSU}}}Expires").text = (
+        now + dt.timedelta(minutes=5)
+    ).isoformat()
+
+    with pytest.raises(AdapterError, match="response signature verification failed"):
+        verifier.verify(response)
+
+
+def test_signed_timestamp_outside_security_header_is_rejected(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    response = _apply(_response_signer(monkeypatch), _envelope())
+    header = response.find(f"{{{SOAP_ENV}}}Header")
+    security = header.find(f"{{{WSSE}}}Security")
+    timestamp = security.find(f"{{{WSU}}}Timestamp")
+    security.remove(timestamp)
+    header.insert(0, timestamp)
+
+    with pytest.raises(AdapterError) as error:
+        verifier.verify(response)
+
+    assert "direct child of the Security header" in str(error.value.__cause__)
+
+
+def test_fault_with_invalid_signature_keeps_generic_verification_error(monkeypatch):
+    pytest.importorskip("xmlsec")
+    _set_signature_env(monkeypatch)
+    verifier = SoapAdapter("secure", _settings())._build_wsse()
+    response = etree.fromstring(
+        f'<soap:Envelope xmlns:soap="{SOAP_ENV}"><soap:Header/><soap:Body>'
+        "<soap:Fault><faultcode>soap:Client</faultcode>"
+        "<faultstring>Original reason</faultstring></soap:Fault>"
+        "</soap:Body></soap:Envelope>".encode()
+    )
+    response = _apply(_response_signer(monkeypatch), response)
+    response.find(f".//{{{SOAP_ENV}}}Fault/faultstring").text = "Forged reason"
+
+    with pytest.raises(
+        AdapterError,
+        match=r"^SOAP response signature verification failed\.$",
+    ):
+        verifier.verify(response)
 
 
 def test_response_signed_by_client_key_is_rejected(monkeypatch):

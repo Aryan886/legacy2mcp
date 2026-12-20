@@ -194,7 +194,7 @@ def _resolve_handlers(entry_points: list[EntryPoint], resolver: Resolver) -> lis
         found_cls = resolver.cls(ep.handler) if ep.kind == "http_route" else None
         if found_cls is not None:
             mod, cls = found_cls
-            verbs = [v for v in _HTTP_VERBS if v in cls.methods]
+            verbs = [v for v in _HTTP_VERBS if v in cls.methods] if ep.method == "ANY" else [ep.method.lower()]
             for verb in verbs or ["get"]:
                 method = verb.upper() if ep.method == "ANY" else ep.method
                 key = f"{mod.path}::{cls.name}.{verb}"
@@ -233,6 +233,14 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
     the path is a required param even when the handler signature hides it
     (a class-based view's `**kwargs`, say)."""
     if ep.kind != "http_route" or ep.path is None:
+        return ep
+    if ep.framework == "ktor":
+        # Ktor's analyzer already classified each input authoritatively:
+        # optional `{id?}` / `{rest...}` path params, query-vs-path by the
+        # route's own names, and body/form reads even on GET/HEAD/DELETE
+        # (`call.receive<Payload>()`). This pass's `{x}` regex would both
+        # re-write those and invent phantom params from braces inside
+        # dynamic path markers like /<m["{x}"]>, so Ktor is left as emitted.
         return ep
     path_names = _PATH_PARAM_RE.findall(ep.path)
     params = []

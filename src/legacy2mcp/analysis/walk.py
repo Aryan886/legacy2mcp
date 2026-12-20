@@ -29,6 +29,8 @@ LANGUAGE_BY_EXT = {
     ".ts": "typescript",
     ".tsx": "typescript",
     ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
 }
 
 # Never application code, whatever the ignore files say.

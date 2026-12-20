@@ -41,6 +41,11 @@ def _parse_spec(text: str | bytes) -> dict:
 
 def _param_type(schema: dict | None) -> tuple[str, bool]:
     schema_type = (schema or {}).get("type")
+    if isinstance(schema_type, list):
+        # OpenAPI 3.1 (JSON Schema) writes a nullable value as a type list,
+        # `type: [integer, "null"]`; one type besides null is still that type.
+        non_null = [t for t in schema_type if t != "null"]
+        schema_type = non_null[0] if len(non_null) == 1 else None
     if schema_type in _OPENAPI_TYPE_MAP:
         return _OPENAPI_TYPE_MAP[schema_type], False
     return "string", True  # array/object/unknown -- flagged for manual review, not guessed
@@ -80,11 +85,31 @@ def _parameter_schema(spec: dict, param: dict) -> dict:
     return param
 
 
+def _json_media(content: Any) -> dict:
+    """The `application/json` entry of a `content` map. Media types are
+    case-insensitive and may carry parameters, so a Spring service that
+    declares `application/json;charset=UTF-8` (or `Application/JSON`) still
+    takes the JSON body the rest adapter sends."""
+    if not isinstance(content, dict):
+        return {}
+    for media_type, media in content.items():
+        if str(media_type).split(";", 1)[0].strip().lower() == "application/json":
+            return media if isinstance(media, dict) else {}
+    return {}
+
+
+def _json_body_schema(spec: dict, operation: dict) -> dict:
+    """The operation's JSON request body schema. `requestBody` itself may be
+    a local `$ref` to a shared `#/components/requestBodies/...` entry rather
+    than an inline object, so resolve it before reading `content`, then
+    resolve the schema the same way."""
+    request_body = _resolve_ref(spec, operation.get("requestBody"))
+    raw_schema = _json_media(request_body.get("content")).get("schema", {})
+    return _resolve_ref(spec, raw_schema)
+
+
 def _body_params(spec: dict, operation: dict) -> list[RouteParam]:
-    raw_schema = (
-        operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
-    )
-    schema = _resolve_ref(spec, raw_schema)
+    schema = _json_body_schema(spec, operation)
     required = set(schema.get("required") or [])
     params = []
     for field_name, field_schema in (schema.get("properties") or {}).items():
@@ -204,8 +229,15 @@ def load_spec_from_file(path: str) -> dict:
 def _field_enum(spec: dict, schema: dict | None) -> list[str] | None:
     resolved = _resolve_ref(spec, schema)
     enum = resolved.get("enum")
-    if isinstance(enum, list) and enum and all(isinstance(v, (str, int, float, bool)) for v in enum):
-        return [str(v) for v in enum]
+    if not isinstance(enum, list):
+        return None
+    # A nullable enum lists `null` among its values (OpenAPI 3.0 `nullable:
+    # true`, or 3.1 `type: [string, "null"]`). The param's type already
+    # decides whether null is allowed, so keep the other values instead of
+    # dropping the whole constraint.
+    values = [v for v in enum if v is not None]
+    if values and all(isinstance(v, (str, int, float, bool)) for v in values):
+        return [str(v) for v in values]
     return None
 
 
@@ -252,9 +284,7 @@ def contract_from_spec(spec: dict, source_label: str) -> LegacyInterfaceContract
                     )
                 )
 
-            body_schema = _resolve_ref(
-                spec, operation.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
-            )
+            body_schema = _json_body_schema(spec, operation)
             required_body = set(body_schema.get("required") or [])
             for field_name, field_schema in (body_schema.get("properties") or {}).items():
                 resolved_field = _resolve_ref(spec, field_schema)

@@ -34,6 +34,8 @@ adapters:
           verify_response_signature: true
           response_cert_env: "SERVICE_WSSE_SERVICE_CERT"
           timestamp_ttl_seconds: 300
+          require_response_timestamp: false
+          response_timestamp_clock_skew_seconds: 60
       allow_write_operations: false        # Create*/Update*/Delete*/… stay hidden
       include_operations: ["GetRecord", "GetRecordDetails", "SearchRecords"]
 
@@ -73,10 +75,10 @@ envelopes. With `digest: false`, the envelope uses `PasswordText`; with
 `digest: true`, it sends a password digest, nonce, and timestamp. In both modes
 the source password comes only from `password_env`. A digest does not encrypt
 the message, so use TLS in either mode. PasswordText is refused when the WSDL
-URL or a SOAP service address uses plain HTTP. A local WSDL is allowed when its
-service addresses use HTTPS. HTTPS-to-HTTP redirects are also refused before
-Requests follows them, so a PasswordText envelope is never sent on the
-downgraded connection.
+URL, the WSDL's service address, or a configured `service_address` override
+uses plain HTTP. A local WSDL is allowed when its service addresses use HTTPS.
+HTTPS-to-HTTP redirects are also refused before Requests follows them, so a
+PasswordText envelope is never sent on the downgraded connection.
 
 Install the optional dependency before enabling XML Signature:
 
@@ -96,7 +98,10 @@ with RSA-SHA256 and SHA-256. The signing key, client certificate, optional key
 password, and service response certificate all come from environment
 variables. The UsernameToken itself is not covered by the signature in this
 slice. When both plugins are configured, their fixed application order is
-`UsernameToken`, then `Signature`.
+`UsernameToken`, then `Signature`. The signing key, its password, and its
+certificate are loaded and cryptographically matched while the SOAP client is
+built, so `legacy2mcp inspect` fails before the first call when that material
+is invalid.
 
 Response verification is enabled by default. In that mode,
 `response_cert_env` is required and must name the service certificate used to
@@ -111,9 +116,24 @@ responses; this explicitly accepts responses without WS-Security
 authentication. XML Signature authenticates content but does not encrypt it.
 The service certificate is used as a pinned verification certificate, not as
 a CA bundle: this mode does not perform certificate-chain or revocation
-checking, and Zeep does not enforce response Timestamp freshness. Protect and
-rotate that certificate as deployment configuration. Confidentiality and
-HTTPS server identity still come from TLS.
+checking. Protect and rotate that certificate as deployment configuration.
+Confidentiality and HTTPS server identity still come from TLS.
+
+Signed response Timestamp freshness is checked whenever the service includes
+a `wsu:Timestamp`. It must be unique, covered by the response signature, and
+contain `Created` and `Expires`; responses that are expired or not valid yet
+are rejected. The default clock skew allowance is 60 seconds and can be
+changed with `response_timestamp_clock_skew_seconds`. Body-only signatures
+remain supported by default. Set `require_response_timestamp: true` to reject
+signed responses that omit a Timestamp and require replay age enforcement on
+every response. A Timestamp that is present but unsigned is rejected even when
+`require_response_timestamp` is false. Timestamp fractions of any precision
+are accepted; values beyond microseconds are truncated for Python 3.10
+compatibility.
+
+An unsigned SOAP Fault cannot be authenticated, so it is still rejected. Its
+error is reported as an **unsigned SOAP Fault (unauthenticated)** with a
+bounded fault reason instead of the less useful generic signature failure.
 
 When any WS-Security plugin is configured, non-SOAP WSDL bindings are not
 exposed because Zeep's HTTP bindings bypass WS-Security. Calls are dispatched
@@ -122,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle / db-mysql; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase; sqlite needs no extra
 ```
 
 ```yaml
@@ -131,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | mssql | oracle | sqlite | mysql
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -165,6 +185,23 @@ is an error rather than a new empty database. SQLite has no stored procedures, s
 `procedures:` doesn't apply to it. The dialect needs SQLite 3.26 or newer, which is what
 `python -c "import sqlite3; print(sqlite3.sqlite_version)"` prints.
 
+`dialect: access` supports Microsoft Access `.mdb` and `.accdb` files through pyodbc
+(`pip install "legacy2mcp[db-access]"`). The Microsoft Access ODBC driver must also be
+installed on the host; Microsoft's driver is primarily available on Windows, and the
+application and driver bitness must match. Put either a DSN name or an ODBC connection
+string in the environment variable named by `db_dsn_env` (for example `ACCESS_DB_DSN`),
+never in the YAML file. Values that look like recognized ODBC attributes (`DSN=`,
+`DRIVER=`, `DBQ=`, and related keys) are treated as connection strings; other values are
+treated as DSN names. Prefix an ambiguous DSN name with `DSN:` (for example
+`DSN:DSN=archive`) to force DSN interpretation. The dialect requests ODBC read-only access and sets the Access
+driver's `READONLY=TRUE` connection option by default. Access's ODBC driver documentation
+states that the generic ODBC read-only attribute does not prevent updates; use the
+driver's file-read-only option and filesystem permissions as enforcement. Writes require
+`allow_write_operations: true`. Access has no database schemas, so omit table `schema`.
+Saved queries are not treated as stored procedures; procedure introspection is unsupported.
+The optional pyodbc package does not install the Microsoft driver, and no live Access
+integration is implied on platforms without it.
+
 `dialect: mysql` covers MySQL and MariaDB, through PyMySQL (`pip install
 "legacy2mcp[db-mysql]"`). The DSN is a URL, `mysql://user:password@host:3306/database`,
 with user, password and database percent-encoded where needed. Its query string takes
@@ -179,6 +216,90 @@ would change data or schema. `discover --stored-procs` reads MySQL's procedures 
 functions, but `procedures:` is Postgres-only so far. `information_schema.ROUTINES` only
 lists the routines the user may run, so a user granted `SELECT` alone finds none: grant it
 `EXECUTE` on the database (or the global `SHOW_ROUTINE` on MySQL 8.0.20 and later) for discovery.
+
+`dialect: oracle` uses python-oracledb (`pip install "legacy2mcp[db-oracle]"`). A table's
+`name` and `schema` are matched in upper case, the way Oracle resolves an unquoted name, so
+`schema: sales` means `SALES`. A table or schema that exists only under a quoted lower- or
+mixed-case name is not supported. `columns` and `filterable_columns` must use the catalog's
+spelling, normally upper case (`[ID, STATUS]`).
+
+`dialect: db2` targets IBM Db2 LUW through `ibm_db_dbi` (`pip install
+"legacy2mcp[db-db2]"`). The DSN is the Db2 connection string held by `dsn_env`,
+for example `DATABASE=LEGACY;HOSTNAME=db.internal;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=...`.
+Leave `schema` unset to use Db2's `CURRENT SCHEMA`. Tables, columns and stored procedures
+are read from the `SYSCAT` catalog; `discover --stored-procs` supports LUW procedures,
+while exposing configured `procedures:` for calls remains Postgres-only. Use a Db2 role
+with only the catalog and table `SELECT` privileges the MCP server needs: Db2 has no
+portable connection-level read-only switch, so server grants enforce read-only access.
+Db2 for z/OS and IBM i use different catalog views and are not included in this first
+dialect slice; connecting to those platforms commonly also requires a Db2 Connect license.
+
+`dialect: teradata` targets Teradata through the `teradatasql` driver (`pip install
+"legacy2mcp[db-teradata]"`). The DSN is the driver's JSON connection string held by
+`dsn_env`, for example `{"host": "td.internal", "user": "app", "password": "..."}`.
+Leave `schema` unset to use the session's current `DATABASE`. Tables, columns and stored
+procedures are read from the `DBC.TablesVX`, `DBC.ColumnsVX` and `DBC.IndicesVX` views. Base
+tables include tables with no primary index (NoPI). For now a column is marked as a primary
+key when it is part of the table's primary index, partitioned (PPI) or not, which on
+Teradata is not always unique.
+`DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
+plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
+procedures and their parameters (external procedures have not been tested against a live
+system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
+needs: the adapter is read-only by default, but the database grants are what enforce it.
+A table select sends its row cap to Teradata as `TOP n`, so the database stops after that
+many rows; still keep `max_rows` low on large tables (the example uses 50) and expose
+`filterable_columns` so callers can narrow what is read.
+
+`dialect: firebird` targets Firebird through the optional `firebird-driver` package
+(`pip install "legacy2mcp[db-firebird]"`). InterBase inherited many of the same
+`RDB$` catalogs, but its current protocol/driver combinations are not covered. The
+`dsn_env` variable contains a Firebird connection string such as
+`inet://app:password@db.internal:3050/legacy`. Firebird has no schemas, so leave
+`schema` unset. Configure the driver's `ConnectionTimeout` when the default is not
+appropriate. Use a database account with only the table and system-catalog privileges
+the MCP server needs; the adapter remains read-only by default but Firebird has no
+portable connection-level read-only switch.
+
+`dialect: sqlanywhere` uses SAP SQL Anywhere's `sqlanydb` driver (`pip install
+"legacy2mcp[db-sqlanywhere]"`). `dsn_env` may hold either a configured data-source
+name or a SQL Anywhere connection string such as
+`UID=app;PWD=secret;Host=db.example:2638;DBN=legacy`. Its value remains in the
+environment and is never copied into generated config. The optional `schema`
+is the SQL Anywhere object owner and defaults to the current user. Table,
+column, primary-key, procedure, and function metadata comes from the `SYS`
+catalog; result, SQLSTATE, SQLCODE, and function-return pseudo-parameters are
+not exposed as routine inputs. A SQL Anywhere client installation providing
+the native DBCAPI library is required in addition to the Python package.
+
+`dialect: openedge` connects to Progress OpenEdge SQL92 databases over ODBC via
+`pyodbc` (`pip install "legacy2mcp[db-openedge]"`). The **Progress DataDirect
+OpenEdge ODBC driver must be installed separately** on the host. Set `dsn_env`
+to an ODBC connection string, for example:
+`Driver={Progress OpenEdge 12.8 Driver};Host=db.example.com;Port=2055;Database=sports2000;UID=sysprogress;PWD=secret`.
+A table's `schema` defaults to `PUB` (the standard OpenEdge ABL owner), identifiers
+use double quotes so hyphenated names such as `cust-num` work cleanly, and
+`discover --stored-procs` (and `procedures:`) isn't supported. Note one common
+OpenEdge SQL92 gotcha: ABL `CHARACTER` fields can store strings longer than
+their defined SQL width, and if a row exceeds that limit the OpenEdge SQL engine
+fails the whole `SELECT`. If you hit SQL-width errors against a live database,
+run Progress's `dbtool` utility to scan and widen column SQL widths first. Table
+selects send their row cap as `SELECT TOP n`, which needs OpenEdge 10.1B or later.
+
+`dialect: sybase` connects to SAP Adaptive Server Enterprise (Sybase ASE) over
+ODBC via `pyodbc` (`pip install "legacy2mcp[db-sybase]"`). The **SAP ASE ODBC
+driver (or FreeTDS) must be installed separately** on the host. Set `dsn_env` to
+an ODBC connection string, for example:
+`Driver={Adaptive Server Enterprise};Server=db.example;Port=5000;Database=legacy;UID=app;PWD=secret`.
+Identifiers are bracketed, so they work regardless of the session's
+`quoted_identifier` setting. A table's `schema` is its owner and defaults to the
+connecting user (`user_name()`). Tables, columns, and stored-procedure parameters
+come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
+columns come from `sysindexes` and `index_col()`, because ASE only fills the
+legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
+supports ASE procedures, while exposing configured `procedures:` for calls
+remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -213,6 +334,65 @@ tables listed under `tables:`, a `query_<name>` tool whose SQL you wrote under
 supplies only the placeholder values a query's `params` declare or a procedure's
 parameter values, never SQL text or a procedure name. A production-shaped template lives at
 [`examples/db/config.template.yaml`](../examples/db/config.template.yaml).
+
+## Point it at Apache Cassandra or ScyllaDB
+
+Cassandra gets its own adapter (`type: cassandra`) rather than a `db` dialect: its
+catalog, its prepared-statement protocol and its query rules are different enough that
+sharing the SQL path would have meant a second implementation inside it. Install the
+optional client:
+
+```bash
+pip install "legacy2mcp[cassandra]"
+```
+
+```yaml
+adapters:
+  - id: events
+    type: cassandra
+    config:
+      hosts: [cassandra.internal]
+      port: 9042
+      keyspace: telemetry
+      username: legacy_reader
+      password_env: LEGACY_CASSANDRA_PASSWORD
+      tables:
+        - name: device_events
+          columns: [tenant, device_id, recorded_at, event_type]
+          max_rows: 200
+```
+
+Each entry under `tables:` becomes one `select_<table>` tool. Its columns, partition key
+and clustering columns are read from `system_schema.columns` at startup, so the tool's
+JSON Schema comes from the live table rather than from config. Every partition-key
+column is a required argument: a read that does not name the whole partition key would
+need `ALLOW FILTERING` and a cluster-wide scan. The first clustering column also takes
+an optional range, as `<column>_min` and `<column>_max`, and `limit` is capped by the
+table's `max_rows` (default 200).
+
+```text
+events_select_device_events({"tenant": "acme", "recorded_at_min": "2026-12-01", "limit": 50})
+-> [{"tenant": "acme", "device_id": "d-17", "recorded_at": "2026-12-01T00:02:11+00:00", "event_type": "boot"}]
+```
+
+The CQL is assembled from introspected identifiers and executed as a prepared statement
+only: the model supplies bound values, never CQL text, a table name or a column name.
+The adapter generates no write tools, so `allow_write_operations` has nothing to enable
+here. A template lives at
+[`examples/cassandra/config.template.yaml`](../examples/cassandra/config.template.yaml).
+
+Bound values arrive as JSON and are converted into the Python objects the driver's
+serializers need before the statement runs: `uuid` and `timeuuid` to `uuid.UUID`,
+`timestamp`, `date` and `time` to `datetime`, `date` and `time`, `blob` to
+base64-decoded bytes, `decimal` to `decimal.Decimal`, and `inet` to a validated address
+string. A value that does not parse is refused with an `AdapterError` that names the
+argument, before any CQL runs.
+
+Keyspace and table names are matched against the catalog case-insensitively, because
+`system_schema` stores unquoted names in lower case: `keyspace: Shop` and
+`name: Orders` find `shop.orders`, and the generated CQL uses the catalog's spelling. A
+name that was created quoted (`CREATE TABLE "Orders" ...`) is a different table from
+`orders`, and only its exact spelling matches it.
 
 ## Point it at your own REST API
 
@@ -327,11 +507,158 @@ without the adapter prefix:
       denied_tool_patterns: ["peek_audit_*"]
 ```
 
+## Point it at a Redis key space
+
+```bash
+pip install "legacy2mcp[redis]"   # adds redis
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: kv
+    type: redis
+    config:
+      # Name of the environment variable holding the URL -- never the URL.
+      url_env: REDIS_URL          # redis://user:pass@host:6379/0
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_items: 100              # per-read cap for lists, sets and hash fields
+      max_value_bytes: 65536      # longer strings, hash values and list/set elements are cut, in UTF-8 bytes
+      keys:
+        - name: profile
+          key_pattern: "user:{id}:profile"
+          type: string
+          description: Public profile JSON
+        - name: session
+          key_pattern: "sess:{sid}"
+          type: hash
+        - name: recent
+          key_pattern: "recent:{uid}"
+          type: list
+          max_items: 20           # lower than the adapter's cap; cannot raise it
+        - name: tags
+          key_pattern: "tags:{uid}"
+          type: set
+          writes: true            # only matters with allow_write_operations: true
+```
+
+Each key becomes fixed tools; the model never supplies a key name:
+
+| Tool | Operation | When it exists |
+|---|---|---|
+| `get_<name>` | `GET` (string), `HGETALL` (hash), `LRANGE` capped (list), `SMEMBERS` capped (set) | always |
+| `ttl_<name>` | `TTL` | always |
+| `set_<name>` | `SET` (+ optional `ttl_seconds`) | `string` keys, with `allow_write_operations: true` **and** the key's `writes: true` |
+| `delete_<name>` | `DEL` | any key with `writes: true`, with the same two flags |
+
+The `{placeholders}` in `key_pattern` are the only arguments a tool accepts
+and the only part of the key the model controls, so `user:{id}:profile` can
+read `user:42:profile` and nothing else. Each placeholder value must be
+non-empty and match `[A-Za-z0-9_.@-]+`; a colon in a value is rejected because
+it would move the boundary (`id: "1:admin:token"` would reach
+`user:1:admin:token:profile`). Wildcards in `key_pattern` are rejected at load
+time: `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not implemented at all.
+Reads are bounded. A list or set read returns at most `max_items`, and a long
+string value, each hash value, and each list or set element is cut at
+`max_value_bytes` with `truncated: true` in the result. A hash read returns at
+most `max_items` fields (alphabetically first) and reports the total in
+`count`; `HGETALL` still pulls the whole hash server-side before that slice.
+
 ## Point it at a GraphQL API
 
 ```bash
 pip install "legacy2mcp[graphql]"   # adds graphql-core
 ```
+
+## Search an Elasticsearch or OpenSearch index
+
+Install the client for the selected backend:
+
+```bash
+pip install "legacy2mcp[elasticsearch]"  # Elasticsearch Python client
+pip install "legacy2mcp[opensearch]"     # OpenSearch client
+```
+
+Each listed index is an explicit read-only allowlist. Mapping inspection
+validates every configured search and filter field at startup. Search fields
+must have supported string-like mappings (`text`, `match_only_text`, `keyword`,
+or `constant_keyword`); filter fields must have mapped supported scalar types.
+Object property paths such as `address.city` and multi-fields such as
+`name.keyword` are resolved from mappings. Nested-object descendants are not
+exposed as simple filters. The model supplies a text query, configured
+equality filters, and an optional result size capped by `max_size`. It cannot
+send query DSL, choose an index, run scripts, or change documents. Credentials
+are read only from environment variables:
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: elasticsearch # or opensearch
+      hosts:
+        - https://search.internal:9200
+      username_env: ES_USERNAME
+      password_env: ES_PASSWORD
+      # Alternatively, replace username_env/password_env with:
+      # api_key_env: ES_API_KEY
+      timeout_seconds: 15
+      indices:
+        - name: products
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price]
+          return_fields: [name, description, category, price]
+          max_size: 50
+```
+
+Supported equality filter mappings are keyword, integer, long, short, byte,
+float, double, half_float, scaled_float, boolean, and date. Unsupported and
+object/nested fields are rejected if configured, so a typo cannot silently
+narrow the available filters. Both `search_<index>` and `get_<index>` are
+generated for each successfully mapped configured index. The adapter prefixes
+these tool names with the configured adapter ID. `get_<index>` retrieves one
+document by ID. Search and get responses expose only source fields in
+`return_fields`; if omitted, it defaults to the unique combination of
+`search_fields` and `filter_fields`. Search results contain `total`,
+`total_relation`, and `hits`. An
+integer backend total is reported with `total_relation: "eq"`; object-form
+totals preserve the backend relation (`"eq"` or `"gte"`) so a lower-bound
+count is not mistaken for an exact count.
+
+Configure concrete index names. Index aliases are not supported: mapping
+discovery requires a response under the configured index name and will fail if
+the target resolves to concrete backing indices instead. This avoids selecting
+one mapping arbitrarily when an alias spans multiple indices.
+
+OpenSearch uses the same shape with `backend: opensearch` and its separately
+installable client:
+
+```bash
+pip install "legacy2mcp[opensearch]"
+```
+
+```yaml
+adapters:
+  - id: product-search
+    type: elasticsearch
+    config:
+      backend: opensearch
+      hosts:
+        - https://search.example.internal:9200
+        - https://search-backup.example.internal:9200
+      api_key_env: OPENSEARCH_API_KEY
+      timeout_seconds: 15
+      indices:
+        - name: products-v2
+          description: Search the product catalog
+          search_fields: [name, description]
+          filter_fields: [category, price, available]
+          return_fields: [name, description, category, price, available]
+          max_size: 50
+```
+
 ## SAP RFC / BAPI
 
 > [!WARNING]
@@ -448,8 +775,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `graphql` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), or `sap_rfc` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -458,6 +784,7 @@ against a live SAP system. Start from
 | Key | Default | Meaning |
 |---|---|---|
 | `adapters[].config.wsdl_url` | — | WSDL location (`http(s)://…?wsdl` or a file path) |
+| `adapters[].config.service_address` | unset | optional endpoint override for SOAP calls; replaces the address in the WSDL without editing it. An `http://` override is refused when PasswordText is configured |
 | `adapters[].config.auth` | `{type: none}` | `none`, `{type: basic, username, password_env}`, or `{type: oauth2, file: "auth.json"}` |
 | `adapters[].config.tls.client_cert_env` | unset | env var containing the client certificate file path; requires `client_key_env` |
 | `adapters[].config.tls.client_key_env` | unset | env var containing the unencrypted client private-key file path |
@@ -471,6 +798,8 @@ against a live SAP system. Start from
 | `adapters[].config.wsse.signature.verify_response_signature` | `true` | require the response to carry a valid signature from the configured service certificate |
 | `adapters[].config.wsse.signature.response_cert_env` | required when verification is enabled | env var containing the service response-certificate file path |
 | `adapters[].config.wsse.signature.timestamp_ttl_seconds` | `300` | lifetime of the signed `wsu:Timestamp`; must be positive |
+| `adapters[].config.wsse.signature.require_response_timestamp` | `false` | reject signed responses that omit a Timestamp; any Timestamp present is always verified for freshness |
+| `adapters[].config.wsse.signature.response_timestamp_clock_skew_seconds` | `60` | non-negative clock skew allowed when checking response Timestamp freshness |
 | `adapters[].config.allow_write_operations` | `false` | expose write-like operations |
 | `adapters[].config.include_operations` | all | allowlist of operation names |
 | `adapters[].config.exclude_operations` | `[]` | denylist of operation names |
@@ -480,17 +809,49 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `mssql`, `oracle`, `sqlite`, or `mysql` (MySQL and MariaDB) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the path to the database file; for `mysql`, a `mysql://` URL) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, `openedge` (Progress OpenEdge), or `sybase` (SAP ASE) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string; for `sybase`, an ODBC connection string for the SAP ASE ODBC driver or FreeTDS) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |
 | `adapters[].config.tables[].operations` | `[select]` | `select` and/or `insert` |
 | `adapters[].config.tables[].columns` | all introspected | column allowlist |
 | `adapters[].config.tables[].filterable_columns` | `[]` | columns usable as equality filters on `select_<table>` |
-| `adapters[].config.tables[].max_rows` | `200` | row cap, enforced after the query runs |
+| `adapters[].config.tables[].max_rows` | `200` | row cap, written into the query where the dialect supports it and enforced again after it runs |
 | `adapters[].config.queries[].name` / `.sql` / `.params` | — | a named query; `sql` uses `:param_name` placeholders |
 | `adapters[].config.queries[].write` | `false` | gates this query behind `allow_write_operations` |
+
+**Elasticsearch/OpenSearch adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.backend` | — | required backend: `elasticsearch` or `opensearch` |
+| `adapters[].config.hosts` | — | one or more required HTTP(S) backend URLs |
+| `adapters[].config.username_env` | unset | env var holding the username for basic authentication; configure with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding the password for basic authentication; configure with `username_env` |
+| `adapters[].config.api_key_env` | unset | env var holding the API key; use instead of username/password authentication |
+| `adapters[].config.timeout_seconds` | `15` | backend request timeout in seconds |
+| `adapters[].config.indices` | — | one or more required index allowlist entries |
+| `adapters[].config.indices[].name` | — | required concrete index name |
+| `adapters[].config.indices[].search_fields` | — | one or more required mapped fields searched by the fixed text query |
+| `adapters[].config.indices[].filter_fields` | `[]` | mapped fields available as equality filters |
+| `adapters[].config.indices[].return_fields` | unique combination of `search_fields` and `filter_fields` | source fields exposed by search and get responses |
+| `adapters[].config.indices[].max_size` | `50` | maximum search results per call (1–1000) |
+
+**Cassandra adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.hosts` | — | contact points, e.g. `[cassandra.internal]`; not a secret |
+| `adapters[].config.port` | `9042` | CQL native-transport port |
+| `adapters[].config.keyspace` | — | keyspace used by tables that do not name one |
+| `adapters[].config.username` | unset | Cassandra role; set together with `password_env` |
+| `adapters[].config.password_env` | unset | env var holding that role's password |
+| `adapters[].config.allow_write_operations` | `false` | accepted for consistency; the adapter exposes read-only tools only |
+| `adapters[].config.timeout_seconds` | `15` | per-request driver timeout |
+| `adapters[].config.tables[].name` / `.keyspace` | — | table to allowlist, and optional keyspace override |
+| `adapters[].config.tables[].columns` | all introspected | returned-column allowlist |
+| `adapters[].config.tables[].max_rows` | `200` | row cap, applied as the statement's `LIMIT` |
 
 **REST adapter config:**
 

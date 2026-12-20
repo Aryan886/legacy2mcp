@@ -8,12 +8,137 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **SOAP service address override** (#240): `service_address` on a SOAP adapter
+  replaces the endpoint address declared in the WSDL without editing the WSDL.
+  The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
+  shows the effective address in each tool's metadata.
+- **SAP ASE (Sybase) database dialect** (#88): `dialect: sybase` reads tables,
+  columns, primary keys, and stored-procedure parameters from the SAP ASE
+  catalogs over optional `pyodbc` (`pip install "legacy2mcp[db-sybase]"`),
+  translates `:name` parameters to ordered `?` placeholders, caps table
+  selects with `SELECT TOP n`, and quotes identifiers with brackets. The SAP
+  ASE ODBC driver (or FreeTDS) must be installed separately.
+- **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
+  index search and document retrieval with allowlisted returned fields.
+- **Microsoft Access database dialect** (#93): `dialect: access` supports
+  `.mdb` and `.accdb` table metadata and parameterized queries through optional
+  pyodbc. It requests read-only access by default and does not treat saved
+  queries as stored procedures; the Microsoft Access ODBC driver is required.
+- **Next.js server actions** (#243): the JavaScript/TypeScript analyzer now
+  treats a module whose leading directive prologue contains `"use server"` as a
+  server-action module and emits one entry point per exported async function,
+  kind `http_route` with method `POST`. A server action has no URL, so the
+  entry point's `path` stays unset and the action is named
+  `POST action <qualname>`: `generate` reports it for review instead of wiring
+  a route that doesn't exist, and the proposed tool is named after the exported
+  function (`add_item`) with a `server action has no URL` note, so two actions
+  in one module stay distinguishable. `"use client"` modules, exported
+  synchronous helpers and the directive inside a function are left alone.
+- **NestJS parameter decorators** (#237): the JavaScript/TypeScript
+  analyzer now extracts HTTP parameters declared using `@Param()`,
+  `@Query()`, and `@Body()`, including parameter names, types, and
+  requiredness. Supports aliased and namespace imports.
+- **Apache Cassandra / ScyllaDB adapter** (#100): `type: cassandra` exposes one
+  `select_<table>` tool per allowlisted table, with its columns, partition key and
+  clustering columns read from `system_schema` at startup. Every partition-key column
+  is a required argument, the first clustering column takes an optional
+  `<column>_min` / `<column>_max` range, and results are capped by `max_rows`. The
+  statement text is assembled from introspected identifiers and executed as a
+  prepared statement only, so no CQL text ever comes from the model, and the adapter
+  generates no write tools at all. Bound values are converted from their JSON form into
+  the Python types the driver's serializers need (`uuid`/`timeuuid`, `timestamp`, `date`,
+  `time`, `blob`, `decimal`, `inet`), an unparseable value is an `AdapterError` before
+  any CQL runs, prepare/execute run off the event loop, and keyspace and table names are
+  looked up case-insensitively. `cassandra-driver` is a lazy optional extra:
+  `pip install "legacy2mcp[cassandra]"`.
+- **NestJS controller route detection** (#193): the JavaScript/TypeScript
+  analyzer now detects HTTP routes declared using `@Controller` and
+  `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Head`, `@Options`,
+  and `@All` decorators imported from `@nestjs/common`. Controller
+  prefixes and method paths are combined, with Express-style route
+  parameters normalized to `{param}`. Both string-form
+  `@Controller("orders")` and object-form
+  `@Controller({ path: "orders" })` declarations are supported.
+  Object-form paths must be statically known string literals; dynamic
+  paths and decorators from unrelated packages are ignored.
 
+- **`legacy2mcp analyze` reads Kotlin** via `tree-sitter-kotlin`. It detects Spring
+  Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…,
+  `@PreAuthorize`/`@Secured`) routes and `@Scheduled` jobs, resolves typed receiver
+  calls across classes (constructor- and property-injected collaborators, including
+  same-file nested and companion types), and classifies Spring Data JPA,
+  `JdbcTemplate`, raw SQL, Exposed, `RestTemplate`/`WebClient`, `JavaMailSender`,
+  Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
+  the parser cannot fully read is flagged, and entry points it could not reach
+  (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
+- **`legacy2mcp analyze` reads Ktor routes in Kotlin files**: the analyzer
+  now walks the `routing { }` builder — nesting through `route(…)`,
+  `method(…)` and `authenticate { }` — and reports `get`/`post`/… routes
+  with resolved handlers, authentication and inputs, including same-file
+  `fun Route.x()` groups mounted at a literal prefix. Ktor `HttpClient`
+  calls (`get` reads; `post`/`put`/… and `submitForm` writes;
+  `send`/`exchange` with an unknown operation and no URL) are classified
+  as effects. Routes in the plugin and type-safe authentication builders
+  (`rateLimit(…)`, `resource<T>`, `port(…)`, `authenticateWith(…)` and its
+  variants) are not found. Dynamic paths (`GET /<LEGACY_ORDERS>`), optional
+  or tailcard segments, a wildcard segment, `HEAD`, `OPTIONS` and `QUERY`
+  routes and `handle { }` routes without an `HttpMethod.X` method
+  (shown as `ANY`) are listed for review and never made exposable;
+  optional-authentication-only routes are reported as not authenticated, and
+  on a parse-error file, visible literal-path verb lines without reported
+  routes may be listed by line as a coverage warning, not an inventory.
+- **IBM Db2 LUW database dialect** (#66): the database adapter can connect
+  through the optional `ibm_db` driver, introspect tables, columns and stored
+  procedures from `SYSCAT`, and bind named query values positionally. DSNs
+  remain environment-only, and the core install does not import the driver.
+- **Teradata database dialect** (#90): the database adapter can connect
+  through the optional `teradatasql` driver, introspect tables (including
+  NoPI tables), columns and SQL and external stored procedures from the `DBC`
+  views (primary keys from the primary index, partitioned or not, for now),
+  and bind named query values positionally. Catalog reads use the
+  access-restricted `VX` views.
+  External procedures are untested against a live system. Table selects
+  send `max_rows` as `TOP n`, and the docs and the example config still
+  advise a low cap (50) on large tables. DSNs remain environment-only, and
+  the core install does not import the driver.
+- **Firebird database dialect** (#92): the database adapter can connect
+  through the optional `firebird-driver`, introspect user tables, columns,
+  primary keys and stored procedures from the `RDB$` catalogs, and bind
+  named query values positionally while keeping DSNs environment-only.
+- **SAP SQL Anywhere database dialect** (#96): `dialect: sqlanywhere`
+  exposes owner-scoped base tables through the existing explicit table and
+  column allowlists and named parameterized queries. It reads columns,
+  generated/default/identity values, primary keys, procedures, and functions
+  from SQL Anywhere's `SYS` catalog and translates repeated named parameters
+  to ordered `?` binds. The `sqlanydb` driver is lazy and optional; install it
+  with `pip install "legacy2mcp[db-sqlanywhere]"`. `init --db-dialect
+  sqlanywhere` remains select-only with writes off.
+- **Progress OpenEdge dialect for the DB adapter** (#95): a new
+  `dialect: openedge` connects to Progress OpenEdge SQL92 databases over
+  ODBC (`pip install "legacy2mcp[db-openedge]"` with the Progress DataDirect
+  OpenEdge ODBC driver installed separately). Metadata is read from
+  `SYSPROGRESS.SYSTABLES` and `SYSPROGRESS.SYSCOLUMNS` (default owner
+  `PUB`), double-quote identifier quoting handles hyphenated names such as
+  `cust-num`, `:param` placeholders are rewritten positionally for `pyodbc`,
+  `recid`/`logical` types map cleanly, and `discover --stored-procs`
+  isn't supported. Tests run offline with a mocked `pyodbc` connection.
+- **Redis adapter** (#99): an allowlisted key space becomes `get_` and `ttl_`
+  tools (`GET`, `HGETALL`, capped `LRANGE`, capped `SMEMBERS`). `set_` (string
+  keys) and `delete_` (any key) exist only when `allow_write_operations: true`
+  and that key's `writes: true`.
+  The model only ever fills a pattern's `{placeholders}`; `KEYS`, `SCAN`, `EVAL`,
+  `CONFIG` and `FLUSH*` are not implemented, list and set reads are capped, the
+  URL comes from an environment variable, and the `redis` client is a lazy
+  optional extra (`legacy2mcp[redis]`).
 - **SOAP WS-Security XML Signature** (#127): the SOAP adapter can sign each
   request Body and Timestamp with RSA-SHA256/SHA-256 and verify responses
   against a separate service certificate. Signing material is referenced only
   through environment variables, `xmlsec` is a lazy optional extra, and
-  PasswordText now refuses plain-HTTP WSDL and service URLs.
+  PasswordText now refuses plain-HTTP WSDL and service URLs. Signing material
+  is validated before discovery, signed response Timestamps are checked for
+  freshness across common fractional-second formats, and unsigned SOAP Faults
+  are clearly reported as unauthenticated. A present but unsigned Timestamp is
+  rejected even when Timestamp presence is optional.
 - **SOAP mutual TLS and WS-Security UsernameToken** (#127): the existing
   `soap` adapter can use environment-named client certificate, unencrypted
   private-key, and CA-bundle paths on the same Requests session that fetches
@@ -119,6 +244,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Table selects send the row cap to the database** (#248): `select_<table>`
+  tools now write `min(limit, max_rows)` into the query through a new
+  per-dialect `DbDialect.limit_select()` hook, so the database stops early
+  instead of returning every matching row: `LIMIT n` on Postgres, MySQL and
+  SQLite, `FETCH FIRST n ROWS ONLY` on Db2, `TOP (n)` on SQL Server, `TOP n`
+  on Access, Teradata, SQL Anywhere and OpenEdge, and `FIRST n` on
+  Firebird. Oracle keeps the SQL unchanged for now. Rows are still capped in
+  Python afterwards, and named queries are not rewritten.
 - **`analyze` reads argparse `add_argument()` calls**: a sub-command's
   params are now its own arguments (`config`, `log_level`, ...) with their
   type and whether they're required, instead of the handler's `args`. This
@@ -133,7 +266,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
+  `@router.get(path="/orders")` are now detected like their positional forms;
+  a non-literal value is still skipped.
+- **REST path parameters stay in their segment** (#203): values are
+  percent-encoded, and empty, `.` or `..` values are rejected with an
+  `AdapterError`.
+- **Postgres named queries with a literal `%`**: a `LIKE 'rush%'` in a
+  `queries:` entry is now doubled before psycopg sees it, instead of failing
+  as a bad placeholder.
 
+- **REST endpoints with a non-GET method and no `write: true`** were exposed
+  even with `allow_write_operations: false`. A POST, PUT, PATCH or DELETE
+  endpoint now counts as a write however it was written.
+
+- **`legacy2mcp generate` on a route that reads an HTTP header or cookie**:
+  a generated REST endpoint takes path, query and JSON body inputs only, so
+  a handler input such as `@RequestHeader("X-Api-Key")` failed config
+  validation and stopped `generate`. Such inputs are now left out of the
+  generated endpoint, listed as a TODO comment in the generated config, and
+  the endpoint is marked `needs_review`.
+- **Oracle table tools against a real Oracle**: the catalog lookup for a
+  table's columns bound a variable named `:table`, which Oracle rejects
+  (ORA-01745), so `init --db-dialect oracle` and a server with an Oracle
+  table failed at that lookup. `select_<table>` and `insert_<table>` now
+  also upper-case the configured table and schema the way the lookup
+  does: `name: orders` with `schema: sales` targets `SALES.ORDERS`.
+- **analyze: Flask `add_url_rule()` and `MethodView` routes** (#214): routes
+  registered with `app.add_url_rule(rule, view_func=...)` (positional or
+  keyword, with Blueprint prefixes and `methods=`) and class-based views via
+  `Class.as_view(...)`, inline or through a variable, are now entry points.
+  A class route with explicit methods resolves to just those verbs' methods.
+- **analyze: template-string SQL in Python `execute()`** (#208): SQL written
+  as an f-string or `.format()` call is now classified as a read or write
+  like a plain string, instead of `db unknown`.
+- **OpenAPI discovery keeps a nullable enum**: a parameter or body field
+  whose `enum` lists `null` next to its values (OpenAPI 3.0
+  `nullable: true`, or 3.1 `type: [string, "null"]`) lost the whole enum,
+  so the generated tool accepted any value. The `null` entry is now left
+  out and the other values are kept.
+- **OpenAPI discovery reads a JSON body declared with media type
+  parameters**: a request body listed under `application/json;charset=UTF-8`
+  (what Spring's `APPLICATION_JSON_UTF8_VALUE` produces) or another casing
+  such as `Application/JSON` was not recognised as JSON, so the operation
+  came out with no body fields. Both `discover --openapi-file` and
+  `init --rest-url` now match the media type case-insensitively and ignore
+  its parameters.
+- **OpenAPI discovery resolves a `$ref` request body**: a `requestBody`
+  given as `$ref: '#/components/requestBodies/Order'` has no `content` of
+  its own, so the operation came out with no body fields and the generated
+  tool could not send any. Both `discover --openapi-file` and
+  `init --rest-url` now resolve the local ref before reading the JSON
+  schema.
 - **OpenAPI discovery resolves `$ref` parameters**: a parameter given as
   `$ref: '#/components/parameters/UserId'` has no `name` or `in` of its own,
   so it was skipped and a ref'd path param never reached the contract or
@@ -221,6 +405,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   out as a `string` flagged for review and lost its enum. Both
   `discover --openapi-file` and `init --rest-url` now read them from
   wherever the spec puts them.
+- **OpenAPI discovery reads OpenAPI 3.1 nullable types**: 3.1 specs write
+  a nullable value as a type list, `type: [integer, "null"]`, so those
+  params and body fields came out as `string` flagged for review. A list
+  with one type besides `null` now maps to that type; a list of two or
+  more real types is still flagged.
+- **More SOAP operations are treated as writes** (#254): the shared
+  write-verb list now covers `send`, `reset`, `merge`, `upsert`, `undelete`,
+  `empty`, `invalidate`, `process` and `convert`, so a config with
+  `allow_write_operations: false` no longer exposes `sendEmail`,
+  `resetPassword`, `merge`, `upsert`, `undelete`, `emptyRecycleBin`,
+  `invalidateSessions`, `process` or `convertLead`. This changes which tools an
+  existing SOAP config exposes: against Salesforce's Partner WSDL, `inspect`
+  lists 19 operations instead of 28. The check is a name prefix, so a read-only
+  operation such as `ConvertTemperature` is hidden too; `include_operations`
+  does not override it, and a per-operation override is tracked in #241.
+  The same name check also feeds `analyze`'s risk rules and the REST, OpenAPI
+  and Postman generators, so an operation named `processX` or `convertX` now
+  rates as a write in `analyze` reports too.
 
 ## [0.8.0] - 2026-11-30
 

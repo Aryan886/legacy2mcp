@@ -1,6 +1,6 @@
 # `legacy2mcp analyze`, `report` and `generate`
 
-Point legacy2mcp at a local Python, JavaScript/TypeScript, or Java codebase and it
+Point legacy2mcp at a local Python, JavaScript/TypeScript, Java or Kotlin codebase and it
 tells you what the code does, which business flows exist, how risky each one
 is, which MCP tools to build and in what order. It can then generate the MCP
 server for the flows you approve.
@@ -19,12 +19,12 @@ A sample report generated from a public open-source app is in
 
 ## What it finds
 
-| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) |
-|---|---|---|---|
-| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) |
-| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods |
-| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` |
-| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` |
+| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) |
+|---|---|---|---|---|
+| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) |
+| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs |
+| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) |
+| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` |
 
 Handlers that branch on the HTTP method (`if request.method == "POST"`,
 `form.validate_on_submit()`, `switch (req.method)`) are traced per method,
@@ -122,10 +122,11 @@ the existing REST adapter, so every tool gets JSON-Schema validation and
 audit logging. Selected write tools are in the config but stay hidden until
 `allow_write_operations: true` (`--allow-writes`). The config's `# TODO`
 header lists what static analysis couldn't settle: structured request
-bodies to spell out field by field, form-encoded endpoints, missing auth, the
-base URL, and the human approval your MCP client should require for
-high-risk tools (legacy2mcp audit-logs every call but doesn't pause for
-approval). Check the result with `legacy2mcp inspect --config config.yaml`.
+bodies to spell out field by field, form-encoded endpoints, header or cookie
+inputs the REST endpoint can't send (left out), missing auth, the base URL,
+and the human approval your MCP client should require for high-risk tools
+(legacy2mcp audit-logs every call but doesn't pause for approval). Check the
+result with `legacy2mcp inspect --config config.yaml`.
 
 ## `analysis.json`
 
@@ -140,8 +141,71 @@ never contains an absolute local path. Top-level sections: `summary`, `scan`,
 This is static analysis. Calls through dynamic dispatch, dependency
 injection containers, reflection, or variables whose type isn't visible
 locally aren't followed, so "read-only" means "no write was found". Treat
-the report as a map to review, not a proof. Python, JS/TS and Java only for now;
+the report as a map to review, not a proof. Python, JS/TS, Java and Kotlin only for now;
 other languages are on the [roadmap](roadmap.md).
+
+Kotlin has a few limits of its own. A file the parser cannot fully read is
+flagged, and the mapping or `@Scheduled` entry points it could not reach are
+reported by line (up to five) rather than silently missing. Calls through an
+interface to its implementation, companion members called by class name
+from another file, and a same-repo class spelled with its fully-qualified
+name, are recorded but not followed. A repository is recognized by name
+(`*Repository`, `*Repo`, `*Dao`, `*Mapper`) or by a Spring Data base
+interface declared in the same file; a Spring Data interface with a
+nonstandard name declared in another file is not recognized. An Exposed
+table is recognized only when the file declares it or imports it by name —
+a table in the same package or imported by wildcard is not. Top-level
+functions are not followed across files; a call to one in another file is
+recorded, but not followed. Declarations nested deeper than 64 levels are
+not read, and the file says so, with the line where the cap was hit. A
+file the parser otherwise read cleanly is still flagged when a declaration
+in it could not be recovered from the parser's output. Recorded call names
+are capped at 120 characters, and so are effect details that come from a
+type or receiver name; details taken from a literal (a URL, a topic, a
+table name) are kept whole.
+
+Ktor support has limits of its own. Routes are found only where the routing
+DSL is recognized: server `webSocket`/`webSocketRaw`, typed-body verbs
+(`get<T> { }`), regex routes, static/SPA content, HTMX enhancer routes
+(`hx.get { }`), the plugin builders `rateLimit(…) { }`, `resource<T> { }`
+and `port(…) { }`, and the type-safe authentication builders
+`authenticateWith(…) { }`, `authenticateWithOptional(…) { }` and
+`authenticateWithAnyOf(…) { }` are not mapped; a verb inside any other
+call's lambda is not reported. Helper expansion is same-file only: a
+`fun Route.x()` group declared in another file, one that is never called
+or only called from bodies the analyzer does not walk, and one cut by its
+bounds are reported at an empty prefix with their own paths; recursive or
+very large group structures are only partially expanded.
+
+Some routes are listed for review and never made exposable: dynamic paths
+such as `GET /<LEGACY_ORDERS>`, paths with an optional or tailcard segment
+(`{id?}`, `{path...}`), a wildcard segment (`/files/*`), `HEAD`, `OPTIONS`
+and `QUERY` routes, and `handle { }` routes whose method is missing or is
+not an `HttpMethod.X` constant (shown as `ANY`). A route mounted under optional authentication
+only is reported as not authenticated, because the handler runs without
+credentials. A route whose handler cannot be resolved is still listed with
+the risk read-only — the risk is reported as read-only because handler
+effects were not assessed — and can still be proposed as a tool: when the
+handler reference is passed as the route's argument (`get("/x", ::h)`) the
+proposal carries a note, while a `::handler` reference inside the route
+body that cannot be resolved leaves the flow with no handler step and no
+note.
+
+Inputs are the direct visible uses in a handler, not full body or form
+schemas: `call.parameters["x"]` counts as a path parameter only when the
+name appears in the composed route, otherwise as a query parameter. Client
+calls are recognized on a receiver whose type resolves to `HttpClient`:
+`get` is a read, `post`/`put`/`patch`/`delete` and `submitForm` are writes,
+`send` and `exchange` are recorded as an HTTP effect with an unknown
+operation and no URL, and `head`, `options`, `query`, `request`,
+`prepareGet`/`preparePost` and `unixSocket` are not recognized. When a
+file does not parse cleanly, a literal-path verb line the scan can still
+see but no route was reported for is listed by line, and a `were not
+checked` clause is added when the scan sees a routing body; both are a
+coverage warning, not an inventory: they say nothing about why a line is
+missing, and never list path-less, typed, regex or otherwise invisible
+registrations (an expression-bodied `fun Route.x() = …` group is not such
+a body).
 
 ## Extending it
 

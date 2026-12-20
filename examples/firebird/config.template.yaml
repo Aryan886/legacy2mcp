@@ -1,0 +1,33 @@
+# Firebird: expose only the tables and columns named here.
+#
+#   pip install "legacy2mcp[db-firebird]"
+#   export LEGACY_FIREBIRD_DSN="inet://app:password@db.internal:3050/legacy"
+#   legacy2mcp inspect --config examples/firebird/config.template.yaml
+#
+# Use a database account whose grants are read-only. The DSN stays in the
+# environment and is never written to this file or exposed as a tool input.
+
+server:
+  name: legacy-firebird-mcp
+  transport: stdio
+
+adapters:
+  - id: orders
+    type: db
+    enabled: true
+    config:
+      dialect: firebird
+      dsn_env: LEGACY_FIREBIRD_DSN
+      allow_write_operations: false
+      timeout_seconds: 15
+      tables:
+        - name: ORDERS
+          operations: [select]
+          columns: [ID, STATUS, TOTAL, CREATED_AT]
+          filterable_columns: [STATUS]
+          max_rows: 200
+
+security:
+  audit:
+    enabled: true
+    path: "/var/log/legacy2mcp/audit.log"

@@ -11,7 +11,7 @@ pip install legacy2mcp
 
 Optional extras: `legacy2mcp[analyze]` for codebase analysis, `legacy2mcp[ai]`
 for AI enrichment, and `legacy2mcp[db-postgres]` / `[db-mssql]` / `[db-oracle]` /
-`[db-mysql]` for database drivers (SQLite needs none). legacy2mcp is also published to the
+`[db-mysql]` / `[db-access]` for database drivers (SQLite needs none). legacy2mcp is also published to the
 [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.OWASP/legacy2mcp)
 as `io.github.OWASP/legacy2mcp`.
 
@@ -58,8 +58,14 @@ the current discovery limitation, and a small read-only endpoint allowlist.
 For MuleSoft APIs, see [Connect a MuleSoft API](connecting/mulesoft.md) for
 the OpenAPI discovery workflow, RAML limitations, and tested-system details.
 
+Salesforce orgs describe their SOAP API in a WSDL generated per org, and publish
+no OpenAPI document at all. See
+[Connect a Salesforce org](connecting/salesforce.md) for what `init --wsdl-url`
+produces from a Salesforce WSDL, the session URL and auth handling, and a
+reviewed read-only allowlist.
+
 A live database has a flag of its own (no menu entry): `--db-dialect`
-(`postgres`, `mssql`, `oracle`, `sqlite` or `mysql`) with `--db-dsn-env`, the environment
+(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `teradata`, `firebird`, `sqlanywhere`, `openedge`, or `sybase`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
 [A live database](#a-live-database---db-dialect) below.
 
@@ -287,8 +293,10 @@ nothing is written to the database.
   only.
 - `--db-schema` picks the schema (Oracle: the owner); the default is
   `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle and
+  SAP ASE (the connecting user as owner), and
   the DSN's database on MySQL/MariaDB (where a schema is a database).
-  Each table in the config gets that `schema`. Leave it out for SQLite: a
+  Each table in the config gets that `schema` (Oracle: written as typed,
+  matched in upper case). Leave it out for SQLite: a
   database file has the one schema, `main`.
 - `--db-tables a,b` takes only the tables named (matched without case);
   a name that isn't a base table of the schema is an error. Views are

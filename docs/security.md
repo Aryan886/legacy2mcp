@@ -24,7 +24,10 @@ this.
    from an environment variable named in `dsn_env`.
 5. **Row counts are capped** (`max_rows` per table/query) and enforced
    in the adapter after the query runs, as a safety cap against an
-   unexpectedly huge result set -- not a pagination feature.
+   unexpectedly huge result set -- not a pagination feature. Table
+   selects also send the cap to the database (`LIMIT`, `TOP`, `FIRST`
+   or `FETCH FIRST`) on every dialect except Oracle, which doesn't
+   yet.
 6. **Stored procedures are allowlisted by name in config, and the LLM
    never names one** (Postgres only so far). Each entry under
    `procedures:` is a fixed `proc_<name>` tool. Its name must be a plain
@@ -53,6 +56,15 @@ this.
    sends one statement per call, so a query can't chain a second one
    with `;`. Each statement commits on its own, so a failed one never
    holds locks on the cached connection.
+9. **Access opens in read-only mode by default.** The dialect requests
+   ODBC `SQL_MODE_READ_ONLY` and sets the Microsoft Access driver's
+   `READONLY=TRUE` option. Microsoft's Access driver documentation says
+   `SQL_MODE_READ_ONLY` alone does not prevent updates, so enforce file
+   permissions (and the driver's file read-only setting) when writes must
+   be impossible. `allow_write_operations: true` opts into a writable
+   connection. Keep DSNs and credentials in the environment variable named
+   by `dsn_env`; pyodbc and the Microsoft Access ODBC driver are optional,
+   and the Microsoft driver is primarily available on Windows.
 
 What it does *not* do yet: no column-level data masking (if a column
 is allowlisted, its values are returned as-is), no query timeout
@@ -61,6 +73,28 @@ SQL Server / Oracle dialects have less real-world testing than
 Postgres (see `src/legacy2mcp/adapters/db_dialects.py`) -- review the
 generated `inspect` output against your actual schema before trusting
 it in production.
+
+## Cassandra / ScyllaDB adapter
+
+1. **No arbitrary CQL from the LLM, ever.** One `select_<table>` tool per allowlisted
+   table. The statement text is assembled from identifiers read out of
+   `system_schema`, and it is executed as a prepared statement, so the model
+   contributes bound values only -- never CQL text, a table name or a column name.
+2. **The whole partition key is required.** A read that leaves out a partition-key
+   column would need `ALLOW FILTERING` and a cluster-wide scan, so the tool's JSON
+   Schema rejects it before the adapter runs anything. The optional range is limited to
+   the first clustering column, the one shape CQL always accepts.
+3. **Read-only.** The adapter generates no write tools. `allow_write_operations` is
+   accepted for config consistency and has no effect: nothing in this adapter can
+   change state.
+4. **The password never lives in the config file.** `username` may sit in YAML; the
+   password is read from the environment variable named in `password_env`, handed to
+   the driver's auth provider, and never logged.
+5. **Row counts are capped** by `max_rows`, as the statement's `LIMIT` and again in the
+   adapter after the rows come back.
+
+What it does not do yet: no column-level data masking (an allowlisted column is
+returned as-is), no pagination state between calls, and no write support at all.
 
 ## Queue adapter (RabbitMQ)
 
@@ -109,6 +143,31 @@ it in production.
 What it does *not* do yet: Kafka and SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
 options beyond what an `amqps://` URL gives pika by default.
+
+## Redis adapter
+
+The `redis` adapter turns an allowlisted set of Redis keys into MCP tools. The
+model never supplies a key name: a key's `key_pattern` placeholders are the only
+arguments its tools accept, so `user:{id}:profile` can read `user:42:profile`
+and nothing else.
+
+- **Read-only by default.** `SET` and `DEL` exist only when the adapter has
+  `allow_write_operations: true` *and* that key has `writes: true`; `set_` is
+  only offered for `string` keys, `delete_` for any write-enabled key.
+- **No escape hatches.** `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
+  implemented. Wildcards in a key pattern are rejected when the config loads,
+  because they could only ever match a literal key name here.
+- **Bounded reads.** A list or set read returns at most `max_items` (a key's own
+  cap can only lower the adapter's), a hash read returns at most `max_items`
+  fields, and every string, hash value, or list/set element is cut at
+  `max_value_bytes` with `truncated: true`. `SMEMBERS` and `HGETALL` still read
+  the whole set or hash server-side before the output is capped, so a very large
+  set or hash costs Redis work; prefer `list` keys where that matters.
+- **Secrets.** The URL comes from the environment variable named by `url_env`,
+  never from the YAML, and connection errors never echo it.
+- **Failures** surface as `AdapterError` with the Redis exception class name, not
+  a stack trace, and every call is audit-logged by the server core like any other
+  adapter's.
 
 ## GraphQL adapter
 
@@ -335,16 +394,28 @@ load -- only what's in the page's static HTML.
    rejected. Verification requires the signature to cover the exact unique
    SOAP Body consumed by Zeep and permits only RSA-SHA256, SHA-256 digests,
    and exclusive canonicalization. This is direct certificate pinning, not
-   X.509 chain or revocation validation, and Zeep does not enforce response
-   Timestamp freshness. The UsernameToken is not signed in this slice.
+   X.509 chain or revocation validation. The signing key and certificate are
+   cryptographically matched while the client is built, so a wrong key
+   password or mismatched pair fails during inspection instead of on the
+   first call. The UsernameToken is not signed in this slice.
 9. **Response verification fails closed by default.** Unsigned, changed, or
    incorrectly signed responses raise a clean adapter error. A service that
    never signs responses needs the explicit
    `verify_response_signature: false` compatibility setting; those responses
    are then not authenticated by WS-Security. Empty HTTP 201/202 responses are
    also rejected while verification is enabled because they carry no
-   signature.
-10. **Signature is not encryption.** Signing authenticates the selected XML
+   signature. An unsigned SOAP Fault is rejected but identified as
+   unauthenticated with its bounded fault reason, rather than being mistaken
+   for an authenticated service response.
+10. **Signed response Timestamps are checked for freshness when present.** A
+    Timestamp must be unique, signed, timezone-aware, and contain one
+    `Created` and one `Expires`. Responses outside that interval are rejected
+    with a 60 second clock skew allowance by default. Body-only signatures
+    remain compatible; `require_response_timestamp: true` makes Timestamp
+    presence mandatory when replay age enforcement is required for every
+    response. If a Timestamp is present, it must be signed even when presence
+    is optional; an unsigned Timestamp next to a signed Body is rejected.
+11. **Signature is not encryption.** Signing authenticates the selected XML
     elements but does not hide the request or response. TLS still supplies
     confidentiality and verifies the HTTPS server identity. PasswordText is
     rejected for plain-HTTP WSDL and service URLs, including redirects that
@@ -416,11 +487,14 @@ allow/deny glob patterns, for every caller or per role (see
   anything with a role's token has that role. Don't expose the server to
   untrusted callers.
 - **The write-operation filter is a name heuristic, not semantic
-  analysis.** A WSDL operation named `ProcessRecord` that actually
-  deletes data would not be caught by the `_looks_like_write()` check.
-  Review `include_operations` / `exclude_operations` explicitly for
-  any adapter pointed at a system where a wrong call has real
-  consequences -- don't rely on the heuristic alone.
+  analysis.** A WSDL operation named `archiveRecord` or `purgeRecords`
+  that deletes data does not start with a write verb, so
+  `_looks_like_write()` does not catch it. The reverse also happens: a
+  read-only `ConvertTemperature` starts with `convert` and is hidden
+  until `allow_write_operations` is turned on. Review
+  `include_operations` / `exclude_operations` explicitly for any adapter
+  pointed at a system where a wrong call has real consequences -- don't
+  rely on the heuristic alone.
 - **No rate limiting.** A misbehaving or malicious caller can call a
   tool as fast as the underlying SOAP service allows.
 - **No XML encryption.** WS-Security Signature authenticates the Body and
@@ -435,7 +509,7 @@ allow/deny glob patterns, for every caller or per role (see
 ## Data flow and privacy
 
 - **No telemetry.** legacy2mcp collects no usage data and phones home to nothing. Every network call it makes is one you configured it to make — verified by checking every outbound HTTP call site in the source before writing this sentence.
-- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url`, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
 - **`legacy2mcp init`'s discovery calls are scoped to what you gave it.** The WSDL path only contacts the URL you passed. The REST path probes the usual OpenAPI/Swagger locations under that URL. `--webpage-url` crawls same-site pages from the URL you passed, bounded by `--max-pages` and `--max-depth`; `--html-file` reads the file you passed and makes no network call. `--db-dialect` connects to the DSN in the environment variable named by `--db-dsn-env` and reads only the system catalog (table and column names); it selects no rows, writes nothing, and records the variable's name, never the DSN. Both the REST and webpage paths follow HTTP redirects, so a server that redirects can send a request to another host. The GitHub/source-code path clones the repo you specify and parses it locally with `ast` — nothing from it is ever executed.
 - **The optional LLM-assist step sends only already-detected, ambiguous fragments — never your repo.** It only runs on the GitHub/source-code path of `legacy2mcp init`, only if you provide an API key, and only sends the specific route names/paths/params the static scan already flagged as ambiguous, not a dump of your source. Skip it entirely with `--scan-only`.
 - **`legacy2mcp discover` reads local files, except `--stored-procs` and `--webpage-url`.** Postman, OpenAPI, HAR, queue and `--html-file` sources never touch the network — they read a file you passed. `--stored-procs` connects to the DSN in the env var you named, the same way the `db` adapter does, only to read the procedure/function catalog. `--webpage-url` fetches the URL you passed and same-site pages linked from it, following HTTP redirects. No raw secret or sampled value is ever written into the resulting `contract.yaml` — see [docs/security.md](security.md).

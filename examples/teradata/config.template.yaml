@@ -1,0 +1,35 @@
+# Teradata: expose only the tables and columns named here.
+#
+#   pip install "legacy2mcp[db-teradata]"
+#   export LEGACY_TERADATA_DSN='{"host": "td.internal", "user": "app", "password": "..."}'
+#   legacy2mcp inspect --config examples/teradata/config.template.yaml
+#
+# Use a Teradata user with only SELECT on the DBC views and these tables.
+# The DSN stays in the environment and is never written to this file or
+# exposed as a tool input.
+
+server:
+  name: legacy-teradata-mcp
+  transport: stdio
+
+adapters:
+  - id: orders
+    type: db
+    enabled: true
+    config:
+      dialect: teradata
+      dsn_env: LEGACY_TERADATA_DSN
+      allow_write_operations: false
+      timeout_seconds: 15
+      tables:
+        - name: ORDERS
+          schema: LEGACY
+          operations: [select]
+          columns: [ID, STATUS, TOTAL, CREATED_AT]
+          filterable_columns: [STATUS]
+          max_rows: 50   # sent to Teradata as TOP n; keep it low
+
+security:
+  audit:
+    enabled: true
+    path: "/var/log/legacy2mcp/audit.log"
