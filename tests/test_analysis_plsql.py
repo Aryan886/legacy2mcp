@@ -437,7 +437,10 @@ def test_invalid_source_does_not_stop_scan(tmp_path):
 def test_walk_recognizes_plsql(tmp_path, extension):
     from legacy2mcp.analysis.walk import walk
 
-    (tmp_path / f"example{extension}").write_text("-- Oracle SQL")
+    (tmp_path / f"example{extension}").write_text(
+        "CREATE OR REPLACE PACKAGE example AS END example;",
+        encoding="utf-8",
+    )
 
     result = walk(tmp_path)
 

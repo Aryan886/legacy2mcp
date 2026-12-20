@@ -28,9 +28,15 @@ A sample report generated from a public open-source app is in
 
 **Oracle PL/SQL** uses a lightweight, dependency-free parser:
 
-- Files: `.pks`, `.pkb`, `.sql`, `.prc` and `.fnc`.
 - Entry points: public package declarations, standalone procedures
   and functions, ORDS REST handlers and Oracle scheduled jobs.
+- Public package routines and standalone procedures/functions appear
+  as `stored_procedure` entry points in the analysis report.
+  `generate` does not wire these entry points into MCP tools.
+- Files with `.pks`, `.pkb`, `.prc` and `.fnc` extensions are recognized
+  as PL/SQL. Generic `.sql` files are analyzed only when their content
+  contains recognizable Oracle-specific syntax. Other SQL files are
+  silently skipped.
 - Side effects: static DML, SELECT queries, outbound HTTP, email,
   queue operations, file access and dynamic SQL.
 - Package specifications and implementations are resolved across
