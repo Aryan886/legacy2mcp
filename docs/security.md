@@ -142,7 +142,53 @@ returned as-is), no pagination state between calls, and no write support at all.
 
 What it does *not* do yet: Kafka and SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
-options beyond what an `amqps://` URL gives pika by default.
+options beyond what an `amqps://` URL gives pika by default. IBM MQ is the
+other broker the adapter speaks: see [Queue adapter (IBM MQ)](#queue-adapter-ibm-mq).
+
+## Queue adapter (IBM MQ)
+
+The same `queue` adapter speaks MQI to IBM MQ through `pymqi`
+(`broker: ibmmq`, `pip install "legacy2mcp[ibmmq]"`, plus IBM's MQ client
+libraries). The rules have the same shape as the RabbitMQ ones:
+
+1. **The model never names a queue or a queue manager.** Each queue listed
+   under `queues:` gets fixed `browse_<queue>` / `put_<queue>` tools, and the
+   queue manager, channel and listener come from config only, so no tool call
+   can reach anything else. Tool inputs use `additionalProperties: false`.
+2. **Putting is a write.** A put tool only exists when the adapter sets
+   `allow_write_operations: true`, and only for queues with `direction: write`
+   or `both`. The body is the tool's arguments as one JSON object, checked
+   against the queue's `fields` and capped at `max_body_bytes`. It goes out with
+   `MQPMO_NO_SYNCPOINT` and `MQFMT_STRING` at CCSID 1208 (UTF-8), so nothing is
+   left in an uncommitted unit of work. The adapter never creates a queue or a
+   queue manager.
+3. **Browse neither consumes nor redelivers.** The read tool opens the queue
+   with `MQOO_BROWSE` and reads with `MQGMO_BROWSE_FIRST` / `MQGMO_BROWSE_NEXT`.
+   No `MQGET` removes a message, no `MQGMO_SYNCPOINT` is set so no unit of work
+   starts, and no message is marked redelivered or has its backout count
+   changed. The messages come back as a snapshot: a live consumer can still take
+   one the instant after the browse reads it.
+4. **Credentials come from the environment.** `user_env` and `password_env`
+   name the variables; the values are read when a call is made and never appear
+   in config, logs or error messages. An error names the queue manager, the
+   listener and the channel, never the password.
+5. **TLS is per channel, not a URL.** `ssl_cipher_spec` sets the channel's
+   `SSLCIPH` on the MQCD; `ssl_key_repository_env` names the environment
+   variable holding the client key repository directory. The key repository's
+   own password, if it has one, stays MQ's to hold (its stash file or
+   `mqclient.ini`), not this adapter's. Certificate subject checking (`SSLPEER`)
+   is not exposed yet: the client validates the queue manager's certificate
+   against the key repository and nothing more.
+6. **Every call is bounded and closes what it opened.** One connection, one
+   operation, then the queue is closed and the connection disconnected, in a
+   worker thread so the event loop is never blocked. The first browse of a call
+   waits at most `timeout_seconds`; the TCP connect timeout is the MQ client's
+   own (`mqclient.ini`), not this adapter's.
+7. **Bodies are decoded as UTF-8.** The adapter does not ask for
+   `MQGMO_CONVERT`, so a message another application put in a different CCSID
+   comes back with replacement characters rather than being converted. Put JSON
+   as UTF-8 (which this adapter does) and this doesn't arise. Consuming for real
+   (a destructive get) is not offered.
 
 ## Redis adapter
 
@@ -509,11 +555,11 @@ allow/deny glob patterns, for every caller or per role (see
 ## Data flow and privacy
 
 - **No telemetry.** legacy2mcp collects no usage data and phones home to nothing. Every network call it makes is one you configured it to make — verified by checking every outbound HTTP call site in the source before writing this sentence.
-- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, RabbitMQ queue calls go to the broker in your `url_env`, IBM MQ queue calls go to the queue manager, channel and listener in your config, and SAP calls go to the application host in the environment variable named by `ashost_env`.
 - **`legacy2mcp init`'s discovery calls are scoped to what you gave it.** The WSDL path only contacts the URL you passed. The REST path probes the usual OpenAPI/Swagger locations under that URL. `--webpage-url` crawls same-site pages from the URL you passed, bounded by `--max-pages` and `--max-depth`; `--html-file` reads the file you passed and makes no network call. `--db-dialect` connects to the DSN in the environment variable named by `--db-dsn-env` and reads only the system catalog (table and column names); it selects no rows, writes nothing, and records the variable's name, never the DSN. Both the REST and webpage paths follow HTTP redirects, so a server that redirects can send a request to another host. The GitHub/source-code path clones the repo you specify and parses it locally with `ast` — nothing from it is ever executed.
 - **The optional LLM-assist step sends only already-detected, ambiguous fragments — never your repo.** It only runs on the GitHub/source-code path of `legacy2mcp init`, only if you provide an API key, and only sends the specific route names/paths/params the static scan already flagged as ambiguous, not a dump of your source. Skip it entirely with `--scan-only`.
 - **`legacy2mcp discover` reads local files, except `--stored-procs` and `--webpage-url`.** Postman, OpenAPI, HAR, queue and `--html-file` sources never touch the network — they read a file you passed. `--stored-procs` connects to the DSN in the env var you named, the same way the `db` adapter does, only to read the procedure/function catalog. `--webpage-url` fetches the URL you passed and same-site pages linked from it, following HTTP redirects. No raw secret or sampled value is ever written into the resulting `contract.yaml` — see [docs/security.md](security.md).
-- **Secrets never live in `config.yaml`.** Passwords, DSNs, broker URLs and API tokens are all referenced by environment-variable name (`password_env`, `dsn_env`, `url_env`, `token_env`) and read at runtime — the YAML stays safe to commit.
+- **Secrets never live in `config.yaml`.** Passwords, DSNs, broker URLs, MQ user names and passwords, key repository paths and API tokens are all referenced by environment-variable name (`password_env`, `dsn_env`, `url_env`, `token_env`, `user_env`, `ssl_key_repository_env`) and read at runtime — the YAML stays safe to commit.
 - **The audit log stays local and is not encrypted at rest.** Every tool call is appended as one JSON line to `security.audit.path`. Arguments are logged as-is — there's no PII redaction; see [docs/security.md](security.md) for the full list of what the audit log does and doesn't do.
 
 
