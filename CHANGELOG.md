@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **SAP ASE (Sybase) database dialect** (#88): `dialect: sybase` reads tables,
+  columns, primary keys, and stored-procedure parameters from the SAP ASE
+  catalogs over optional `pyodbc` (`pip install "legacy2mcp[db-sybase]"`),
+  translates `:name` parameters to ordered `?` placeholders, caps table
+  selects with `SELECT TOP n`, and quotes identifiers with brackets. The SAP
+  ASE ODBC driver (or FreeTDS) must be installed separately.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
