@@ -8,18 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **SOAP service address override** (#240): `service_address` on a SOAP adapter
+  replaces the endpoint address declared in the WSDL without editing the WSDL.
+  The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
+  shows the effective address in each tool's metadata.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
   queries as stored procedures; the Microsoft Access ODBC driver is required.
 - **Next.js server actions** (#243): the JavaScript/TypeScript analyzer now
-  treats a module whose first statement is the `"use server"` directive as a
+  treats a module whose leading directive prologue contains `"use server"` as a
   server-action module and emits one entry point per exported async function,
   kind `http_route` with method `POST`. A server action has no URL, so the
   entry point's `path` stays unset and the action is named
   `POST action <qualname>`: `generate` reports it for review instead of wiring
-  a route that doesn't exist. `"use client"` modules, exported synchronous
-  helpers and the directive inside a function are left alone.
+  a route that doesn't exist, and the proposed tool is named after the exported
+  function (`add_item`) with a `server action has no URL` note, so two actions
+  in one module stay distinguishable. `"use client"` modules, exported
+  synchronous helpers and the directive inside a function are left alone.
 - **NestJS parameter decorators** (#237): the JavaScript/TypeScript
   analyzer now extracts HTTP parameters declared using `@Param()`,
   `@Query()`, and `@Body()`, including parameter names, types, and
@@ -57,6 +63,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
   the parser cannot fully read is flagged, and entry points it could not reach
   (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
+- **`legacy2mcp analyze` reads Ktor routes in Kotlin files**: the analyzer
+  now walks the `routing { }` builder — nesting through `route(…)`,
+  `method(…)` and `authenticate { }` — and reports `get`/`post`/… routes
+  with resolved handlers, authentication and inputs, including same-file
+  `fun Route.x()` groups mounted at a literal prefix. Ktor `HttpClient`
+  calls (`get` reads; `post`/`put`/… and `submitForm` writes;
+  `send`/`exchange` with an unknown operation and no URL) are classified
+  as effects. Routes in the plugin and type-safe authentication builders
+  (`rateLimit(…)`, `resource<T>`, `port(…)`, `authenticateWith(…)` and its
+  variants) are not found. Dynamic paths (`GET /<LEGACY_ORDERS>`), optional
+  or tailcard segments, a wildcard segment, `HEAD`, `OPTIONS` and `QUERY`
+  routes and `handle { }` routes without an `HttpMethod.X` method
+  (shown as `ANY`) are listed for review and never made exposable;
+  optional-authentication-only routes are reported as not authenticated, and
+  on a parse-error file, visible literal-path verb lines without reported
+  routes may be listed by line as a coverage warning, not an inventory.
 - **IBM Db2 LUW database dialect** (#66): the database adapter can connect
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
@@ -64,12 +86,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Teradata database dialect** (#90): the database adapter can connect
   through the optional `teradatasql` driver, introspect tables (including
   NoPI tables), columns and SQL and external stored procedures from the `DBC`
-  views (primary keys from the primary index for now), and bind named query
-  values positionally. Catalog reads use the access-restricted `VX` views.
-  External procedures are untested against a live system. `max_rows` is
-  applied after rows are fetched, so the docs and the example config advise
-  a low cap (50) on large tables. DSNs remain environment-only, and the core
-  install does not import the driver.
+  views (primary keys from the primary index, partitioned or not, for now),
+  and bind named query values positionally. Catalog reads use the
+  access-restricted `VX` views.
+  External procedures are untested against a live system. Table selects
+  send `max_rows` as `TOP n`, and the docs and the example config still
+  advise a low cap (50) on large tables. DSNs remain environment-only, and
+  the core install does not import the driver.
 - **Firebird database dialect** (#92): the database adapter can connect
   through the optional `firebird-driver`, introspect user tables, columns,
   primary keys and stored procedures from the `RDB$` catalogs, and bind
@@ -213,6 +236,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Table selects send the row cap to the database** (#248): `select_<table>`
+  tools now write `min(limit, max_rows)` into the query through a new
+  per-dialect `DbDialect.limit_select()` hook, so the database stops early
+  instead of returning every matching row: `LIMIT n` on Postgres, MySQL and
+  SQLite, `FETCH FIRST n ROWS ONLY` on Db2, `TOP (n)` on SQL Server, `TOP n`
+  on Access, Teradata, SQL Anywhere and OpenEdge, and `FIRST n` on
+  Firebird. Oracle keeps the SQL unchanged for now. Rows are still capped in
+  Python afterwards, and named queries are not rewritten.
 - **`analyze` reads argparse `add_argument()` calls**: a sub-command's
   params are now its own arguments (`config`, `log_level`, ...) with their
   type and whether they're required, instead of the handler's `args`. This
@@ -241,9 +272,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and Postman generators, so an operation named `processX` or `convertX` now
   rates as a write in `analyze` reports too.
 
+- **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
+  `@router.get(path="/orders")` are now detected like their positional forms;
+  a non-literal value is still skipped.
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
+- **Postgres named queries with a literal `%`**: a `LIKE 'rush%'` in a
+  `queries:` entry is now doubled before psycopg sees it, instead of failing
+  as a bad placeholder.
 
 - **REST endpoints with a non-GET method and no `write: true`** were exposed
   even with `allow_write_operations: false`. A POST, PUT, PATCH or DELETE
