@@ -443,7 +443,6 @@ class FakeStompConnection:
         auto_decode=True,
         heartbeats=(0, 0),
         reconnect_attempts_max=3,
-        **kwargs,
     ):
         self.host_and_ports = host_and_ports
         self.timeout = timeout
