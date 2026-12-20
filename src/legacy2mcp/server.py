@@ -26,6 +26,7 @@ from mcp.server.stdio import stdio_server
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.adapters.cassandra_adapter import CassandraAdapter
 from legacy2mcp.adapters.db_adapter import DbAdapter
+from legacy2mcp.adapters.edi_adapter import EdiAdapter
 from legacy2mcp.adapters.elasticsearch_adapter import ElasticsearchAdapter
 from legacy2mcp.adapters.graphql_adapter import GraphQLAdapter
 from legacy2mcp.adapters.jms_adapter import JmsAdapter
@@ -70,6 +71,8 @@ def build_adapter(adapter_config: AdapterConfig) -> BaseAdapter:
 
     if adapter_config.type == "cassandra":
         return CassandraAdapter(adapter_config.id, adapter_config.cassandra_settings())
+    if adapter_config.type == "edi":
+        return EdiAdapter(adapter_config.id, adapter_config.edi_settings())
     raise ValueError(f"Unknown adapter type: '{adapter_config.type}'")
 
 
