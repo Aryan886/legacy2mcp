@@ -75,10 +75,10 @@ envelopes. With `digest: false`, the envelope uses `PasswordText`; with
 `digest: true`, it sends a password digest, nonce, and timestamp. In both modes
 the source password comes only from `password_env`. A digest does not encrypt
 the message, so use TLS in either mode. PasswordText is refused when the WSDL
-URL or a SOAP service address uses plain HTTP. A local WSDL is allowed when its
-service addresses use HTTPS. HTTPS-to-HTTP redirects are also refused before
-Requests follows them, so a PasswordText envelope is never sent on the
-downgraded connection.
+URL, the WSDL's service address, or a configured `service_address` override
+uses plain HTTP. A local WSDL is allowed when its service addresses use HTTPS.
+HTTPS-to-HTTP redirects are also refused before Requests follows them, so a
+PasswordText envelope is never sent on the downgraded connection.
 
 Install the optional dependency before enabling XML Signature:
 
@@ -682,6 +682,7 @@ against a live SAP system. Start from
 | Key | Default | Meaning |
 |---|---|---|
 | `adapters[].config.wsdl_url` | — | WSDL location (`http(s)://…?wsdl` or a file path) |
+| `adapters[].config.service_address` | unset | optional endpoint override for SOAP calls; replaces the address in the WSDL without editing it. An `http://` override is refused when PasswordText is configured |
 | `adapters[].config.auth` | `{type: none}` | `none`, `{type: basic, username, password_env}`, or `{type: oauth2, file: "auth.json"}` |
 | `adapters[].config.tls.client_cert_env` | unset | env var containing the client certificate file path; requires `client_key_env` |
 | `adapters[].config.tls.client_key_env` | unset | env var containing the unencrypted client private-key file path |

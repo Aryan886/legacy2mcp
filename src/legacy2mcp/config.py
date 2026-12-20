@@ -232,6 +232,9 @@ class SoapWsseSettings(BaseModel):
 
 class SoapAdapterSettings(BaseModel):
     wsdl_url: str
+    # Optional endpoint override for SOAP calls. Useful when the WSDL was
+    # generated against another host, such as a shared login server.
+    service_address: str | None = None
     auth: SoapAuthConfig = Field(default_factory=NoAuthConfig)
     tls: SoapTlsSettings | None = None
     wsse: SoapWsseSettings = Field(default_factory=SoapWsseSettings)
@@ -241,6 +244,13 @@ class SoapAdapterSettings(BaseModel):
     # Delete/Cancel/...) require this flag before they're exposed at all.
     allow_write_operations: bool = False
     timeout_seconds: float = 15.0
+
+    @field_validator("service_address")
+    @classmethod
+    def validate_service_address(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or any(ch.isspace() for ch in value)):
+            raise ValueError("service_address must be a non-empty URL without whitespace")
+        return value
 
 
 class DbTableSettings(BaseModel):
