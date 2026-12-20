@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-20
+
 ### Added
 - **`legacy2mcp start` and `legacy2mcp doctor`**: `start` asks what you have
   (a codebase, a WSDL, a REST API or a website) and runs the matching
