@@ -260,6 +260,14 @@ See the [security model](docs/security.md).
 
 See [AUTHORS](AUTHORS) and [MAINTAINERS.md](MAINTAINERS.md).
 
+### Contributors
+
+Thank you to everyone who has contributed code, docs and fixes to legacy2mcp:
+
+[@anshgandhi68-sys](https://github.com/anshgandhi68-sys) · [@austinchennn](https://github.com/austinchennn) · [@Barathkumar-17](https://github.com/Barathkumar-17) · [@beartester34](https://github.com/beartester34) · [@dannytungadi5](https://github.com/dannytungadi5) · [@goul4rt](https://github.com/goul4rt) · [@Jass-pvt](https://github.com/Jass-pvt) · [@jeffrey-theog06](https://github.com/jeffrey-theog06) · [@Kakacat-dot](https://github.com/Kakacat-dot) · [@kvithayathil](https://github.com/kvithayathil) · [@Mahnoor-Zaffar](https://github.com/Mahnoor-Zaffar) · [@Mr-Neutr0n](https://github.com/Mr-Neutr0n) · [@NIKHIL2K5](https://github.com/NIKHIL2K5) · [@O1sumitkumar](https://github.com/O1sumitkumar) · [@pantha704](https://github.com/pantha704) · [@prakashsam25](https://github.com/prakashsam25) · [@rahulsjha](https://github.com/rahulsjha) · [@RAZUMHUB](https://github.com/RAZUMHUB) · [@RjyavardhanSingh](https://github.com/RjyavardhanSingh) · [@ShaanGS](https://github.com/ShaanGS) · [@Skeletor-Pirate](https://github.com/Skeletor-Pirate) · [@Surya9918](https://github.com/Surya9918) · [@tyza66](https://github.com/tyza66) · [@Utkaris](https://github.com/Utkaris) · [@Vamsi-2581](https://github.com/Vamsi-2581) · [@VISHNU0906](https://github.com/VISHNU0906) · [@xerxes0001](https://github.com/xerxes0001)
+
+See the full list on the [contributors graph](https://github.com/OWASP/legacy2mcp/graphs/contributors). If legacy2mcp helps you, a ⭐ on the repo helps others find it.
+
 ## How to cite
 
 Use GitHub's "Cite this repository" button ([CITATION.cff](CITATION.cff)), or:
