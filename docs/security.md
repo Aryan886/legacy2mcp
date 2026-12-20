@@ -599,7 +599,6 @@ allow/deny glob patterns, for every caller or per role (see
 - **Secrets never live in `config.yaml`.** Passwords, DSNs, broker URLs, MQ user names and passwords, key repository paths and API tokens are all referenced by environment-variable name (`password_env`, `dsn_env`, `url_env`, `token_env`, `user_env`, `ssl_key_repository_env`) and read at runtime — the YAML stays safe to commit.
 - **The audit log stays local and is not encrypted at rest.** Every tool call is appended as one JSON line to `security.audit.path`. Arguments are logged as-is — there's no PII redaction; see [docs/security.md](security.md) for the full list of what the audit log does and doesn't do.
 
-
 ## Reporting a vulnerability
 
 Report vulnerabilities privately, not in a public issue. Use the

@@ -536,15 +536,6 @@ without the adapter prefix:
 
 ```bash
 pip install "legacy2mcp[jms]"   # adds stomp.py
-## Point it at an IBM MQ queue
-
-The same `queue` adapter speaks MQI to IBM MQ through
-[`pymqi`](https://pypi.org/project/pymqi/), with `broker: ibmmq`. IBM MQ uses
-its own words for the two tools, so they are `browse_<queue>` and
-`put_<queue>`.
-
-```bash
-pip install "legacy2mcp[ibmmq]"   # adds pymqi; the MQ client libraries must be installed too
 ```
 
 ```yaml
@@ -599,6 +590,21 @@ Each destination gets fixed tools; none of them takes a destination name:
 Every call opens its own connection and closes it when done. A template lives
 at [`examples/jms/config.template.yaml`](../examples/jms/config.template.yaml).
 See [security.md](security.md#jms-adapter) for the safety model.
+
+## Point it at an IBM MQ queue
+
+The same `queue` adapter speaks MQI to IBM MQ through
+[`pymqi`](https://pypi.org/project/pymqi/), with `broker: ibmmq`. IBM MQ uses
+its own words for the two tools, so they are `browse_<queue>` and
+`put_<queue>`.
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # adds pymqi; the MQ client libraries must be installed too
+```
+
+```yaml
+# config.yaml
+adapters:
   - id: orders_mq
     type: queue
     config:
