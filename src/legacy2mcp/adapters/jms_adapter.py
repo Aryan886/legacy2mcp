@@ -213,7 +213,11 @@ class _StompListener:
                 lambda: self._receipt or self._error is not None or self._disconnected,
                 timeout=timeout,
             )
-            return self._receipt and self._error is None and not self._disconnected
+            if self._error is not None:
+                return False
+            # A broker may close the TCP connection right after sending the
+            # RECEIPT; that does not undo the confirmed send.
+            return self._receipt
 
     def wait_messages(self, timeout: float) -> list[JmsMessage]:
         with self._condition:
@@ -306,6 +310,7 @@ class StompBroker:
                 timeout=self.settings.timeout_seconds,
                 auto_decode=False,
                 heartbeats=(0, 0),
+                reconnect_attempts_max=1,
             )
             if target.use_ssl:
                 conn.set_ssl(for_hosts=[(target.host, target.port)])

@@ -434,12 +434,22 @@ class FakeStompConnection:
     connect_blocks: bool = False
     send_error: bytes | None = None
     send_silent: bool = False
+    send_disconnect_after_receipt: bool = False
 
-    def __init__(self, host_and_ports=None, timeout=None, auto_decode=True, heartbeats=(0, 0)):
+    def __init__(
+        self,
+        host_and_ports=None,
+        timeout=None,
+        auto_decode=True,
+        heartbeats=(0, 0),
+        reconnect_attempts_max=3,
+        **kwargs,
+    ):
         self.host_and_ports = host_and_ports
         self.timeout = timeout
         self.auto_decode = auto_decode
         self.heartbeats = heartbeats
+        self.reconnect_attempts_max = reconnect_attempts_max
         self.ssl_hosts = None
         self.listener = None
         self.connected = None
@@ -494,6 +504,8 @@ class FakeStompConnection:
         elif not FakeStompConnection.send_silent:
             receipt_id = (headers or {}).get("receipt", "")
             listener.on_receipt(FakeFrame(headers={"receipt-id": receipt_id}))
+            if FakeStompConnection.send_disconnect_after_receipt:
+                listener.on_disconnected()
 
     def disconnect(self):
         self.disconnected = True
@@ -508,6 +520,7 @@ def fake_stomp(monkeypatch):
     FakeStompConnection.connect_blocks = False
     FakeStompConnection.send_error = None
     FakeStompConnection.send_silent = False
+    FakeStompConnection.send_disconnect_after_receipt = False
     module = types.SimpleNamespace(
         Connection12=FakeStompConnection,
         ConnectionListener=FakeConnectionListener,
@@ -525,6 +538,7 @@ def test_non_tls_stomp_url_connects_with_credentials(fake_stomp, monkeypatch):
     [conn] = fake_stomp.instances
     assert conn.host_and_ports == [("broker.example", 61613)]
     assert conn.connected == {"username": "user", "passcode": "p@ss", "wait": False}
+    assert conn.reconnect_attempts_max == 1
     assert conn.ssl_hosts is None
     assert conn.sent[0][:3] == ("/queue/order-events", b"{}", "application/json")
     assert conn.sent[0][3]["receipt"].startswith("legacy2mcp-")
@@ -643,6 +657,15 @@ def test_stomp_send_times_out_without_a_receipt(fake_stomp, monkeypatch):
 
     with pytest.raises(AdapterError, match="was not confirmed by the broker within 0.05s"):
         StompBroker(_settings(timeout_seconds=0.05)).send("/queue/order-events", b"{}")
+
+
+def test_stomp_send_succeeds_when_the_broker_closes_after_its_receipt(fake_stomp, monkeypatch):
+    monkeypatch.setenv("ORDERS_JMS_URL", "stomp://broker.example:61613")
+    fake_stomp.send_disconnect_after_receipt = True
+
+    StompBroker(_settings()).send("/queue/order-events", b"{}")
+
+    assert fake_stomp.instances[0].sent[0][3]["receipt"].startswith("legacy2mcp-")
 
 
 def test_stomp_connect_handshake_times_out(fake_stomp, monkeypatch):
