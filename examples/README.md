@@ -96,6 +96,22 @@ legacy2mcp inspect --config examples/queue/config.template.yaml
 The adapter never creates a queue, so declare `order-events` on the broker
 first (for example from the RabbitMQ management UI) before calling a tool.
 
+## Queues (IBM MQ)
+
+| File | What it shows |
+|------|---------------|
+| [`ibmmq/config.template.yaml`](ibmmq/config.template.yaml) | **Production-shaped template**: IBM MQ queues browsed without removing anything, put tools kept off until `allow_write_operations: true`, credentials from environment variables, and TLS through the channel's SSLCIPH |
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # plus IBM's MQ client libraries
+export MQ_USER=app MQ_PASSWORD=passw0rd
+legacy2mcp inspect --config examples/ibmmq/config.template.yaml
+```
+
+The adapter never creates a queue or a queue manager, so define `ORDERS.IN`
+on `QM1` first. For a local queue manager to try it against, IBM's developer
+container publishes `QM1` with the `DEV.APP.SVRCONN` channel and an `app` user.
+
 ## Key-value stores (Redis)
 
 | File | What it shows |
