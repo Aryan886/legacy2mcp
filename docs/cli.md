@@ -71,6 +71,9 @@ FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
 
+For MuleSoft APIs, see [Connect a MuleSoft API](connecting/mulesoft.md) for
+the OpenAPI discovery workflow, RAML limitations, and tested-system details.
+
 Salesforce orgs describe their SOAP API in a WSDL generated per org, and publish
 no OpenAPI document at all. See
 [Connect a Salesforce org](connecting/salesforce.md) for what `init --wsdl-url`
