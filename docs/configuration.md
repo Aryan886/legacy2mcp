@@ -532,6 +532,65 @@ without the adapter prefix:
       denied_tool_patterns: ["peek_audit_*"]
 ```
 
+## Point it at a JMS queue or topic
+
+```bash
+pip install "legacy2mcp[jms]"   # adds stomp.py
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_jms
+    type: jms
+    config:
+      url_env: ORDERS_JMS_URL        # stomp:// or stomp+ssl:// URL, never in the YAML
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      destinations:
+        - name: order-events
+          kind: queue                # queue or topic; topics are send-only
+          direction: both            # read -> browse, write -> send, both -> both
+          max_messages: 10
+          browse: true               # false: no browse tool for this queue (see below)
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+        - name: events
+          kind: topic
+          direction: write
+          fields:
+            - { name: kind, type: string, required: true }
+```
+
+`url_env` holds a `stomp://user:pass@host:port` or
+`stomp+ssl://user:pass@host:port` URL, read from the environment on each call.
+Default ports are 61613 for STOMP and 61614 for STOMP over TLS. The URL is
+never placed in the YAML or logs.
+
+Each destination gets fixed tools; none of them takes a destination name:
+
+- **`orders_jms_browse_order_events`** (read-only, for queue destinations with
+  `read` or `both`) subscribes with client acknowledgement, collects up to
+  `max_messages` messages, then closes without acknowledging them. The broker
+  requeues unacknowledged messages when the connection closes, which can mark
+  them `redelivered` and count toward a broker delivery limit. The tool
+  description says so. Set `browse: false` on a queue where that matters.
+  `truncated` is true when the browse stopped at its limit. Bodies over
+  `max_body_bytes` are cut short and flagged `body_truncated`.
+- **`orders_jms_send_order_events`** (a write, for queues and topics with
+  `write` or `both`) only exists with `allow_write_operations: true`. Its
+  arguments are the destination's `fields`, sent as one JSON message. The
+  call waits for the broker's STOMP `RECEIPT` before reporting success, and a
+  broker `ERROR` or a missing receipt within `timeout_seconds` raises
+  `AdapterError`. Topics are send-only because browsing a topic only sees
+  messages published after subscribing unless a durable subscription exists.
+
+Every call opens its own connection and closes it when done. A template lives
+at [`examples/jms/config.template.yaml`](../examples/jms/config.template.yaml).
+See [security.md](security.md#jms-adapter) for the safety model.
+
 ## Point it at a Redis key space
 
 ```bash
@@ -800,7 +859,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `jms`, `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -912,6 +971,21 @@ to use `auth` and environment variables, independently of this media type.
 | `adapters[].config.queues[].max_messages` | `10` | most messages one peek returns |
 | `adapters[].config.queues[].peek` | `true` | `false` drops this queue's peek tool (a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`) |
 | `adapters[].config.queues[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the publish tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
+
+**JMS adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.url_env` | — | env var holding the `stomp://` or `stomp+ssl://` URL |
+| `adapters[].config.allow_write_operations` | `false` | expose the send tools |
+| `adapters[].config.timeout_seconds` | `5` | STOMP connect handshake, browse wait, and send receipt wait |
+| `adapters[].config.max_body_bytes` | `65536` | largest body a send publishes; longer browsed bodies are cut short |
+| `adapters[].config.destinations[].name` / `.description` | — | one allowlisted destination |
+| `adapters[].config.destinations[].kind` | `queue` | `queue` or `topic`; topics are send-only |
+| `adapters[].config.destinations[].direction` | `both` | `read` (browse tool), `write` (send tool), or `both`; topics require `write` |
+| `adapters[].config.destinations[].max_messages` | `10` | most messages one browse returns |
+| `adapters[].config.destinations[].browse` | `true` | `false` drops this destination's browse tool (browsing requeues unacknowledged messages) |
+| `adapters[].config.destinations[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the send tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
 
 **GraphQL adapter config:**
 

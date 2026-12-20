@@ -208,7 +208,10 @@ See the [security model](docs/security.md).
 > works too: save it from the browser and pass it as `--html-file`. See the
 > [CLI guide](docs/cli.md). RabbitMQ queues can be served too, with
 > read-only peek and opt-in publish tools: see
-> [Configuration](docs/configuration.md#point-it-at-a-rabbitmq-queue). Redis
+> [Configuration](docs/configuration.md#point-it-at-a-rabbitmq-queue). JMS
+> queues and topics (ActiveMQ / Artemis over STOMP) work the same way, with
+> allowlisted destinations, read-only browse and opt-in send tools: see
+> [Configuration](docs/configuration.md#point-it-at-a-jms-queue-or-topic). Redis
 > keys work the same way: allowlisted patterns, read-only by default, with
 > opt-in writes: see
 > [Configuration](docs/configuration.md#point-it-at-a-redis-key-space). A

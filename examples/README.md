@@ -96,6 +96,21 @@ legacy2mcp inspect --config examples/queue/config.template.yaml
 The adapter never creates a queue, so declare `order-events` on the broker
 first (for example from the RabbitMQ management UI) before calling a tool.
 
+## Queues and topics (JMS)
+
+| File | What it shows |
+|------|---------------|
+| [`jms/config.template.yaml`](jms/config.template.yaml) | **Production-shaped template**: allowlisted JMS queues and topics over STOMP, read-only browse tools, send tools kept off until `allow_write_operations: true`, and audit logging |
+
+```bash
+pip install "legacy2mcp[jms]"
+export ORDERS_JMS_URL=stomp://user:***@localhost:61613
+legacy2mcp inspect --config examples/jms/config.template.yaml
+```
+
+The adapter does not create destinations; declare `order-events` and the
+others on the broker first. Topics are send-only.
+
 ## Key-value stores (Redis)
 
 | File | What it shows |

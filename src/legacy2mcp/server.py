@@ -28,6 +28,7 @@ from legacy2mcp.adapters.cassandra_adapter import CassandraAdapter
 from legacy2mcp.adapters.db_adapter import DbAdapter
 from legacy2mcp.adapters.elasticsearch_adapter import ElasticsearchAdapter
 from legacy2mcp.adapters.graphql_adapter import GraphQLAdapter
+from legacy2mcp.adapters.jms_adapter import JmsAdapter
 from legacy2mcp.adapters.queue_adapter import QueueAdapter
 from legacy2mcp.adapters.redis_adapter import RedisAdapter
 from legacy2mcp.adapters.rest_adapter import RestAdapter
@@ -56,6 +57,8 @@ def build_adapter(adapter_config: AdapterConfig) -> BaseAdapter:
         return RestAdapter(adapter_config.id, adapter_config.rest_settings())
     if adapter_config.type == "queue":
         return QueueAdapter(adapter_config.id, adapter_config.queue_settings())
+    if adapter_config.type == "jms":
+        return JmsAdapter(adapter_config.id, adapter_config.jms_settings())
     if adapter_config.type == "graphql":
         return GraphQLAdapter(adapter_config.id, adapter_config.graphql_settings())
     if adapter_config.type == "elasticsearch":
