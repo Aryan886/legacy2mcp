@@ -166,7 +166,7 @@ adapters:
           params:
             - { name: status, type: string, required: true }
             - { name: since, type: string, required: true }
-      procedures:                   # postgres only so far
+      procedures:                   # postgres and mssql so far
         - name: orders_by_status    # a function: rows come back
           read_only: true           # runs in a read-only transaction
         - name: apply_discount      # a write: hidden unless allow_write_operations
@@ -213,7 +213,7 @@ PyMySQL would verify nothing. Any other option is an error. A table's `schema` i
 name, and defaults to the DSN's database. Unless `allow_write_operations: true`, the
 session is set `READ ONLY` when it opens, so the server itself refuses any statement that
 would change data or schema. `discover --stored-procs` reads MySQL's procedures and
-functions, but `procedures:` is Postgres-only so far. `information_schema.ROUTINES` only
+functions, but `procedures:` is Postgres and SQL Server only so far. `information_schema.ROUTINES` only
 lists the routines the user may run, so a user granted `SELECT` alone finds none: grant it
 `EXECUTE` on the database (or the global `SHOW_ROUTINE` on MySQL 8.0.20 and later) for discovery.
 
@@ -228,7 +228,7 @@ spelling, normally upper case (`[ID, STATUS]`).
 for example `DATABASE=LEGACY;HOSTNAME=db.internal;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=...`.
 Leave `schema` unset to use Db2's `CURRENT SCHEMA`. Tables, columns and stored procedures
 are read from the `SYSCAT` catalog; `discover --stored-procs` supports LUW procedures,
-while exposing configured `procedures:` for calls remains Postgres-only. Use a Db2 role
+while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a Db2 role
 with only the catalog and table `SELECT` privileges the MCP server needs: Db2 has no
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
@@ -245,7 +245,7 @@ Teradata is not always unique.
 `DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
 plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
 procedures and their parameters (external procedures have not been tested against a live
-system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+system yet), while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a
 Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
 needs: the adapter is read-only by default, but the database grants are what enforce it.
 A table select sends its row cap to Teradata as `TOP n`, so the database stops after that
@@ -299,7 +299,7 @@ come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
 columns come from `sysindexes` and `index_col()`, because ASE only fills the
 legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
 supports ASE procedures, while exposing configured `procedures:` for calls
-remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
+is Postgres and SQL Server only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -325,6 +325,31 @@ and Postgres refuses any table write it attempts (a read-only transaction doesn'
 everything, e.g. `nextval()` on a sequence or calls out to other systems). Overloaded
 procedures, parameters with no name, and procedures that `COMMIT` or `ROLLBACK` themselves
 (the call runs inside the driver's transaction) aren't supported yet.
+
+On `dialect: mssql` (default schema `dbo`) a few things work differently, because T-SQL does:
+
+- An `OUTPUT` parameter is `INOUT`: the tool accepts a value for it but never requires one,
+  and passes `NULL` when it's left out. Its value comes back in the result, read through a
+  declared variable, so a procedure that also `SELECT`s rows of its own still returns just
+  its `OUTPUT` values:
+
+  ```sql
+  CREATE PROCEDURE dbo.apply_discount @order_id int, @pct decimal(5, 2),
+      @note nvarchar(200) OUTPUT, @new_total decimal(10, 2) OUTPUT AS ...
+  ```
+
+  ```text
+  orders_proc_apply_discount({"order_id": 1, "pct": 10, "note": "vip"})
+  -> {"note": "vip (-10%)", "new_total": "9.45"}
+  ```
+
+- Every other parameter is required. SQL Server keeps a T-SQL parameter's default in the
+  procedure's source, not the catalog, so the tool can't tell which ones have one.
+- A table-valued function's rows come back like a Postgres function's. A scalar function
+  comes back as one row with one column named after the function.
+- `read_only: true` rolls the call back instead of committing it, since SQL Server has no
+  read-only transaction (see [security.md](security.md)).
+- Table-valued, `cursor` and `sql_variant` parameters aren't supported.
 
 Columns are introspected from the live schema at startup, the same way SOAP operation
 schemas come from the WSDL -- there's nothing to hand-maintain. **There is no path from

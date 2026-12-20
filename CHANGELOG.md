@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **SQL Server stored procedures** (#10): `procedures:` now works on `dialect: mssql`.
+  A procedure runs through `EXEC` with every value bound, its `OUTPUT` parameters come back
+  in the result through declared variables (even when the procedure `SELECT`s rows of its
+  own), and table-valued and scalar functions return rows. SQL Server has no read-only
+  transaction, so a `read_only` call is rolled back instead of committed.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`

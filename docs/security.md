@@ -29,7 +29,7 @@ this.
    or `FETCH FIRST`) on every dialect except Oracle, which doesn't
    yet.
 6. **Stored procedures are allowlisted by name in config, and the LLM
-   never names one** (Postgres only so far). Each entry under
+   never names one** (Postgres and SQL Server so far). Each entry under
    `procedures:` is a fixed `proc_<name>` tool. Its name must be a plain
    identifier, must match exactly one routine in the live catalog (an
    overloaded name is refused), and is quoted and schema-qualified in the
@@ -41,6 +41,12 @@ this.
    refuses any table write the procedure attempts anyway -- though not
    every side effect (a sequence's `nextval()`, calls to other systems),
    so mark a procedure `read_only` only when you know what it does.
+   SQL Server has no read-only transaction, so a `read_only` call there
+   is rolled back instead of committed; a procedure that issues its own
+   `COMMIT` or reaches outside the database (linked servers, mail) can
+   still make a change stick. On SQL Server a parameter name goes into
+   the `EXEC` text unquoted (T-SQL can't delimit one), so only names made
+   of letters, digits and `_` are accepted.
 7. **A SQLite file is opened read-only unless `allow_write_operations:
    true`.** With writes off, SQLite itself refuses any statement that
    would change the file, so a named query that writes without being
