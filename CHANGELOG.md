@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **`legacy2mcp start` and `legacy2mcp doctor`**: `start` asks what you have
+  (a codebase, a WSDL, a REST API or a website) and runs the matching
+  `analyze` or `init` command, printing it so the real command is learnt
+  along the way. `doctor` checks Python, the core packages, the analyze
+  extra and database drivers, prints the exact install command for anything
+  missing, and with `--config` checks that a config loads. It exits 1 only
+  for problems that stop legacy2mcp working; missing optional extras are
+  warnings.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
@@ -266,6 +274,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **`web.xml` from a scanned repository is parsed as untrusted input**: a
+  document that declares entities (billion laughs, XXE) or isn't UTF-8 is
+  skipped, and `defusedxml` (now in the `analyze` extra) parses the rest
+  when installed. Without it the standard library parser is used, so an
+  older install keeps its servlet mappings.
+- **Table selects re-check filter names** against the table's allowlisted
+  columns before they reach the SQL text, instead of relying on the tool's
+  input schema alone.
 - **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
   `@router.get(path="/orders")` are now detected like their positional forms;
   a non-literal value is still skipped.

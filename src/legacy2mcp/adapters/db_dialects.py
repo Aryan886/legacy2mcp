@@ -774,7 +774,7 @@ class TeradataDialect(DbDialect):
     def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
         index_types = ", ".join("?" for _ in self.primary_key_index_types)
         sql = (
-            "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "
+            "SELECT TRIM(c.ColumnName), TRIM(c.ColumnType), c.Nullable, c.DefaultValue, c.IdColType, "  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
             "CASE WHEN EXISTS ("
             "  SELECT 1 FROM DBC.IndicesVX i "
             "  WHERE i.DatabaseName = c.DatabaseName AND i.TableName = c.TableName "
@@ -865,7 +865,7 @@ class FirebirdDialect(DbDialect):
 
     def introspect_columns(self, conn: Any, table: str, db_schema: str | None) -> list[ColumnInfo]:
         sql = (
-            f"SELECT TRIM(rf.rdb$field_name), {_FIREBIRD_SQL_TYPE}, "
+            f"SELECT TRIM(rf.rdb$field_name), {_FIREBIRD_SQL_TYPE}, "  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
             "CASE WHEN COALESCE(rf.rdb$null_flag, f.rdb$null_flag, 0) = 1 THEN 0 ELSE 1 END, "
             "CASE WHEN rf.rdb$default_source IS NOT NULL OR f.rdb$default_source IS NOT NULL "
             "  OR f.rdb$computed_source IS NOT NULL OR rf.rdb$identity_type IS NOT NULL "
@@ -899,7 +899,7 @@ class FirebirdDialect(DbDialect):
 
     def introspect_stored_procedures(self, conn: Any, db_schema: str | None) -> list[ProcedureInfo]:
         sql = (
-            "SELECT CASE WHEN p.rdb$package_name IS NULL THEN TRIM(p.rdb$procedure_name) "
+            "SELECT CASE WHEN p.rdb$package_name IS NULL THEN TRIM(p.rdb$procedure_name) "  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
             "  ELSE TRIM(p.rdb$package_name) || '.' || TRIM(p.rdb$procedure_name) END, "
             "'PROCEDURE', "
             f"TRIM(pp.rdb$parameter_name), {_FIREBIRD_SQL_TYPE}, "
@@ -1167,7 +1167,7 @@ class SqliteDialect(DbDialect):
         # LIKE wildcard, hence the ESCAPE: without it a table called
         # "sqlitedata" would be left out too.
         sql = (
-            f"SELECT name FROM {self.qualify('sqlite_master', db_schema)} "
+            f"SELECT name FROM {self.qualify('sqlite_master', db_schema)} "  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
             "WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
             "ORDER BY name"
         )
