@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   translates `:name` parameters to ordered `?` placeholders, caps table
   selects with `SELECT TOP n`, and quotes identifiers with brackets. The SAP
   ASE ODBC driver (or FreeTDS) must be installed separately.
+- **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
+  index search and document retrieval with allowlisted returned fields.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved

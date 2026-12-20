@@ -94,6 +94,8 @@ wsse = ["xmlsec>=1.3,<2", "zeep>=4.3,<5"]
 # query from a mutation and build its input schema. HTTP goes through
 # `requests` (already core).
 graphql = ["graphql-core>=3.2,<4"]
+elasticsearch = ["elasticsearch>=8,<10"]
+opensearch = ["opensearch-py>=2,<4"]
 # `legacy2mcp init`'s AI assist and `analyze --provider openai` are plain
 # HTTP calls via `requests` (already core). `analyze --provider anthropic`
 # uses the official Anthropic SDK, installed only with this extra.
