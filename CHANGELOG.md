@@ -63,6 +63,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Stripe, Kafka/JMS/RabbitMQ side effects. `.kt` and `.kts` files are scanned; a file
   the parser cannot fully read is flagged, and entry points it could not reach
   (`@*Mapping` and `@Scheduled`, up to five lines) are reported by line.
+- **`legacy2mcp analyze` reads Ktor routes in Kotlin files**: the analyzer
+  now walks the `routing { }` builder — nesting through `route(…)`,
+  `method(…)` and `authenticate { }` — and reports `get`/`post`/… routes
+  with resolved handlers, authentication and inputs, including same-file
+  `fun Route.x()` groups mounted at a literal prefix. Ktor `HttpClient`
+  calls (`get` reads; `post`/`put`/… and `submitForm` writes;
+  `send`/`exchange` with an unknown operation and no URL) are classified
+  as effects. Routes in the plugin and type-safe authentication builders
+  (`rateLimit(…)`, `resource<T>`, `port(…)`, `authenticateWith(…)` and its
+  variants) are not found. Dynamic paths (`GET /<LEGACY_ORDERS>`), optional
+  or tailcard segments, a wildcard segment, `HEAD`, `OPTIONS` and `QUERY`
+  routes and `handle { }` routes without an `HttpMethod.X` method
+  (shown as `ANY`) are listed for review and never made exposable;
+  optional-authentication-only routes are reported as not authenticated, and
+  on a parse-error file, visible literal-path verb lines without reported
+  routes may be listed by line as a coverage warning, not an inventory.
 - **IBM Db2 LUW database dialect** (#66): the database adapter can connect
   through the optional `ibm_db` driver, introspect tables, columns and stored
   procedures from `SYSCAT`, and bind named query values positionally. DSNs
