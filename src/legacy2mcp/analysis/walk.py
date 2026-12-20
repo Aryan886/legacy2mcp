@@ -31,6 +31,11 @@ LANGUAGE_BY_EXT = {
     ".java": "java",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".pks": "plsql",
+    ".pkb": "plsql",
+    ".sql": "plsql",
+    ".prc": "plsql",
+    ".fnc": "plsql",
 }
 
 # Never application code, whatever the ignore files say.

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+
+- **Oracle PL/SQL source analyzer** (#80): detects public package
+  procedures and functions, ORDS REST handlers, `DBMS_SCHEDULER`
+  and `DBMS_JOB` jobs. Resolves calls across package files and traces
+  database, HTTP, email, queue and filesystem side effects with
+  source locations. Dynamic SQL and database row locks are flagged
+  for review. Includes regression tests and a PL/SQL billing fixture;
+  requires no Oracle connection or additional parser dependency.
+
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved

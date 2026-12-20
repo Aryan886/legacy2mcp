@@ -30,7 +30,7 @@ SIDE_EFFECT_KINDS = ("db", "http_out", "email", "payment", "queue", "file", "aut
 RISK_LEVELS = ("read_only", "low_risk_write", "high_risk")
 
 # Entry-point kinds the flow tracer (M3) starts from.
-ENTRY_POINT_KINDS = ("http_route", "cli_command", "scheduled_job", "message_handler")
+ENTRY_POINT_KINDS = ("http_route", "cli_command", "scheduled_job", "message_handler", "stored_procedure")
 
 
 @dataclass

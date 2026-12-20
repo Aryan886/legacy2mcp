@@ -1,6 +1,6 @@
 # `legacy2mcp analyze`, `report` and `generate`
 
-Point legacy2mcp at a local Python, JavaScript/TypeScript, Java or Kotlin codebase and it
+Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin or Oracle PL/SQL codebase and it
 tells you what the code does, which business flows exist, how risky each one
 is, which MCP tools to build and in what order. It can then generate the MCP
 server for the flows you approve.
@@ -25,6 +25,19 @@ A sample report generated from a public open-source app is in
 | Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs |
 | Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate` |
 | Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` |
+
+**Oracle PL/SQL** uses a lightweight, dependency-free parser:
+
+- Files: `.pks`, `.pkb`, `.sql`, `.prc` and `.fnc`.
+- Entry points: public package declarations, standalone procedures
+  and functions, ORDS REST handlers and Oracle scheduled jobs.
+- Side effects: static DML, SELECT queries, outbound HTTP, email,
+  queue operations, file access and dynamic SQL.
+- Package specifications and implementations are resolved across
+  files, including calls from public routines to private helpers.
+- Dynamic SQL and SELECT FOR UPDATE are flagged for review.
+- Source is analyzed offline. No Oracle connection is required.
+
 
 Handlers that branch on the HTTP method (`if request.method == "POST"`,
 `form.validate_on_submit()`, `switch (req.method)`) are traced per method,
@@ -141,8 +154,21 @@ never contains an absolute local path. Top-level sections: `summary`, `scan`,
 This is static analysis. Calls through dynamic dispatch, dependency
 injection containers, reflection, or variables whose type isn't visible
 locally aren't followed, so "read-only" means "no write was found". Treat
-the report as a map to review, not a proof. Python, JS/TS, Java and Kotlin only for now;
+the report as a map to review, not a proof. Python, JS/TS, Java, Kotlin and PL/SQL are currently supported;
 other languages are on the [roadmap](roadmap.md).
+
+PL/SQL analysis is deliberately limited to common static patterns.
+It is not a complete Oracle grammar or a runtime security audit.
+Overloaded and nested routine declarations are not supported.
+ORDS module, template and handler registrations must be visible in
+the same file, and their route arguments must be static literals.
+Dynamically constructed handler sources cannot be resolved.
+Procedure parameter signatures, package initialization effects,
+database privileges and ORDS authorization policies are not modeled.
+Authentication warnings mean that no supported authentication check
+was detected, not that access is necessarily unrestricted.
+Stored procedures are reported as entry points, not exposed as
+runtime tools by the analyzer.
 
 Kotlin has a few limits of its own. A file the parser cannot fully read is
 flagged, and the mapping or `@Scheduled` entry points it could not reach are

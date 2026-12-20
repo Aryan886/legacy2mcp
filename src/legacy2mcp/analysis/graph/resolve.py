@@ -18,6 +18,7 @@ _ASYNC_SUFFIXES = (".delay", ".apply_async", ".send_task")
 class Resolver:
     def __init__(self, modules: list[Module]):
         self.modules = modules
+        self.plsql_functions: dict[str, list[str]] = {}
         self.by_name: dict[str, Module] = {}
         self.functions: dict[str, tuple[Module, Function]] = {}
         self.classes: dict[str, tuple[Module, Class]] = {}
@@ -26,6 +27,10 @@ class Resolver:
                 self.by_name.setdefault(alias, m)
             for f in m.functions:
                 self.functions[f"{m.path}::{f.qualname}"] = (m, f)
+                if m.language == "plsql":
+                    self.plsql_functions.setdefault(
+                        f.qualname, []
+                    ).append(f"{m.path}::{f.qualname}")
             for c in m.classes:
                 self.classes[f"{m.path}::{c.name}"] = (m, c)
 
@@ -81,6 +86,21 @@ class Resolver:
             return None
         if "::" in name:
             return name if name in self.functions else None
+        if name.startswith("plsql:"):
+            matches = self.plsql_functions.get(name[6:], [])
+            return matches[0] if len(matches) == 1 else None
+
+        if caller_module is not None and caller_module.language == "plsql":
+            if "." not in name and "." in caller_qualname:
+                package = caller_qualname.rpartition(".")[0]
+                local = f"{caller_module.path}::{package}.{name}"
+
+                if local in self.functions:
+                    return local
+
+            matches = self.plsql_functions.get(name, [])
+            return matches[0] if len(matches) == 1 else None
+
         if caller_module is not None:
             if "." not in name:
                 key = f"{caller_module.path}::{name}"
