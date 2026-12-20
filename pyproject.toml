@@ -50,7 +50,7 @@ dev = [
     "tree-sitter-kotlin>=1.1,<2",
     "anthropic>=2.13,<3",
     "graphql-core>=3.2,<4",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     # The Redis adapter's tests run against an in-memory server, like the
     # queue tests run against a fake broker.
     "fakeredis>=2.23,<3",
