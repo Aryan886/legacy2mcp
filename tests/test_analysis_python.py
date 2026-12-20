@@ -646,3 +646,26 @@ def test_template_string_sql_classification():
         ("db", "write", "orders"),
         ("db", "read", "users"),
     ]
+
+
+def test_route_keyword_path_literal_only():
+    result = _analyze("app.py", """
+        from flask import Flask
+
+        app = Flask(__name__)
+        PATH = "/dyn"
+
+        @app.route(rule="/orders", methods=["POST"])
+        def orders():
+            return "ok"
+
+        @app.get(path="/items")
+        def items():
+            return "ok"
+
+        @app.route(rule=PATH)
+        def dyn():
+            return "ok"
+    """)
+    names = sorted(e.name for e in result.entry_points)
+    assert names == ["GET /items", "POST /orders"]

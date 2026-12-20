@@ -238,6 +238,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
+  `@router.get(path="/orders")` are now detected like their positional forms;
+  a non-literal value is still skipped.
 - **REST path parameters stay in their segment** (#203): values are
   percent-encoded, and empty, `.` or `..` values are rejected with an
   `AdapterError`.
