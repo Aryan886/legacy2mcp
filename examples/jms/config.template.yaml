@@ -33,7 +33,7 @@ adapters:
       # destinations an agent should be able to send to.
       allow_write_operations: false
 
-      # Connect timeout, and the longest one browse may wait.
+      # Bounds the STOMP handshake, a browse wait, and a send receipt wait.
       timeout_seconds: 5
 
       # Largest message a send may publish; a longer browsed body is cut

@@ -164,7 +164,10 @@ supplies a queue or topic name: each destination in config gets fixed
    `browse: false` to drop the tool. Browsing topics is not offered because a
    plain topic subscription only sees messages published after subscribing.
 4. **Bounded calls.** Each call opens its own STOMP connection, performs one
-   operation, and closes it. There are no background consumers.
+   operation, and closes it. The connect handshake, browse wait, and send
+   receipt wait are each bounded by `timeout_seconds`; there are no
+   background consumers. A send reports success only after the broker's
+   `RECEIPT`, and surfaces a broker `ERROR` as `AdapterError`.
 5. **Credentials stay in the environment.** The STOMP URL, including any
    username and password, is read from the variable named by `url_env` at
    call time. Error messages name the variable and host, never the URL or

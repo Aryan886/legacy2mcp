@@ -556,9 +556,11 @@ Each destination gets fixed tools; none of them takes a destination name:
   `max_body_bytes` are cut short and flagged `body_truncated`.
 - **`orders_jms_send_order_events`** (a write, for queues and topics with
   `write` or `both`) only exists with `allow_write_operations: true`. Its
-  arguments are the destination's `fields`, sent as one JSON message.
-  Topics are send-only because browsing a topic only sees messages published
-  after subscribing unless a durable subscription exists.
+  arguments are the destination's `fields`, sent as one JSON message. The
+  call waits for the broker's STOMP `RECEIPT` before reporting success, and a
+  broker `ERROR` or a missing receipt within `timeout_seconds` raises
+  `AdapterError`. Topics are send-only because browsing a topic only sees
+  messages published after subscribing unless a durable subscription exists.
 
 Every call opens its own connection and closes it when done. A template lives
 at [`examples/jms/config.template.yaml`](../examples/jms/config.template.yaml).
@@ -951,7 +953,7 @@ to use `auth` and environment variables, independently of this media type.
 |---|---|---|
 | `adapters[].config.url_env` | — | env var holding the `stomp://` or `stomp+ssl://` URL |
 | `adapters[].config.allow_write_operations` | `false` | expose the send tools |
-| `adapters[].config.timeout_seconds` | `5` | connect/browse timeout |
+| `adapters[].config.timeout_seconds` | `5` | STOMP connect handshake, browse wait, and send receipt wait |
 | `adapters[].config.max_body_bytes` | `65536` | largest body a send publishes; longer browsed bodies are cut short |
 | `adapters[].config.destinations[].name` / `.description` | — | one allowlisted destination |
 | `adapters[].config.destinations[].kind` | `queue` | `queue` or `topic`; topics are send-only |

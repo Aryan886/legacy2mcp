@@ -96,11 +96,144 @@ def _string_headers(headers: Any) -> dict[str, str]:
     return out
 
 
+def _header(headers: dict[str, str], name: str) -> str | None:
+    for key, value in headers.items():
+        if key.lower() == name:
+            return value
+    return None
+
+
+def _frame_text(frame: Any) -> str:
+    raw = getattr(frame, "body", b"")
+    if raw is None:
+        return "broker error"
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    text = " ".join(str(raw).split())
+    return text[:300] or "broker error"
+
+
 def _close_quietly(conn: Any) -> None:
     try:
         conn.disconnect()
     except Exception:
         logger.debug("Closing the JMS connection failed.", exc_info=True)
+    # stomp.py's disconnect() is a no-op before CONNECTED, so also tear down
+    # the socket/IO thread explicitly; otherwise a timed-out handshake leaks a
+    # worker thread and socket per call.
+    transport = getattr(conn, "transport", None)
+    if transport is not None:
+        try:
+            transport.disconnect_socket()
+        except Exception:
+            logger.debug("Closing the JMS transport failed.", exc_info=True)
+
+
+class _StompListener:
+    """Callbacks for one short-lived STOMP connection.
+
+    Collects connection/receipt/message outcomes under one condition so the
+    calling thread can wait for each stage with a hard timeout. The listener
+    never acknowledges a message; browse deliberately closes unacknowledged.
+    """
+
+    def __init__(
+        self,
+        *,
+        receipt_id: str | None = None,
+        collect_messages: bool = False,
+        max_messages: int = 0,
+    ):
+        self._condition = threading.Condition()
+        self._connected = False
+        self._disconnected = False
+        self._receipt = False
+        self._error: str | None = None
+        self._ready = False
+        self._messages: list[JmsMessage] = []
+        self._receipt_id = receipt_id
+        self._collect_messages = collect_messages
+        self._max_messages = max_messages
+
+    def on_connected(self, frame: Any) -> None:
+        with self._condition:
+            self._connected = True
+            self._condition.notify_all()
+
+    def on_disconnected(self) -> None:
+        with self._condition:
+            self._disconnected = True
+            self._condition.notify_all()
+
+    def on_error(self, frame: Any) -> None:
+        text = _frame_text(frame)
+        with self._condition:
+            self._error = text
+            self._condition.notify_all()
+
+    def on_receipt(self, frame: Any) -> None:
+        headers = _string_headers(getattr(frame, "headers", {}))
+        receipt_id = _header(headers, "receipt-id")
+        with self._condition:
+            if self._receipt_id is None or receipt_id == self._receipt_id:
+                self._receipt = True
+                self._condition.notify_all()
+
+    def on_message(self, frame: Any) -> None:
+        if not self._collect_messages:
+            return
+        raw = getattr(frame, "body", b"")
+        if raw is None:
+            raw = b""
+        elif isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        headers = _string_headers(getattr(frame, "headers", {}))
+        message = JmsMessage(
+            body=raw,
+            headers=headers,
+            redelivered=(_header(headers, "redelivered") or "").lower() == "true",
+        )
+        with self._condition:
+            self._messages.append(message)
+            if self._max_messages and len(self._messages) >= self._max_messages:
+                self._ready = True
+            self._condition.notify_all()
+
+    def wait_connected(self, timeout: float) -> bool:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._connected or self._error is not None or self._disconnected,
+                timeout=timeout,
+            )
+            return self._connected and self._error is None and not self._disconnected
+
+    def wait_receipt(self, timeout: float) -> bool:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._receipt or self._error is not None or self._disconnected,
+                timeout=timeout,
+            )
+            return self._receipt and self._error is None and not self._disconnected
+
+    def wait_messages(self, timeout: float) -> list[JmsMessage]:
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._ready or self._error is not None or self._disconnected,
+                timeout=timeout,
+            )
+            if self._max_messages:
+                return list(self._messages[: self._max_messages])
+            return list(self._messages)
+
+    @property
+    def error_text(self) -> str | None:
+        with self._condition:
+            return self._error
+
+    @property
+    def disconnected(self) -> bool:
+        with self._condition:
+            return self._disconnected
 
 
 class StompBroker:
@@ -164,7 +297,7 @@ class StompBroker:
             use_ssl=use_ssl,
         )
 
-    def _connection(self, stomp: Any, listener: Any | None = None) -> Any:
+    def _connection(self, stomp: Any, listener: _StompListener) -> Any:
         target = self._target()
         conn = None
         try:
@@ -176,13 +309,29 @@ class StompBroker:
             )
             if target.use_ssl:
                 conn.set_ssl(for_hosts=[(target.host, target.port)])
-            if listener is not None:
-                conn.set_listener("legacy2mcp", listener)
+            conn.set_listener("legacy2mcp", listener)
             conn.connect(
                 username=target.username,
                 passcode=target.passcode,
-                wait=True,
+                wait=False,
             )
+            if not listener.wait_connected(self.settings.timeout_seconds):
+                if listener.error_text is not None:
+                    raise AdapterError(
+                        f"JMS broker rejected the connection: {listener.error_text}"
+                    )
+                if listener.disconnected:
+                    raise AdapterError(
+                        "The JMS broker closed the connection before the STOMP handshake completed."
+                    )
+                raise AdapterError(
+                    f"Connecting to the JMS broker at {target.host}:{target.port} "
+                    f"timed out after {self.settings.timeout_seconds:g}s."
+                )
+        except AdapterError:
+            if conn is not None:
+                _close_quietly(conn)
+            raise
         except Exception as exc:
             if conn is not None:
                 _close_quietly(conn)
@@ -194,36 +343,8 @@ class StompBroker:
 
     def browse(self, destination: str, max_messages: int, timeout_s: float) -> list[JmsMessage]:
         stomp = self._stomp()
-        collected: list[JmsMessage] = []
-        ready = threading.Event()
-        failure: list[str] = []
-
-        class _Listener(stomp.ConnectionListener):
-            def on_message(self, frame: Any) -> None:
-                raw = getattr(frame, "body", b"")
-                if raw is None:
-                    raw = b""
-                elif isinstance(raw, str):
-                    raw = raw.encode("utf-8")
-                headers = _string_headers(getattr(frame, "headers", {}))
-                collected.append(
-                    JmsMessage(
-                        body=raw,
-                        headers=headers,
-                        redelivered=headers.get("redelivered", "").lower() == "true",
-                    )
-                )
-                if len(collected) >= max_messages:
-                    ready.set()
-
-            def on_error(self, frame: Any) -> None:
-                raw = getattr(frame, "body", b"")
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8", errors="replace")
-                failure.append(str(raw or "broker error").strip()[:300])
-                ready.set()
-
-        conn = self._connection(stomp, _Listener())
+        listener = _StompListener(collect_messages=True, max_messages=max_messages)
+        conn = self._connection(stomp, listener)
         try:
             try:
                 conn.subscribe(
@@ -236,25 +357,47 @@ class StompBroker:
                     f"Could not subscribe to JMS destination '{destination}': "
                     f"{type(exc).__name__}"
                 ) from exc
-            ready.wait(timeout_s)
+            messages = listener.wait_messages(timeout_s)
         finally:
             _close_quietly(conn)
-        if failure:
+        if listener.error_text is not None:
             raise AdapterError(
-                f"JMS broker error while browsing '{destination}': {failure[0]}"
+                f"JMS broker error while browsing '{destination}': {listener.error_text}"
             )
-        return collected[:max_messages]
+        return messages
 
     def send(self, destination: str, body: bytes) -> None:
         stomp = self._stomp()
-        conn = self._connection(stomp)
+        receipt_id = f"legacy2mcp-{uuid.uuid4().hex}"
+        listener = _StompListener(receipt_id=receipt_id)
+        conn = self._connection(stomp, listener)
         try:
             try:
-                conn.send(destination, body, content_type="application/json")
+                conn.send(
+                    destination,
+                    body,
+                    content_type="application/json",
+                    headers={"receipt": receipt_id},
+                )
             except Exception as exc:
                 raise AdapterError(
                     f"Sending to JMS destination '{destination}' failed: {type(exc).__name__}"
                 ) from exc
+            if not listener.wait_receipt(self.settings.timeout_seconds):
+                if listener.error_text is not None:
+                    raise AdapterError(
+                        f"JMS broker rejected sending to '{destination}': "
+                        f"{listener.error_text}"
+                    )
+                if listener.disconnected:
+                    raise AdapterError(
+                        f"Sending to JMS destination '{destination}' failed: "
+                        "the connection closed before the broker confirmed it."
+                    )
+                raise AdapterError(
+                    f"Sending to JMS destination '{destination}' was not confirmed by "
+                    f"the broker within {self.settings.timeout_seconds:g}s."
+                )
         finally:
             _close_quietly(conn)
 

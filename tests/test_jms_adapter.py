@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import types
 
 import pytest
@@ -429,6 +430,10 @@ class FakeStompConnection:
     instances: list["FakeStompConnection"] = []
     messages: dict[str, list[FakeFrame]] = {}
     connect_error: Exception | None = None
+    connect_error_frame: bytes | None = None
+    connect_blocks: bool = False
+    send_error: bytes | None = None
+    send_silent: bool = False
 
     def __init__(self, host_and_ports=None, timeout=None, auto_decode=True, heartbeats=(0, 0)):
         self.host_and_ports = host_and_ports
@@ -441,7 +446,14 @@ class FakeStompConnection:
         self.subscribed = []
         self.sent = []
         self.disconnected = False
+        self.transport_socket_closed = False
+        self.transport = types.SimpleNamespace(
+            disconnect_socket=self._disconnect_transport_socket
+        )
         FakeStompConnection.instances.append(self)
+
+    def _disconnect_transport_socket(self):
+        self.transport_socket_closed = True
 
     def set_ssl(self, for_hosts=None, **kwargs):
         self.ssl_hosts = (for_hosts, kwargs)
@@ -451,8 +463,16 @@ class FakeStompConnection:
 
     def connect(self, username=None, passcode=None, wait=False):
         self.connected = {"username": username, "passcode": passcode, "wait": wait}
+        if FakeStompConnection.connect_blocks:
+            return
         if FakeStompConnection.connect_error is not None:
             raise FakeStompConnection.connect_error
+        if self.listener is not None:
+            _, listener = self.listener
+            if FakeStompConnection.connect_error_frame is not None:
+                listener.on_error(FakeFrame(FakeStompConnection.connect_error_frame))
+            else:
+                listener.on_connected(FakeFrame())
 
     def subscribe(self, destination, id=None, ack="auto"):
         self.subscribed.append((destination, id, ack))
@@ -466,6 +486,14 @@ class FakeStompConnection:
 
     def send(self, destination, body, content_type=None, headers=None):
         self.sent.append((destination, body, content_type, headers))
+        if self.listener is None:
+            return
+        _, listener = self.listener
+        if FakeStompConnection.send_error is not None:
+            listener.on_error(FakeFrame(FakeStompConnection.send_error))
+        elif not FakeStompConnection.send_silent:
+            receipt_id = (headers or {}).get("receipt", "")
+            listener.on_receipt(FakeFrame(headers={"receipt-id": receipt_id}))
 
     def disconnect(self):
         self.disconnected = True
@@ -476,6 +504,10 @@ def fake_stomp(monkeypatch):
     FakeStompConnection.instances = []
     FakeStompConnection.messages = {}
     FakeStompConnection.connect_error = None
+    FakeStompConnection.connect_error_frame = None
+    FakeStompConnection.connect_blocks = False
+    FakeStompConnection.send_error = None
+    FakeStompConnection.send_silent = False
     module = types.SimpleNamespace(
         Connection12=FakeStompConnection,
         ConnectionListener=FakeConnectionListener,
@@ -492,9 +524,10 @@ def test_non_tls_stomp_url_connects_with_credentials(fake_stomp, monkeypatch):
 
     [conn] = fake_stomp.instances
     assert conn.host_and_ports == [("broker.example", 61613)]
-    assert conn.connected == {"username": "user", "passcode": "p@ss", "wait": True}
+    assert conn.connected == {"username": "user", "passcode": "p@ss", "wait": False}
     assert conn.ssl_hosts is None
-    assert conn.sent == [("/queue/order-events", b"{}", "application/json", None)]
+    assert conn.sent[0][:3] == ("/queue/order-events", b"{}", "application/json")
+    assert conn.sent[0][3]["receipt"].startswith("legacy2mcp-")
     assert conn.disconnected is True
 
 
@@ -592,3 +625,58 @@ def test_stomp_broker_send_surfaces_a_client_error(fake_stomp, monkeypatch):
             StompBroker(_settings()).send("/queue/order-events", b"{}")
     finally:
         FakeStompConnection.send = original_send
+
+
+def test_stomp_send_surfaces_a_broker_error_frame(fake_stomp, monkeypatch):
+    monkeypatch.setenv("ORDERS_JMS_URL", "stomp://broker.example:61613")
+    fake_stomp.send_error = b"Security Error: User user is not authorized to send to queue"
+
+    with pytest.raises(AdapterError, match="JMS broker rejected sending to '/queue/order-events'"):
+        StompBroker(_settings()).send("/queue/order-events", b"{}")
+
+    assert fake_stomp.instances[0].disconnected is True
+
+
+def test_stomp_send_times_out_without_a_receipt(fake_stomp, monkeypatch):
+    monkeypatch.setenv("ORDERS_JMS_URL", "stomp://broker.example:61613")
+    fake_stomp.send_silent = True
+
+    with pytest.raises(AdapterError, match="was not confirmed by the broker within 0.05s"):
+        StompBroker(_settings(timeout_seconds=0.05)).send("/queue/order-events", b"{}")
+
+
+def test_stomp_connect_handshake_times_out(fake_stomp, monkeypatch):
+    monkeypatch.setenv("ORDERS_JMS_URL", "stomp://broker.example:61613")
+    fake_stomp.connect_blocks = True
+
+    started = time.monotonic()
+    with pytest.raises(AdapterError, match="Connecting to the JMS broker .* timed out after 0.05s"):
+        StompBroker(_settings(timeout_seconds=0.05)).send("/queue/order-events", b"{}")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert fake_stomp.instances[0].disconnected is True
+    assert fake_stomp.instances[0].transport_socket_closed is True
+
+
+def test_stomp_connect_error_frame_is_a_clean_error(fake_stomp, monkeypatch):
+    monkeypatch.setenv("ORDERS_JMS_URL", "stomp://broker.example:61613")
+    fake_stomp.connect_error_frame = b"bad credentials"
+
+    with pytest.raises(AdapterError, match="JMS broker rejected the connection: bad credentials"):
+        StompBroker(_settings()).send("/queue/order-events", b"{}")
+
+
+async def test_a_send_broker_failure_is_a_clean_adapter_error(monkeypatch):
+    class BrokenBroker(FakeBroker):
+        def send(self, destination, body):
+            raise RuntimeError("broker rejected send")
+
+    adapter = JmsAdapter(
+        "orders_jms",
+        _settings(allow_write_operations=True),
+        broker=BrokenBroker(),
+    )
+    adapter.discover_tools()
+    with pytest.raises(AdapterError, match="JMS error on tool 'orders_jms_send_order_events'"):
+        await adapter.invoke("orders_jms_send_order_events", {"orderId": 7})
