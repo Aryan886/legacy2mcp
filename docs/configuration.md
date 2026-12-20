@@ -507,6 +507,87 @@ without the adapter prefix:
       denied_tool_patterns: ["peek_audit_*"]
 ```
 
+## Point it at an IBM MQ queue
+
+The same `queue` adapter speaks MQI to IBM MQ through
+[`pymqi`](https://pypi.org/project/pymqi/), with `broker: ibmmq`. IBM MQ uses
+its own words for the two tools, so they are `browse_<queue>` and
+`put_<queue>`.
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # adds pymqi; the MQ client libraries must be installed too
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_mq
+    type: queue
+    config:
+      broker: ibmmq
+      queue_manager: QM1              # the queue manager to connect to
+      channel: L2M.SVRCONN            # its server-connection channel
+      host: mq.internal               # the listener; host + port form the MQI connection name
+      port: 1414
+      user_env: MQ_USER               # optional: environment variable names, never values
+      password_env: MQ_PASSWORD
+      ssl_cipher_spec: ANY_TLS12_OR_HIGHER   # optional: the channel's SSLCIPH
+      ssl_key_repository_env: MQ_KEY_REPO    # optional: env var naming the client key repository
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      queues:                         # same shape as discover --queue-config
+        - name: ORDERS.IN
+          direction: both             # read -> browse, write -> put, both -> both
+          max_messages: 10
+          peek: true                  # false: no browse tool for this queue
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+```
+
+Neither tool takes a queue name, so the model can only reach the queues listed
+here:
+
+- **`orders_mq_browse_ORDERS_IN`** (read-only, for `read` and `both` queues)
+  browses up to `max_messages` messages with `MQGMO_BROWSE_FIRST` /
+  `MQGMO_BROWSE_NEXT`, so every message stays on the queue in its order and none
+  is marked redelivered:
+
+  ```text
+  orders_mq_browse_ORDERS_IN {"max_messages": 2}
+  -> {"messages": [{"body": {"orderId": 1001, "status": "paid"},
+                    "headers": {"msg_id": "414d5120...", "correl_id": "",
+                                "put_date": "20261221", "put_time": "00112233",
+                                "user_identifier": "app", "backout_count": "0"}},
+                   {"body": {"orderId": 1002}, "headers": {"...": "..."}}],
+      "count": 2, "truncated": true}
+  ```
+
+  Each message's MQMD metadata comes back in `headers`. A body that is valid
+  JSON comes back parsed, anything else as text; a body over `max_body_bytes` is
+  cut short and flagged `"body_truncated": true`. The first browse of a call
+  waits up to `timeout_seconds` for a message to arrive. There is no
+  `redelivered` field, because a browse never redelivers anything.
+- **`orders_mq_put_ORDERS_IN`** (a write, for `write` and `both` queues) only
+  exists with `allow_write_operations: true`. Its arguments are the queue's
+  `fields`, put as one UTF-8 JSON message (`MQFMT_STRING`, CCSID 1208) with
+  `MQPMO_NO_SYNCPOINT`, so no unit of work is left open:
+
+  ```text
+  orders_mq_put_ORDERS_IN {"orderId": 1001, "status": "paid"}
+  -> {"published": true, "message_id": "414d5120514d31202020202020202020..."}
+  ```
+
+The adapter never creates a queue or a queue manager, and it sets no MQ message
+properties: the put sends the JSON body alone. `legacy2mcp init --from-contract`
+still writes a RabbitMQ config, so an IBM MQ config is written by hand from
+[`examples/ibmmq/config.template.yaml`](../examples/ibmmq/config.template.yaml).
+For `authorization`, its tools are `browse_<queue>` and `put_<queue>` without
+the adapter prefix. See
+[security.md](security.md#queue-adapter-ibm-mq) for what a browse and a put do
+to a live queue.
+
 ## Point it at a Redis key space
 
 ```bash
@@ -775,7 +856,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ or IBM MQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -877,15 +958,22 @@ to use `auth` and environment variables, independently of this media type.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.broker` | `rabbitmq` | the only broker so far |
-| `adapters[].config.url_env` | — | env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) |
-| `adapters[].config.allow_write_operations` | `false` | expose the publish tools |
-| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, and the longest a peek runs |
-| `adapters[].config.max_body_bytes` | `65536` | largest body a publish sends; longer peeked bodies are cut short |
+| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika) or `ibmmq` (MQI, through pymqi). Each reads only its own connection keys below |
+| `adapters[].config.url_env` | — | RabbitMQ only, required: env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) |
+| `adapters[].config.queue_manager` | — | IBM MQ only, required: the queue manager to connect to |
+| `adapters[].config.channel` | — | IBM MQ only, required: the server-connection channel |
+| `adapters[].config.host` | — | IBM MQ only, required: the listener host; `host` + `port` is the MQI connection name `host(port)` |
+| `adapters[].config.port` | `1414` | IBM MQ only: the listener port |
+| `adapters[].config.user_env` / `.password_env` | unset | IBM MQ only: env vars holding the MQ user and password, read at call time; both optional |
+| `adapters[].config.ssl_cipher_spec` | unset | IBM MQ only: the channel's `SSLCIPH`, set on the MQCD; without it the connection is plain TCP |
+| `adapters[].config.ssl_key_repository_env` | unset | IBM MQ only: env var naming the client key repository directory |
+| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ) or put (IBM MQ) tools |
+| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, and the longest a peek or browse runs |
+| `adapters[].config.max_body_bytes` | `65536` | largest body a write sends; longer read bodies are cut short |
 | `adapters[].config.queues[].name` / `.description` | — | one allowlisted queue |
-| `adapters[].config.queues[].direction` | `both` | `read` (peek tool), `write` (publish tool), or `both` |
-| `adapters[].config.queues[].max_messages` | `10` | most messages one peek returns |
-| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's peek tool (a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`) |
+| `adapters[].config.queues[].direction` | `both` | `read` (peek/browse tool), `write` (publish/put tool), or `both` |
+| `adapters[].config.queues[].max_messages` | `10` | most messages one peek or browse returns |
+| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse changes nothing) |
 | `adapters[].config.queues[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the publish tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
 
 **GraphQL adapter config:**
@@ -985,7 +1073,8 @@ pattern. Deny wins. The patterns apply to what the adapter discovered, so
 `allow_write_operations`, `include_operations` / `exclude_operations`,
 the DB/REST/SAP `write` flags and a queue's `direction` / `peek` stay the
 ceiling: `["*"]` never brings back a write the adapter hid, such as a
-queue's `publish_*` tool while writes are off. A hidden tool is left out of `tools/list` and
+queue's `publish_*` tool while writes are off (or `put_*` on IBM MQ). A hidden
+tool is left out of `tools/list` and
 `describe_capabilities`, and calling it answers `Unknown tool`, the same as
 a tool that doesn't exist. A pattern that matches no discovered tool logs a
 warning at startup.
