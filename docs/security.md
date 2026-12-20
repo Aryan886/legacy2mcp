@@ -144,6 +144,33 @@ What it does *not* do yet: Kafka and SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
 options beyond what an `amqps://` URL gives pika by default.
 
+## JMS adapter
+
+The `jms` adapter reaches ActiveMQ and Artemis over STOMP. The model never
+supplies a queue or topic name: each destination in config gets fixed
+`browse_<name>` / `send_<name>` tools.
+
+1. **Allowlisted destinations only.** A destination name cannot come from a
+   tool argument, and tool inputs use `additionalProperties: false`. The
+   adapter builds `/queue/<name>` or `/topic/<name>` from config.
+2. **Sending is a write.** A send tool exists only when
+   `allow_write_operations: true` and the destination has `direction: write`
+   or `both`. Bodies are one JSON object checked against the destination's
+   `fields` and capped at `max_body_bytes`.
+3. **Browsing requeues.** `browse_` subscribes with `ack: client`, collects
+   up to `max_messages`, and disconnects without acknowledging. The broker
+   requeues unacknowledged messages, which can mark them `redelivered` and
+   count toward a delivery limit. The browse tool description says this; set
+   `browse: false` to drop the tool. Browsing topics is not offered because a
+   plain topic subscription only sees messages published after subscribing.
+4. **Bounded calls.** Each call opens its own STOMP connection, performs one
+   operation, and closes it. There are no background consumers.
+5. **Credentials stay in the environment.** The STOMP URL, including any
+   username and password, is read from the variable named by `url_env` at
+   call time. Error messages name the variable and host, never the URL or
+   password. `stomp.py` is imported lazily and only installed with the `jms`
+   extra.
+
 ## Redis adapter
 
 The `redis` adapter turns an allowlisted set of Redis keys into MCP tools. The
@@ -509,7 +536,7 @@ allow/deny glob patterns, for every caller or per role (see
 ## Data flow and privacy
 
 - **No telemetry.** legacy2mcp collects no usage data and phones home to nothing. Every network call it makes is one you configured it to make — verified by checking every outbound HTTP call site in the source before writing this sentence.
-- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue and JMS calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
 - **`legacy2mcp init`'s discovery calls are scoped to what you gave it.** The WSDL path only contacts the URL you passed. The REST path probes the usual OpenAPI/Swagger locations under that URL. `--webpage-url` crawls same-site pages from the URL you passed, bounded by `--max-pages` and `--max-depth`; `--html-file` reads the file you passed and makes no network call. `--db-dialect` connects to the DSN in the environment variable named by `--db-dsn-env` and reads only the system catalog (table and column names); it selects no rows, writes nothing, and records the variable's name, never the DSN. Both the REST and webpage paths follow HTTP redirects, so a server that redirects can send a request to another host. The GitHub/source-code path clones the repo you specify and parses it locally with `ast` — nothing from it is ever executed.
 - **The optional LLM-assist step sends only already-detected, ambiguous fragments — never your repo.** It only runs on the GitHub/source-code path of `legacy2mcp init`, only if you provide an API key, and only sends the specific route names/paths/params the static scan already flagged as ambiguous, not a dump of your source. Skip it entirely with `--scan-only`.
 - **`legacy2mcp discover` reads local files, except `--stored-procs` and `--webpage-url`.** Postman, OpenAPI, HAR, queue and `--html-file` sources never touch the network — they read a file you passed. `--stored-procs` connects to the DSN in the env var you named, the same way the `db` adapter does, only to read the procedure/function catalog. `--webpage-url` fetches the URL you passed and same-site pages linked from it, following HTTP redirects. No raw secret or sampled value is ever written into the resulting `contract.yaml` — see [docs/security.md](security.md).

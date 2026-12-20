@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **JMS adapter** (#108): `type: jms` reaches ActiveMQ and Artemis over STOMP,
+  with one fixed `browse_<name>` and/or `send_<name>` tool per allowlisted
+  queue or topic. Sending needs `allow_write_operations: true`; browsing
+  subscribes with client acknowledgement and closes without ACKing, which the
+  tool description explains. Topics are send-only. `stomp.py` is lazy and
+  lives in the optional `jms` extra.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
