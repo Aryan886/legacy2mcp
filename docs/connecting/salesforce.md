@@ -132,33 +132,38 @@ listed under [Operations that write but do not look like it](#operations-that-wr
 ## The service address
 
 `login` returns a `serverUrl`, and Salesforce expects every later call to go
-to that URL rather than to the address in the WSDL. Set the adapter's
-`service_address` to that URL and leave the WSDL unchanged. Against the
-Partner WSDL, whose address is the login server, a `query` with no override
-comes back as:
+to that URL rather than to the address in the WSDL. The adapter has no
+endpoint setting, so it calls whatever address the WSDL names. Against the
+Partner WSDL, whose address is the login server, a `query` comes back as:
 
 ```text
 SOAP fault from operation 'query': UNKNOWN_EXCEPTION: Destination URL not
 reset. The URL returned from login must be set in the SforceService
 ```
 
-Point the adapter at your instance without editing the WSDL:
+The workaround is a local copy of the WSDL with the address rewritten to your
+instance ([#240](https://github.com/OWASP/legacy2mcp/issues/240) tracks a
+config setting for it):
+
+```bash
+sed 's#https://login.salesforce.com/services/Soap/u/27.0#https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0#g' \
+  partner.wsdl > partner-instance.wsdl
+```
 
 ```yaml
 adapters:
   - id: sf
     type: soap
     config:
-      wsdl_url: ./partner.wsdl
-      service_address: "https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0"
+      wsdl_url: ./partner-instance.wsdl
 ```
 
-The override replaces the address used for SOAP calls, and `legacy2mcp inspect`
-shows that effective address in each tool's metadata. When no override is set,
-the address declared in the WSDL is what gets called: pointing it at a closed
-local port produced a connection error naming that port. An Enterprise WSDL
-generated for your org may already carry your instance address; one generated
-from the login server needs the same override.
+The rewrite really does move the request: pointing the address at a closed
+local port produced a connection error naming that port, so the address in the
+WSDL is what gets called. An Enterprise WSDL usually needs the same check
+rather than the same edit: it is generated for your org, so its address may
+already be your instance, but a WSDL generated from the login server carries
+`login.salesforce.com` and needs the rewrite too.
 
 With the address fixed, the next wall is authentication.
 
@@ -341,8 +346,7 @@ adapters:
   - id: sf
     type: soap
     config:
-      wsdl_url: ./partner.wsdl
-      service_address: "https://YOUR_INSTANCE.my.salesforce.com/services/Soap/u/62.0"
+      wsdl_url: ./partner-instance.wsdl
       allow_write_operations: false
       include_operations:
         - query
@@ -384,6 +388,9 @@ and `sf_getServerTimestamp`.
 
 ## Open gaps
 
+- The adapter has no setting for the SOAP service address, which is why the
+  instance URL needs the WSDL rewrite above
+  ([#240](https://github.com/OWASP/legacy2mcp/issues/240)).
 - The adapter cannot set a SOAP `SessionHeader`, so the SOAP API cannot be
   authenticated at all. Verified on a real org, not inferred.
 - The write-operation check is a name prefix, so an operation that changes
