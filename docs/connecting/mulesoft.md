@@ -1,10 +1,11 @@
-﻿# Connect a MuleSoft API
+# Connect a MuleSoft API
 
 MuleSoft APIs can be described using RAML or OpenAPI. legacy2mcp currently accepts OpenAPI/Swagger documents for REST discovery; it does not read RAML directly. Export the API's OpenAPI specification from Anypoint API Designer or Exchange before using the workflow below.
 
 ## Tested system
 
 The following checks were run locally against the current legacy2mcp checkout. They verify the OpenAPI-to-MCP workflow, not a MuleSoft runtime integration.
+
 | Item | Value |
 |---|---|
 | Environment | Local Windows development environment, PowerShell |
@@ -22,17 +23,13 @@ The local mock was a Python HTTP server, not a MuleSoft application. The success
 ## Prerequisites
 
 - Install legacy2mcp.
-
 - Obtain an OpenAPI/Swagger document for the MuleSoft API.
-
 - Have the API's base URL available if you intend to call the generated tools.
-
 - Make sure the API is reachable from the machine running legacy2mcp.
 
 Install legacy2mcp:
 
 ```bash
-
 pip install legacy2mcp
 ```
 
@@ -49,7 +46,6 @@ Check the exported document for the expected paths, HTTP methods, parameters, re
 Use `discover --openapi-file` to read the local specification:
 
 ```bash
-
 legacy2mcp discover \
   --openapi-file api.yaml \
   --out contract.yaml \
@@ -63,7 +59,6 @@ Review `contract.yaml` before generating a server. Check the discovered operatio
 Create a configuration from the reviewed contract:
 
 ```bash
-
 legacy2mcp init \
   --from-contract contract.yaml \
   --out config.yaml \
@@ -75,7 +70,6 @@ For file-based discovery, the generated REST configuration may contain `REPLACE_
 For example:
 
 ```yaml
-
 adapters:
   - id: legacy
     type: rest
@@ -88,7 +82,6 @@ Keep the generated endpoint definitions and other configuration settings. The sn
 Inspect the tools before connecting an MCP client:
 
 ```bash
-
 legacy2mcp inspect --config config.yaml
 ```
 
@@ -99,7 +92,6 @@ Review the generated tools and remove operations that are not needed. Keep `allo
 If the MuleSoft API is reachable and publishes an OpenAPI/Swagger document at one of the locations probed by legacy2mcp, you can use `init --rest-url` instead of supplying a local file:
 
 ```bash
-
 legacy2mcp init \
   --rest-url https://your-anypoint-api.example.com/api \
   --out config.yaml \
@@ -116,7 +108,6 @@ If the API does not expose its specification at a probed location, export the do
 After reviewing and completing the configuration, start the server:
 
 ```bash
-
 legacy2mcp run --config config.yaml
 ```
 

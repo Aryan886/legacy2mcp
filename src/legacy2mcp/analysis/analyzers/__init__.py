@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from legacy2mcp.analysis.analyzers import java, javascript, kotlin
+from legacy2mcp.analysis.analyzers import elixir, java, javascript, kotlin
 from legacy2mcp.analysis.analyzers.base import Analyzer, FileResult, Mount
+from legacy2mcp.analysis.analyzers.elixir import ElixirAnalyzer
 from legacy2mcp.analysis.analyzers.java import JavaAnalyzer
 from legacy2mcp.analysis.analyzers.kotlin import KotlinAnalyzer
 from legacy2mcp.analysis.analyzers.plsql import PLSQLAnalyzer
@@ -18,11 +19,14 @@ def default_analyzers() -> list[Analyzer]:
         analyzers.append(java.JavaAnalyzer())
     if kotlin.available():
         analyzers.append(kotlin.KotlinAnalyzer())
+    if elixir.available():
+        analyzers.append(elixir.ElixirAnalyzer())
     return analyzers
 
 
 __all__ = [
     "Analyzer",
+    "ElixirAnalyzer",
     "FileResult",
     "JavaAnalyzer",
     "KotlinAnalyzer",

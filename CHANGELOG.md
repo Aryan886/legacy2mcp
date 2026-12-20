@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   key repository come from environment variables named there; TLS is the
   channel's `SSLCIPH` set on the MQCD. `pymqi` and IBM's MQ client libraries are
   an optional extra: `pip install "legacy2mcp[ibmmq]"`.
+- **Elixir / Phoenix analysis** (#75): optional Tree-sitter support extracts
+  Elixir modules and functions, Phoenix routes and scoped auth pipeline usage,
+  Ecto/SQL and selected HTTP, email, payment, file, Oban and Broadway callback
+  patterns. Install with `pip install "legacy2mcp[analyze]"`. Literal Quantum
+  `jobs` MFA tuples are resolved; dynamic job lists and callbacks are skipped.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
@@ -284,6 +289,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `create_engine()`, sets `dialect: mysql`.
 
 ### Changed
+- **`analyze`: an unresolved write route is no longer read-only** (#272): a
+  `POST`/`PUT`/`PATCH` route whose handler can't be resolved rates as a
+  low-risk write and a `DELETE` as high risk, in every language, with a note
+  that its effects are unverified. Before, it counted as read-only.
 
 - **Table selects send the row cap to the database** (#248): `select_<table>`
   tools now write `min(limit, max_rows)` into the query through a new
