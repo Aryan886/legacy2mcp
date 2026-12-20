@@ -96,6 +96,36 @@ legacy2mcp inspect --config examples/queue/config.template.yaml
 The adapter never creates a queue, so declare `order-events` on the broker
 first (for example from the RabbitMQ management UI) before calling a tool.
 
+## Queues and topics (JMS)
+
+| File | What it shows |
+|------|---------------|
+| [`jms/config.template.yaml`](jms/config.template.yaml) | **Production-shaped template**: allowlisted JMS queues and topics over STOMP, read-only browse tools, send tools kept off until `allow_write_operations: true`, and audit logging |
+
+```bash
+pip install "legacy2mcp[jms]"
+export ORDERS_JMS_URL=stomp://user:***@localhost:61613
+legacy2mcp inspect --config examples/jms/config.template.yaml
+```
+
+The adapter does not create destinations; declare `order-events` and the
+others on the broker first. Topics are send-only.
+## Queues (IBM MQ)
+
+| File | What it shows |
+|------|---------------|
+| [`ibmmq/config.template.yaml`](ibmmq/config.template.yaml) | **Production-shaped template**: IBM MQ queues browsed without removing anything, put tools kept off until `allow_write_operations: true`, credentials from environment variables, and TLS through the channel's SSLCIPH |
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # plus IBM's MQ client libraries
+export MQ_USER=app MQ_PASSWORD=passw0rd
+legacy2mcp inspect --config examples/ibmmq/config.template.yaml
+```
+
+The adapter never creates a queue or a queue manager, so define `ORDERS.IN`
+on `QM1` first. For a local queue manager to try it against, IBM's developer
+container publishes `QM1` with the `DEV.APP.SVRCONN` channel and an `app` user.
+
 ## Key-value stores (Redis)
 
 | File | What it shows |

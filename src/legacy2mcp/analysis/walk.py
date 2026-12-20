@@ -15,6 +15,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from legacy2mcp.analysis.sql_detection import is_oracle_sql
+
 try:
     import pathspec
 except ImportError:  # pragma: no cover - exercised only without the extra installed
@@ -31,6 +33,13 @@ LANGUAGE_BY_EXT = {
     ".java": "java",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".pks": "plsql",
+    ".pkb": "plsql",
+    ".sql": "plsql",
+    ".prc": "plsql",
+    ".fnc": "plsql",
+    ".ex": "elixir",
+    ".exs": "elixir",
 }
 
 # Never application code, whatever the ignore files say.
@@ -175,6 +184,18 @@ def walk(root: Path, exclude: list[str] | None = None, include_tests: bool = Fal
             if reason:
                 bump(reason)
                 continue
+            if full.suffix.lower() == ".sql":
+                try:
+                    text = full.read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                except OSError:
+                    bump("unreadable")
+                    continue
+
+                if not is_oracle_sql(text):
+                    continue
+
             result.files.append(SourceFile(path=full, rel=rel, language=language))
 
     result.files.sort(key=lambda s: s.rel)

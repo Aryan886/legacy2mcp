@@ -16,8 +16,8 @@ The authoritative, up-to-date list is always the open
 issues, not this file -- but in short, the biggest gaps today are:
 
 - **More queue brokers** (`type: queue`) -- the adapter publishes to and
-  peeks at RabbitMQ queues; Kafka, SQS and consuming for real are still
-  future work.
+  peeks at RabbitMQ queues, and browses and puts to IBM MQ queues; Kafka,
+  SQS and consuming for real are still future work.
 - **Stored-procedure calling** -- `discover --stored-procs` already reads
   a live procedure/function catalog, and the `db` adapter can call a
   Postgres one listed under `procedures:`; SQL Server and Oracle calling,

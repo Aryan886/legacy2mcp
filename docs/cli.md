@@ -61,9 +61,18 @@ documents, download and review a reduced local spec with `discover --openapi-fil
 generated endpoint list before `inspect` or `run`, rather than exposing
 thousands of tools to a client.
 
+For Swagger 2.0, both `init --rest-url` and `discover --openapi-file` read
+the properties of an `in: body` object when `consumes` includes `application/json`.
+An operation's `consumes` overrides the document-wide list. If a body property
+shares a name with a path or query parameter, only the path or query parameter
+is kept because the tool takes one argument per name.
+
 FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
+
+For MuleSoft APIs, see [Connect a MuleSoft API](connecting/mulesoft.md) for
+the OpenAPI discovery workflow, RAML limitations, and tested-system details.
 
 Salesforce orgs describe their SOAP API in a WSDL generated per org, and publish
 no OpenAPI document at all. See
@@ -231,7 +240,7 @@ A few things worth knowing:
   still produces real contract entries, but `init --from-contract` skips
   them with a clear TODO rather than pretending they work: a stored
   procedure is called by listing it under a `db` adapter's `procedures:` by
-  hand (Postgres only so far, see [configuration.md](configuration.md)).
+  hand (Postgres and SQL Server so far, see [configuration.md](configuration.md)).
   Same reason `discover`'s auto-demo (above) has nothing to launch for a
   contract made up only of those -- it says so and just exits with the
   contract already written, rather than failing the whole command.

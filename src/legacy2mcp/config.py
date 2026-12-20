@@ -9,12 +9,13 @@ the app.
 
 v0.1 implements the "soap" adapter type. v0.2 adds "db" (Postgres /
 SQL Server / Oracle, table allowlist + named parameterized queries
-only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ only so
-far) publishes to and peeks at the queues listed in config.
+only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ, or IBM
+MQ through pymqi) publishes to and reads the queues listed in config.
 """
 
 from __future__ import annotations
 
+import codecs
 import ipaddress
 import json
 import math
@@ -307,7 +308,8 @@ class DbProcedureSettings(BaseModel):
     # We can't tell from the catalog what a procedure does, so every one
     # counts as a write (hidden unless allow_write_operations: true) unless
     # it's marked read_only here -- and a read_only call runs in a read-only
-    # transaction, so Postgres refuses any table write it attempts anyway.
+    # transaction, so Postgres refuses any table write it attempts anyway
+    # (SQL Server, which has no such transaction, rolls the call back).
     read_only: bool = False
     max_rows: int = 200  # caps a function's result set
 
@@ -338,9 +340,9 @@ class DbAdapterSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_procedures(self) -> DbAdapterSettings:
-        if self.procedures and self.dialect != "postgres":
+        if self.procedures and self.dialect not in ("postgres", "mssql"):
             raise ValueError(
-                f"procedures: is only supported for dialect 'postgres' so far, not '{self.dialect}'."
+                f"procedures: is only supported for dialects 'postgres' and 'mssql' so far, not '{self.dialect}'."
             )
         names = [p.name for p in self.procedures]
         duplicates = sorted({n for n in names if names.count(n) > 1})
@@ -721,16 +723,57 @@ def queue_tool_suffix(queue_name: str) -> str:
 
 
 class QueueAdapterSettings(BaseModel):
-    broker: Literal["rabbitmq"] = "rabbitmq"
-    # Names the environment variable holding the broker URL
+    # `rabbitmq` speaks AMQP through pika; `ibmmq` speaks MQI through pymqi.
+    # Each broker reads its own connection keys (below); mixing them is a
+    # config error rather than a silently ignored key.
+    broker: Literal["rabbitmq", "ibmmq"] = "rabbitmq"
+    # RabbitMQ: names the environment variable holding the broker URL
     # (amqp(s)://user:pass@host/vhost) -- never the URL itself.
-    url_env: str
-    # Publishing is a write: no publish tool exists unless this is true.
+    url_env: str | None = None
+    # IBM MQ: the queue manager, server-connection channel and listener to
+    # connect to. `host` plus `port` becomes the MQI connection name,
+    # "host(port)".
+    queue_manager: str | None = None
+    channel: str | None = None
+    host: str | None = None
+    port: int = Field(default=1414, ge=1, le=65535)
+    # IBM MQ credentials: environment variable names, never values. Both are
+    # optional -- an MQ client with no user connects unauthenticated, which a
+    # channel set to MQCSP or TLS-only authentication still accepts.
+    user_env: str | None = None
+    password_env: str | None = None
+    # IBM MQ TLS: the channel's SSLCIPH, and the environment variable naming
+    # the client key repository (a directory holding the key database and its
+    # stash file). Without a cipher spec the connection is plain TCP.
+    ssl_cipher_spec: str | None = None
+    ssl_key_repository_env: str | None = None
+    # Publishing (or putting) is a write: no write tool exists unless this is true.
     allow_write_operations: bool = False
     timeout_seconds: float = Field(default=5.0, gt=0)
-    # Largest body a publish may send; a peeked body beyond it is cut short.
+    # Largest body a write may send; a read body beyond it is cut short.
     max_body_bytes: int = Field(default=65536, ge=1)
     queues: list[QueueSettings] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _broker_settings(self) -> QueueAdapterSettings:
+        if self.broker == "rabbitmq":
+            if not self.url_env:
+                raise ValueError("url_env is required for broker 'rabbitmq'")
+            stray = [
+                name
+                for name in _IBMMQ_KEYS
+                if getattr(self, name) not in (None, "")
+            ]
+            if stray:
+                raise ValueError(f"{', '.join(stray)} only applies to broker 'ibmmq'")
+        else:
+            missing = [name for name in ("queue_manager", "channel", "host") if not getattr(self, name)]
+            if missing:
+                plural = "are" if len(missing) > 1 else "is"
+                raise ValueError(f"{', '.join(missing)} {plural} required for broker 'ibmmq'")
+            if self.url_env:
+                raise ValueError("url_env only applies to broker 'rabbitmq'")
+        return self
 
     @model_validator(mode="after")
     def _distinct_tool_names(self) -> QueueAdapterSettings:
@@ -746,10 +789,123 @@ class QueueAdapterSettings(BaseModel):
         return self
 
     def resolve_url(self) -> str:
-        value = os.environ.get(self.url_env)
+        value = os.environ.get(self.url_env) if self.url_env else None
         if not value:
             raise ValueError(
                 f"Environment variable '{self.url_env}' is not set (required for the broker URL)."
+            )
+        return value
+
+    def ibmmq_conn_info(self) -> str:
+        """The MQI connection name, `host(port)`, built from config only."""
+        return f"{self.host}({self.port})"
+
+    def resolve_ibmmq_credentials(self) -> tuple[str | None, str | None]:
+        """The MQ user and password from the environment variables named in
+        config. Returns (None, None) when neither is configured."""
+        user = self._env_value(self.user_env, "the MQ user")
+        password = self._env_value(self.password_env, "the MQ password")
+        if user and password is None:
+            # pymqi refuses a user without a password string.
+            password = ""
+        return user, password
+
+    @staticmethod
+    def _env_value(name: str | None, what: str) -> str | None:
+        if not name:
+            return None
+        value = os.environ.get(name)
+        if value is None:
+            raise ValueError(f"Environment variable '{name}' is not set (required for {what}).")
+        return value
+
+
+# The IBM MQ connection keys: a `broker: rabbitmq` config may not set them.
+_IBMMQ_KEYS = (
+    "queue_manager",
+    "channel",
+    "host",
+    "user_env",
+    "password_env",
+    "ssl_cipher_spec",
+    "ssl_key_repository_env",
+)
+
+
+class JmsFieldSettings(BaseModel):
+    """One field of a JMS destination's JSON message body."""
+
+    name: str = Field(min_length=1)
+    type: Literal["string", "integer", "number", "boolean", "object", "array"] = "string"
+    required: bool = False
+    description: str = ""
+
+
+class JmsDestinationSettings(BaseModel):
+    """One allowlisted JMS destination. The LLM never names a destination:
+    each entry becomes a fixed `browse_<name>` or `send_<name>` tool."""
+
+    name: str = Field(min_length=1)
+    kind: Literal["queue", "topic"] = "queue"
+    direction: Literal["read", "write", "both"] = "both"
+    description: str = ""
+    # Upper bound for one browse call; the tool's max_messages can only lower it.
+    max_messages: int = Field(default=10, ge=1, le=1000)
+    # Browsing a queue hands back unacknowledged messages, which a broker can
+    # mark redelivered. False drops the browse tool for this destination.
+    browse: bool = True
+    fields: list[JmsFieldSettings] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        if value.startswith("/") or any(
+            ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value
+        ):
+            raise ValueError(
+                "name must not start with '/' or contain whitespace or control characters"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _topics_are_send_only(self) -> JmsDestinationSettings:
+        if self.kind == "topic" and self.direction in ("read", "both"):
+            raise ValueError(
+                "topic destinations support only direction: write; "
+                "browsing a topic is not offered"
+            )
+        return self
+
+
+class JmsAdapterSettings(BaseModel):
+    # Names the environment variable holding the STOMP URL
+    # (stomp(s)://user:pass@host:port) -- never the URL itself.
+    url_env: str = Field(min_length=1)
+    # Sending is a write: no send tool exists unless this is true.
+    allow_write_operations: bool = False
+    timeout_seconds: float = Field(default=5.0, gt=0)
+    # Largest body a send may publish; a longer browsed body is cut short.
+    max_body_bytes: int = Field(default=65536, ge=1)
+    destinations: list[JmsDestinationSettings] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _distinct_tool_names(self) -> JmsAdapterSettings:
+        seen: dict[str, str] = {}
+        for destination in self.destinations:
+            suffix = queue_tool_suffix(destination.name)
+            if suffix in seen:
+                raise ValueError(
+                    f"destinations: '{seen[suffix]}' and '{destination.name}' would get "
+                    f"the same tool name ('{suffix}')."
+                )
+            seen[suffix] = destination.name
+        return self
+
+    def resolve_url(self) -> str:
+        value = os.environ.get(self.url_env)
+        if not value:
+            raise ValueError(
+                f"Environment variable '{self.url_env}' is not set (required for the JMS URL)."
             )
         return value
 
@@ -951,6 +1107,90 @@ class SapAdapterSettings(BaseModel):
         return self
 
 
+class EdiFolderSettings(BaseModel):
+    """One explicitly allowlisted inbound directory holding EDI files."""
+
+    model_config = {"extra": "forbid"}
+
+    name: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    format: Literal["auto", "x12", "edifact"] = "auto"
+    transaction_sets: list[str] = Field(default_factory=list)
+    file_extensions: list[str] = Field(
+        default_factory=lambda: [".edi", ".x12", ".edifact", ".txt"]
+    )
+    description: str = ""
+    encoding: str | None = None
+
+    @field_validator("encoding")
+    @classmethod
+    def _valid_encoding(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("encoding must not be blank.")
+        try:
+            codecs.lookup(stripped)
+        except LookupError as exc:
+            raise ValueError(f"unknown text encoding '{stripped}'.") from exc
+        return stripped
+
+    @field_validator("name", "path")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("value must not be blank.")
+        return stripped
+
+    @field_validator("transaction_sets")
+    @classmethod
+    def _normalize_transaction_sets(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for item in values:
+            code = item.strip().upper()
+            if not code:
+                raise ValueError("transaction_sets entries must not be blank.")
+            normalized.append(code)
+        return normalized
+
+    @field_validator("file_extensions")
+    @classmethod
+    def _normalize_extensions(cls, values: list[str]) -> list[str]:
+        if not values:
+            raise ValueError("file_extensions must include at least one extension.")
+        normalized: list[str] = []
+        for ext in values:
+            cleaned = ext.strip().lower()
+            if not cleaned:
+                raise ValueError("file_extensions entries must not be blank.")
+            if not cleaned.startswith("."):
+                cleaned = f".{cleaned}"
+            normalized.append(cleaned)
+        return normalized
+
+
+class EdiAdapterSettings(BaseModel):
+    """Configuration for the read-only EDI X12 / UN/EDIFACT document adapter."""
+
+    model_config = {"extra": "forbid"}
+
+    folders: list[EdiFolderSettings] = Field(min_length=1)
+    max_file_bytes: int = Field(default=1_048_576, gt=0)
+    max_list_results: int = Field(default=100, gt=0)
+    max_scan_files: int = Field(default=500, gt=0)
+
+    @model_validator(mode="after")
+    def _distinct_folders(self) -> EdiAdapterSettings:
+        seen: set[str] = set()
+        for folder in self.folders:
+            if folder.name in seen:
+                raise ValueError(f"folders: duplicate folder name '{folder.name}'.")
+            seen.add(folder.name)
+        return self
+
+
 class AdapterAuthorizationConfig(BaseModel):
     """`adapters[].authorization`: glob patterns over this adapter's tool
     names, written without the `<adapter_id>_` prefix. They are applied to
@@ -1004,6 +1244,10 @@ class AdapterConfig(BaseModel):
         "elasticsearch",
         "redis",
         "cassandra",
+        "jms",
+
+
+        "edi",
     ]
     enabled: bool = True
     config: dict[str, Any] = Field(default_factory=dict)
@@ -1053,6 +1297,17 @@ class AdapterConfig(BaseModel):
         if self.type != "redis":
             raise ValueError(f"Adapter '{self.id}' is type '{self.type}', not 'redis'.")
         return RedisAdapterSettings.model_validate(self.config)
+
+    def jms_settings(self) -> JmsAdapterSettings:
+        if self.type != "jms":
+            raise ValueError(f"Adapter '{self.id}' is type '{self.type}', not 'jms'.")
+        return JmsAdapterSettings.model_validate(self.config)
+
+
+    def edi_settings(self) -> EdiAdapterSettings:
+        if self.type != "edi":
+            raise ValueError(f"Adapter '{self.id}' is type '{self.type}', not 'edi'.")
+        return EdiAdapterSettings.model_validate(self.config)
 
 
 class AuditConfig(BaseModel):

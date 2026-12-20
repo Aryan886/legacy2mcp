@@ -166,7 +166,7 @@ adapters:
           params:
             - { name: status, type: string, required: true }
             - { name: since, type: string, required: true }
-      procedures:                   # postgres only so far
+      procedures:                   # postgres and mssql so far
         - name: orders_by_status    # a function: rows come back
           read_only: true           # runs in a read-only transaction
         - name: apply_discount      # a write: hidden unless allow_write_operations
@@ -213,7 +213,7 @@ PyMySQL would verify nothing. Any other option is an error. A table's `schema` i
 name, and defaults to the DSN's database. Unless `allow_write_operations: true`, the
 session is set `READ ONLY` when it opens, so the server itself refuses any statement that
 would change data or schema. `discover --stored-procs` reads MySQL's procedures and
-functions, but `procedures:` is Postgres-only so far. `information_schema.ROUTINES` only
+functions, but `procedures:` is Postgres and SQL Server only so far. `information_schema.ROUTINES` only
 lists the routines the user may run, so a user granted `SELECT` alone finds none: grant it
 `EXECUTE` on the database (or the global `SHOW_ROUTINE` on MySQL 8.0.20 and later) for discovery.
 
@@ -228,7 +228,7 @@ spelling, normally upper case (`[ID, STATUS]`).
 for example `DATABASE=LEGACY;HOSTNAME=db.internal;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=...`.
 Leave `schema` unset to use Db2's `CURRENT SCHEMA`. Tables, columns and stored procedures
 are read from the `SYSCAT` catalog; `discover --stored-procs` supports LUW procedures,
-while exposing configured `procedures:` for calls remains Postgres-only. Use a Db2 role
+while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a Db2 role
 with only the catalog and table `SELECT` privileges the MCP server needs: Db2 has no
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
@@ -245,7 +245,7 @@ Teradata is not always unique.
 `DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
 plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
 procedures and their parameters (external procedures have not been tested against a live
-system yet), while exposing configured `procedures:` for calls remains Postgres-only. Use a
+system yet), while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a
 Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
 needs: the adapter is read-only by default, but the database grants are what enforce it.
 A table select sends its row cap to Teradata as `TOP n`, so the database stops after that
@@ -299,7 +299,7 @@ come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
 columns come from `sysindexes` and `index_col()`, because ASE only fills the
 legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
 supports ASE procedures, while exposing configured `procedures:` for calls
-remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
+is Postgres and SQL Server only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -325,6 +325,31 @@ and Postgres refuses any table write it attempts (a read-only transaction doesn'
 everything, e.g. `nextval()` on a sequence or calls out to other systems). Overloaded
 procedures, parameters with no name, and procedures that `COMMIT` or `ROLLBACK` themselves
 (the call runs inside the driver's transaction) aren't supported yet.
+
+On `dialect: mssql` (default schema `dbo`) a few things work differently, because T-SQL does:
+
+- An `OUTPUT` parameter is `INOUT`: the tool accepts a value for it but never requires one,
+  and passes `NULL` when it's left out. Its value comes back in the result, read through a
+  declared variable, so a procedure that also `SELECT`s rows of its own still returns just
+  its `OUTPUT` values:
+
+  ```sql
+  CREATE PROCEDURE dbo.apply_discount @order_id int, @pct decimal(5, 2),
+      @note nvarchar(200) OUTPUT, @new_total decimal(10, 2) OUTPUT AS ...
+  ```
+
+  ```text
+  orders_proc_apply_discount({"order_id": 1, "pct": 10, "note": "vip"})
+  -> {"note": "vip (-10%)", "new_total": "9.45"}
+  ```
+
+- Every other parameter is required. SQL Server keeps a T-SQL parameter's default in the
+  procedure's source, not the catalog, so the tool can't tell which ones have one.
+- A table-valued function's rows come back like a Postgres function's. A scalar function
+  comes back as one row with one column named after the function.
+- `read_only: true` rolls the call back instead of committing it, since SQL Server has no
+  read-only transaction (see [security.md](security.md)).
+- Table-valued, `cursor` and `sql_variant` parameters aren't supported.
 
 Columns are introspected from the live schema at startup, the same way SOAP operation
 schemas come from the WSDL -- there's nothing to hand-maintain. **There is no path from
@@ -506,6 +531,146 @@ without the adapter prefix:
       allowed_tool_patterns: ["peek_*"]   # serve only the peek tools
       denied_tool_patterns: ["peek_audit_*"]
 ```
+
+## Point it at a JMS queue or topic
+
+```bash
+pip install "legacy2mcp[jms]"   # adds stomp.py
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_jms
+    type: jms
+    config:
+      url_env: ORDERS_JMS_URL        # stomp:// or stomp+ssl:// URL, never in the YAML
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      destinations:
+        - name: order-events
+          kind: queue                # queue or topic; topics are send-only
+          direction: both            # read -> browse, write -> send, both -> both
+          max_messages: 10
+          browse: true               # false: no browse tool for this queue (see below)
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+        - name: events
+          kind: topic
+          direction: write
+          fields:
+            - { name: kind, type: string, required: true }
+```
+
+`url_env` holds a `stomp://user:pass@host:port` or
+`stomp+ssl://user:pass@host:port` URL, read from the environment on each call.
+Default ports are 61613 for STOMP and 61614 for STOMP over TLS. The URL is
+never placed in the YAML or logs.
+
+Each destination gets fixed tools; none of them takes a destination name:
+
+- **`orders_jms_browse_order_events`** (read-only, for queue destinations with
+  `read` or `both`) subscribes with client acknowledgement, collects up to
+  `max_messages` messages, then closes without acknowledging them. The broker
+  requeues unacknowledged messages when the connection closes, which can mark
+  them `redelivered` and count toward a broker delivery limit. The tool
+  description says so. Set `browse: false` on a queue where that matters.
+  `truncated` is true when the browse stopped at its limit. Bodies over
+  `max_body_bytes` are cut short and flagged `body_truncated`.
+- **`orders_jms_send_order_events`** (a write, for queues and topics with
+  `write` or `both`) only exists with `allow_write_operations: true`. Its
+  arguments are the destination's `fields`, sent as one JSON message. The
+  call waits for the broker's STOMP `RECEIPT` before reporting success, and a
+  broker `ERROR` or a missing receipt within `timeout_seconds` raises
+  `AdapterError`. Topics are send-only because browsing a topic only sees
+  messages published after subscribing unless a durable subscription exists.
+
+Every call opens its own connection and closes it when done. A template lives
+at [`examples/jms/config.template.yaml`](../examples/jms/config.template.yaml).
+See [security.md](security.md#jms-adapter) for the safety model.
+
+## Point it at an IBM MQ queue
+
+The same `queue` adapter speaks MQI to IBM MQ through
+[`pymqi`](https://pypi.org/project/pymqi/), with `broker: ibmmq`. IBM MQ uses
+its own words for the two tools, so they are `browse_<queue>` and
+`put_<queue>`.
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # adds pymqi; the MQ client libraries must be installed too
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_mq
+    type: queue
+    config:
+      broker: ibmmq
+      queue_manager: QM1              # the queue manager to connect to
+      channel: L2M.SVRCONN            # its server-connection channel
+      host: mq.internal               # the listener; host + port form the MQI connection name
+      port: 1414
+      user_env: MQ_USER               # optional: environment variable names, never values
+      password_env: MQ_PASSWORD
+      ssl_cipher_spec: ANY_TLS12_OR_HIGHER   # optional: the channel's SSLCIPH
+      ssl_key_repository_env: MQ_KEY_REPO    # optional: env var naming the client key repository
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      queues:                         # same shape as discover --queue-config
+        - name: ORDERS.IN
+          direction: both             # read -> browse, write -> put, both -> both
+          max_messages: 10
+          peek: true                  # false: no browse tool for this queue
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+```
+
+Neither tool takes a queue name, so the model can only reach the queues listed
+here:
+
+- **`orders_mq_browse_ORDERS_IN`** (read-only, for `read` and `both` queues)
+  browses up to `max_messages` messages with `MQGMO_BROWSE_FIRST` /
+  `MQGMO_BROWSE_NEXT`, so every message stays on the queue in its order and none
+  is marked redelivered:
+
+  ```text
+  orders_mq_browse_ORDERS_IN {"max_messages": 2}
+  -> {"messages": [{"body": {"orderId": 1001, "status": "paid"},
+                    "headers": {"msg_id": "414d5120...", "correl_id": "",
+                                "put_date": "20261221", "put_time": "00112233",
+                                "user_identifier": "app", "backout_count": "0"}},
+                   {"body": {"orderId": 1002}, "headers": {"...": "..."}}],
+      "count": 2, "truncated": true}
+  ```
+
+  Each message's MQMD metadata comes back in `headers`. A body that is valid
+  JSON comes back parsed, anything else as text; a body over `max_body_bytes` is
+  cut short and flagged `"body_truncated": true`. The first browse of a call
+  waits up to `timeout_seconds` for a message to arrive. There is no
+  `redelivered` field, because a browse never redelivers anything.
+- **`orders_mq_put_ORDERS_IN`** (a write, for `write` and `both` queues) only
+  exists with `allow_write_operations: true`. Its arguments are the queue's
+  `fields`, put as one UTF-8 JSON message (`MQFMT_STRING`, CCSID 1208) with
+  `MQPMO_NO_SYNCPOINT`, so no unit of work is left open:
+
+  ```text
+  orders_mq_put_ORDERS_IN {"orderId": 1001, "status": "paid"}
+  -> {"published": true, "message_id": "414d5120514d31202020202020202020..."}
+  ```
+
+The adapter never creates a queue or a queue manager, and it sets no MQ message
+properties: the put sends the JSON body alone. `legacy2mcp init --from-contract`
+still writes a RabbitMQ config, so an IBM MQ config is written by hand from
+[`examples/ibmmq/config.template.yaml`](../examples/ibmmq/config.template.yaml).
+For `authorization`, its tools are `browse_<queue>` and `put_<queue>` without
+the adapter prefix. See
+[security.md](security.md#queue-adapter-ibm-mq) for what a browse and a put do
+to a live queue.
 
 ## Point it at a Redis key space
 
@@ -775,7 +940,9 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `jms`, `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ or IBM MQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, `elasticsearch`, or `edi` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -877,16 +1044,38 @@ to use `auth` and environment variables, independently of this media type.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.broker` | `rabbitmq` | the only broker so far |
-| `adapters[].config.url_env` | — | env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) |
-| `adapters[].config.allow_write_operations` | `false` | expose the publish tools |
-| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, and the longest a peek runs |
-| `adapters[].config.max_body_bytes` | `65536` | largest body a publish sends; longer peeked bodies are cut short |
+| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika) or `ibmmq` (MQI, through pymqi). Each reads only its own connection keys below |
+| `adapters[].config.url_env` | — | RabbitMQ only, required: env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) |
+| `adapters[].config.queue_manager` | — | IBM MQ only, required: the queue manager to connect to |
+| `adapters[].config.channel` | — | IBM MQ only, required: the server-connection channel |
+| `adapters[].config.host` | — | IBM MQ only, required: the listener host; `host` + `port` is the MQI connection name `host(port)` |
+| `adapters[].config.port` | `1414` | IBM MQ only: the listener port |
+| `adapters[].config.user_env` / `.password_env` | unset | IBM MQ only: env vars holding the MQ user and password, read at call time; both optional |
+| `adapters[].config.ssl_cipher_spec` | unset | IBM MQ only: the channel's `SSLCIPH`, set on the MQCD; without it the connection is plain TCP |
+| `adapters[].config.ssl_key_repository_env` | unset | IBM MQ only: env var naming the client key repository directory |
+| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ) or put (IBM MQ) tools |
+| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, and the longest a peek or browse runs |
+| `adapters[].config.max_body_bytes` | `65536` | largest body a write sends; longer read bodies are cut short |
 | `adapters[].config.queues[].name` / `.description` | — | one allowlisted queue |
-| `adapters[].config.queues[].direction` | `both` | `read` (peek tool), `write` (publish tool), or `both` |
-| `adapters[].config.queues[].max_messages` | `10` | most messages one peek returns |
-| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's peek tool (a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`) |
+| `adapters[].config.queues[].direction` | `both` | `read` (peek/browse tool), `write` (publish/put tool), or `both` |
+| `adapters[].config.queues[].max_messages` | `10` | most messages one peek or browse returns |
+| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse changes nothing) |
 | `adapters[].config.queues[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the publish tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
+
+**JMS adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.url_env` | — | env var holding the `stomp://` or `stomp+ssl://` URL |
+| `adapters[].config.allow_write_operations` | `false` | expose the send tools |
+| `adapters[].config.timeout_seconds` | `5` | STOMP connect handshake, browse wait, and send receipt wait |
+| `adapters[].config.max_body_bytes` | `65536` | largest body a send publishes; longer browsed bodies are cut short |
+| `adapters[].config.destinations[].name` / `.description` | — | one allowlisted destination |
+| `adapters[].config.destinations[].kind` | `queue` | `queue` or `topic`; topics are send-only |
+| `adapters[].config.destinations[].direction` | `both` | `read` (browse tool), `write` (send tool), or `both`; topics require `write` |
+| `adapters[].config.destinations[].max_messages` | `10` | most messages one browse returns |
+| `adapters[].config.destinations[].browse` | `true` | `false` drops this destination's browse tool (browsing requeues unacknowledged messages) |
+| `adapters[].config.destinations[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the send tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
 
 **GraphQL adapter config:**
 
@@ -915,6 +1104,22 @@ to use `auth` and environment variables, independently of this media type.
 | `adapters[].config.functions[].name` | — | one explicitly allowlisted RFC-enabled function module or BAPI |
 | `adapters[].config.functions[].description` | empty | tool description shown to MCP clients |
 | `adapters[].config.functions[].write` | required | explicit safety classification; `true` entries are hidden in this read-only release |
+
+**EDI adapter config:**
+
+The EDI adapter uses a built-in X12 / UN/EDIFACT parser with no extra package dependencies. `list_documents` scans newest files first (by modification time), capped by `max_scan_files`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.max_file_bytes` | `1048576` | per-file size limit enforced before reading |
+| `adapters[].config.max_list_results` | `100` | maximum matching documents returned by `list_documents` |
+| `adapters[].config.max_scan_files` | `500` | maximum candidate files read and parsed per `list_documents` call |
+| `adapters[].config.folders[].name` | — | logical folder name shown in the tool schema `enum` |
+| `adapters[].config.folders[].path` | — | allowlisted inbound directory on disk; symlink and traversal escapes are rejected |
+| `adapters[].config.folders[].format` | `auto` | `auto`, `x12`, or `edifact` |
+| `adapters[].config.folders[].encoding` | `auto` (`utf-8` -> `latin-1`) | optional explicit text encoding for files in the folder; by default tries UTF-8 and falls back to `latin-1` |
+| `adapters[].config.folders[].transaction_sets` | `[]` (all) | optional allowlist of X12 transaction sets (`850`, `810`, `856`) or EDIFACT messages (`ORDERS`, `INVOIC`) |
+| `adapters[].config.folders[].file_extensions` | `[".edi", ".x12", ".edifact", ".txt"]` | allowed file extensions inside the folder |
 
 **Security config:**
 
@@ -985,7 +1190,8 @@ pattern. Deny wins. The patterns apply to what the adapter discovered, so
 `allow_write_operations`, `include_operations` / `exclude_operations`,
 the DB/REST/SAP `write` flags and a queue's `direction` / `peek` stay the
 ceiling: `["*"]` never brings back a write the adapter hid, such as a
-queue's `publish_*` tool while writes are off. A hidden tool is left out of `tools/list` and
+queue's `publish_*` tool while writes are off (or `put_*` on IBM MQ). A hidden
+tool is left out of `tools/list` and
 `describe_capabilities`, and calling it answers `Unknown tool`, the same as
 a tool that doesn't exist. A pattern that matches no discovered tool logs a
 warning at startup.
