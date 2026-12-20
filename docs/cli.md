@@ -240,7 +240,7 @@ A few things worth knowing:
   still produces real contract entries, but `init --from-contract` skips
   them with a clear TODO rather than pretending they work: a stored
   procedure is called by listing it under a `db` adapter's `procedures:` by
-  hand (Postgres only so far, see [configuration.md](configuration.md)).
+  hand (Postgres and SQL Server so far, see [configuration.md](configuration.md)).
   Same reason `discover`'s auto-demo (above) has nothing to launch for a
   contract made up only of those -- it says so and just exits with the
   contract already written, rather than failing the whole command.

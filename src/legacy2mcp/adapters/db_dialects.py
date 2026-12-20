@@ -22,7 +22,7 @@ query construction never depends on which dialect is in play -- only
 Calling an allowlisted stored procedure is the one exception: the call
 syntax and the handling of OUT/INOUT parameters differ too much across
 drivers to share one statement shape, so each dialect builds its own
-call in `call_procedure()`. Only Postgres implements it so far.
+call in `call_procedure()`. Postgres and SQL Server implement it so far.
 """
 
 from __future__ import annotations
@@ -143,6 +143,10 @@ class ProcedureParamInfo:
     sql_type: str
     mode: str  # "IN" / "OUT" / "INOUT", or "" if the catalog didn't say
     has_default: bool = False  # only set by describe_procedure(); a defaulted IN can be left out
+    # The full type to declare a variable of, length and precision included
+    # (`nvarchar(50)`, `decimal(10, 2)`). Only SQL Server sets it: its OUTPUT
+    # parameters are read back through a declared variable.
+    declared_type: str = ""
 
     @property
     def is_out(self) -> bool:
@@ -159,6 +163,9 @@ class ProcedureInfo:
     name: str
     kind: str  # "procedure" | "function"
     params: list[ProcedureParamInfo]
+    # A function that returns one value rather than a table (SQL Server's
+    # scalar functions); it's selected as a single column named after it.
+    scalar: bool = False
 
 
 class ProcedureLookupError(Exception):
@@ -203,6 +210,9 @@ class DbDialect(ABC):
     in db_adapter.py so the allowlist/schema logic has one home."""
 
     name: str = "base"
+    # The schema a procedure is looked up and called in when config doesn't
+    # name one. Only set on the dialects that can call procedures.
+    default_schema: str | None = None
 
     def __init__(self, allow_writes: bool = False):
         # The adapter's allow_write_operations, for a dialect that can open
@@ -246,9 +256,9 @@ class DbDialect(ABC):
         """Catalog entry for exactly one allowlisted procedure or function,
         with each parameter's mode and whether it has a default. Raises
         ProcedureLookupError when there's no single, fully named match.
-        Not abstract: only Postgres implements stored-procedure calling so
-        far, and config validation stops a `procedures:` list on any other
-        dialect before this is reached."""
+        Not abstract: only Postgres and SQL Server implement stored-procedure
+        calling so far, and config validation stops a `procedures:` list on
+        any other dialect before this is reached."""
         raise NotImplementedError(f"Stored-procedure calling is not implemented for the '{self.name}' dialect yet.")
 
     def call_procedure(
@@ -325,6 +335,7 @@ class DbDialect(ABC):
 
 class PostgresDialect(DbDialect):
     name = "postgres"
+    default_schema = "public"
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import psycopg
@@ -491,6 +502,7 @@ class PostgresDialect(DbDialect):
 
 class SqlServerDialect(DbDialect):
     name = "mssql"
+    default_schema = "dbo"
 
     def connect(self, dsn: str, timeout_seconds: float) -> Any:
         import pyodbc
@@ -541,6 +553,193 @@ class SqlServerDialect(DbDialect):
 
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         return self._execute_positional(conn, sql, params)
+
+    def describe_procedure(self, conn: Any, name: str, db_schema: str | None) -> ProcedureInfo:
+        # sys.parameters rather than information_schema: it has the length,
+        # precision and scale a variable declaration needs, and whether a
+        # parameter is a table type. Parameter 0 is a scalar function's
+        # return value. has_default_value is only ever set for CLR routines:
+        # a T-SQL parameter's default lives in the routine's source text,
+        # not the catalog, so every T-SQL IN parameter reads as required.
+        sql = (
+            "SELECT o.type, p.parameter_id, p.name, TYPE_NAME(p.system_type_id), t.name, ts.name, "
+            "  t.is_user_defined, t.is_table_type, p.max_length, p.precision, p.scale, "
+            "  p.is_output, p.has_default_value "
+            "FROM sys.objects o "
+            "JOIN sys.schemas s ON s.schema_id = o.schema_id "
+            "LEFT JOIN sys.parameters p ON p.object_id = o.object_id AND p.parameter_id > 0 "
+            "LEFT JOIN sys.types t ON t.user_type_id = p.user_type_id "
+            "LEFT JOIN sys.schemas ts ON ts.schema_id = t.schema_id "
+            "WHERE s.name = ? AND o.name = ? AND o.type IN ('P', 'PC', 'FN', 'FS', 'IF', 'TF', 'FT') "
+            "ORDER BY p.parameter_id"
+        )
+        schema = db_schema or self.default_schema
+        cur = conn.cursor()
+        cur.execute(sql, (schema, name))
+        rows = cur.fetchall()
+        conn.commit()
+        if not rows:
+            raise ProcedureLookupError(f"'{schema}.{name}' was not found in the live catalog.")
+
+        object_type = rows[0][0].strip()
+        proc = ProcedureInfo(
+            name=name,
+            kind="procedure" if object_type in ("P", "PC") else "function",
+            params=[],
+            scalar=object_type in ("FN", "FS"),
+        )
+        for row in rows:
+            (_, position, param_name, base_type, type_name, type_schema, user_defined, table_type,
+             max_length, precision, scale, is_output, has_default) = row
+            if position is None:
+                continue  # a routine with no parameters at all
+            if not _MSSQL_PARAM_NAME.fullmatch(param_name or ""):
+                raise ProcedureLookupError(
+                    f"'{schema}.{name}' has a parameter named {param_name!r} at position {position}; "
+                    f"only parameters named like @plain_name can be called."
+                )
+            if table_type:
+                raise ProcedureLookupError(
+                    f"'{schema}.{name}' takes a table-valued parameter ({param_name}); "
+                    f"calling one isn't supported yet."
+                )
+            if (base_type or "").lower() in ("cursor", "sql_variant", "table"):
+                raise ProcedureLookupError(
+                    f"'{schema}.{name}' has a {base_type} parameter ({param_name}); calling one isn't supported."
+                )
+            declared = (
+                f"{self.quote_ident(type_schema)}.{self.quote_ident(type_name)}"
+                if user_defined
+                else _mssql_declared_type(base_type, max_length, precision, scale)
+            )
+            proc.params.append(
+                ProcedureParamInfo(
+                    name=param_name[1:],
+                    sql_type=base_type,
+                    # SQL Server has no write-only parameter: an OUTPUT
+                    # parameter also takes the caller's value, so it's INOUT.
+                    # Left out, it's passed as NULL, so it never has to be given.
+                    mode="INOUT" if is_output else "IN",
+                    has_default=bool(is_output or has_default),
+                    declared_type=declared,
+                )
+            )
+        return proc
+
+    def call_procedure(
+        self,
+        conn: Any,
+        proc: ProcedureInfo,
+        db_schema: str | None,
+        arguments: dict[str, Any],
+        read_only: bool,
+    ) -> list[dict[str, Any]]:
+        # Every value is a positional `?`; parameter names were checked
+        # against _MSSQL_PARAM_NAME by describe_procedure() and the routine
+        # name is quoted. pyodbc can't bind an output parameter, so an OUTPUT
+        # parameter goes through a declared variable that's selected at the
+        # end of the batch:
+        #
+        #   SET NOCOUNT ON;
+        #   DECLARE @l2m_out0 nvarchar(200) = ?;
+        #   EXEC "dbo"."apply_discount" @order_id = ?, @note = @l2m_out0 OUTPUT;
+        #   SELECT @l2m_out0 AS "note";
+        #
+        # SQL Server has no read-only transaction: a `read_only` call runs in
+        # the driver's transaction and is rolled back instead of committed,
+        # so whatever it changed is undone.
+        target = self.qualify(proc.name, db_schema or self.default_schema)
+        declares: list[str] = []
+        declare_binds: list[Any] = []
+        call_binds: list[Any] = []
+        if proc.kind == "function":
+            # A T-SQL function takes its arguments by position only, with
+            # DEFAULT standing in for one that's left out.
+            call_args = []
+            for param in proc.params:
+                if param.name in arguments:
+                    call_args.append("?")
+                    call_binds.append(arguments[param.name])
+                else:
+                    call_args.append("DEFAULT")
+            if proc.scalar:
+                statement = f"SELECT {target}({', '.join(call_args)}) AS {self.quote_ident(proc.name)};"
+            else:
+                statement = f"SELECT * FROM {target}({', '.join(call_args)});"
+            batch = statement
+        else:
+            exec_args: list[str] = []
+            selected: list[str] = []
+            for index, param in enumerate(proc.params):
+                if param.returns_value:
+                    variable = f"@l2m_out{index}"
+                    if param.name in arguments:
+                        declares.append(f"DECLARE {variable} {param.declared_type} = ?;")
+                        declare_binds.append(arguments[param.name])
+                    else:
+                        declares.append(f"DECLARE {variable} {param.declared_type};")
+                    exec_args.append(f"@{param.name} = {variable} OUTPUT")
+                    selected.append(f"{variable} AS {self.quote_ident(param.name)}")
+                elif param.name in arguments:
+                    exec_args.append(f"@{param.name} = ?")
+                    call_binds.append(arguments[param.name])
+            lines = ["SET NOCOUNT ON;", *declares, f"EXEC {target} {', '.join(exec_args)};" if exec_args else f"EXEC {target};"]
+            if selected:
+                lines.append(f"SELECT {', '.join(selected)};")
+            batch = "\n".join(lines)
+
+        try:
+            cur = conn.cursor()
+            cur.execute(batch, [*declare_binds, *call_binds])
+            # A procedure may return result sets of its own before the
+            # SELECT of its OUTPUT values, which always comes last. Every set
+            # is read through, so an error the procedure raises after its
+            # first result set still surfaces here.
+            rows: list[dict[str, Any]] = []
+            while True:
+                if cur.description is not None:
+                    rows = self._rows_from_cursor(cur)
+                if not cur.nextset():
+                    break
+            if proc.kind == "procedure" and not any(p.returns_value for p in proc.params):
+                rows = []
+            if read_only:
+                conn.rollback()
+            else:
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return rows
+
+
+# A T-SQL parameter name as SQL Server stores it: `@` and an identifier.
+# It goes into the EXEC text unquoted (a parameter name can't be
+# delimited), so nothing but letters, digits and _ is let through.
+_MSSQL_PARAM_NAME = re.compile(r"@[^\W\d]\w*")
+
+_MSSQL_SIZED_BYTES = ("varchar", "char", "varbinary", "binary")
+_MSSQL_SIZED_CHARS = ("nvarchar", "nchar")
+_MSSQL_PRECISION_SCALE = ("decimal", "numeric")
+_MSSQL_SCALE_ONLY = ("datetime2", "time", "datetimeoffset")
+
+
+def _mssql_declared_type(base_type: str, max_length: int, precision: int, scale: int) -> str:
+    """`nvarchar(50)`, `decimal(10, 2)`, `varbinary(max)` and so on, from a
+    system type's name and sys.parameters' max_length (in bytes, -1 for max),
+    precision and scale."""
+    type_name = (base_type or "").lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", type_name):
+        raise ProcedureLookupError(f"Unexpected SQL Server type name {base_type!r}.")
+    if type_name in _MSSQL_SIZED_BYTES:
+        return f"{type_name}({'max' if max_length == -1 else int(max_length)})"
+    if type_name in _MSSQL_SIZED_CHARS:
+        return f"{type_name}({'max' if max_length == -1 else int(max_length) // 2})"
+    if type_name in _MSSQL_PRECISION_SCALE:
+        return f"{type_name}({int(precision)}, {int(scale)})"
+    if type_name in _MSSQL_SCALE_ONLY:
+        return f"{type_name}({int(scale)})"
+    return type_name
 
 
 class AccessDialect(DbDialect):
