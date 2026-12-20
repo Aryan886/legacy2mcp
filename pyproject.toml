@@ -90,6 +90,9 @@ queue = ["pika>=1.3,<2"]
 # JMS adapter STOMP client (ActiveMQ / Artemis), imported lazily when a JMS
 # tool is called.
 jms = ["stomp.py>=9.0,<10"]
+# Queue adapter broker client (IBM MQ), imported lazily when a queue tool is
+# called. pymqi also needs IBM's MQ client libraries installed on the host.
+ibmmq = ["pymqi>=1.12,<2"]
 # Redis adapter client, imported lazily when a Redis tool is called.
 redis = ["redis>=5.0,<9"]
 # SOAP WS-Security XML Signature. Kept optional because xmlsec may need

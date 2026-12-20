@@ -9,8 +9,8 @@ the app.
 
 v0.1 implements the "soap" adapter type. v0.2 adds "db" (Postgres /
 SQL Server / Oracle, table allowlist + named parameterized queries
-only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ only so
-far) publishes to and peeks at the queues listed in config.
+only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ, or IBM
+MQ through pymqi) publishes to and reads the queues listed in config.
 """
 
 from __future__ import annotations
@@ -722,16 +722,57 @@ def queue_tool_suffix(queue_name: str) -> str:
 
 
 class QueueAdapterSettings(BaseModel):
-    broker: Literal["rabbitmq"] = "rabbitmq"
-    # Names the environment variable holding the broker URL
+    # `rabbitmq` speaks AMQP through pika; `ibmmq` speaks MQI through pymqi.
+    # Each broker reads its own connection keys (below); mixing them is a
+    # config error rather than a silently ignored key.
+    broker: Literal["rabbitmq", "ibmmq"] = "rabbitmq"
+    # RabbitMQ: names the environment variable holding the broker URL
     # (amqp(s)://user:pass@host/vhost) -- never the URL itself.
-    url_env: str
-    # Publishing is a write: no publish tool exists unless this is true.
+    url_env: str | None = None
+    # IBM MQ: the queue manager, server-connection channel and listener to
+    # connect to. `host` plus `port` becomes the MQI connection name,
+    # "host(port)".
+    queue_manager: str | None = None
+    channel: str | None = None
+    host: str | None = None
+    port: int = Field(default=1414, ge=1, le=65535)
+    # IBM MQ credentials: environment variable names, never values. Both are
+    # optional -- an MQ client with no user connects unauthenticated, which a
+    # channel set to MQCSP or TLS-only authentication still accepts.
+    user_env: str | None = None
+    password_env: str | None = None
+    # IBM MQ TLS: the channel's SSLCIPH, and the environment variable naming
+    # the client key repository (a directory holding the key database and its
+    # stash file). Without a cipher spec the connection is plain TCP.
+    ssl_cipher_spec: str | None = None
+    ssl_key_repository_env: str | None = None
+    # Publishing (or putting) is a write: no write tool exists unless this is true.
     allow_write_operations: bool = False
     timeout_seconds: float = Field(default=5.0, gt=0)
-    # Largest body a publish may send; a peeked body beyond it is cut short.
+    # Largest body a write may send; a read body beyond it is cut short.
     max_body_bytes: int = Field(default=65536, ge=1)
     queues: list[QueueSettings] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _broker_settings(self) -> QueueAdapterSettings:
+        if self.broker == "rabbitmq":
+            if not self.url_env:
+                raise ValueError("url_env is required for broker 'rabbitmq'")
+            stray = [
+                name
+                for name in _IBMMQ_KEYS
+                if getattr(self, name) not in (None, "")
+            ]
+            if stray:
+                raise ValueError(f"{', '.join(stray)} only applies to broker 'ibmmq'")
+        else:
+            missing = [name for name in ("queue_manager", "channel", "host") if not getattr(self, name)]
+            if missing:
+                plural = "are" if len(missing) > 1 else "is"
+                raise ValueError(f"{', '.join(missing)} {plural} required for broker 'ibmmq'")
+            if self.url_env:
+                raise ValueError("url_env only applies to broker 'rabbitmq'")
+        return self
 
     @model_validator(mode="after")
     def _distinct_tool_names(self) -> QueueAdapterSettings:
@@ -747,12 +788,47 @@ class QueueAdapterSettings(BaseModel):
         return self
 
     def resolve_url(self) -> str:
-        value = os.environ.get(self.url_env)
+        value = os.environ.get(self.url_env) if self.url_env else None
         if not value:
             raise ValueError(
                 f"Environment variable '{self.url_env}' is not set (required for the broker URL)."
             )
         return value
+
+    def ibmmq_conn_info(self) -> str:
+        """The MQI connection name, `host(port)`, built from config only."""
+        return f"{self.host}({self.port})"
+
+    def resolve_ibmmq_credentials(self) -> tuple[str | None, str | None]:
+        """The MQ user and password from the environment variables named in
+        config. Returns (None, None) when neither is configured."""
+        user = self._env_value(self.user_env, "the MQ user")
+        password = self._env_value(self.password_env, "the MQ password")
+        if user and password is None:
+            # pymqi refuses a user without a password string.
+            password = ""
+        return user, password
+
+    @staticmethod
+    def _env_value(name: str | None, what: str) -> str | None:
+        if not name:
+            return None
+        value = os.environ.get(name)
+        if value is None:
+            raise ValueError(f"Environment variable '{name}' is not set (required for {what}).")
+        return value
+
+
+# The IBM MQ connection keys: a `broker: rabbitmq` config may not set them.
+_IBMMQ_KEYS = (
+    "queue_manager",
+    "channel",
+    "host",
+    "user_env",
+    "password_env",
+    "ssl_cipher_spec",
+    "ssl_key_repository_env",
+)
 
 
 class JmsFieldSettings(BaseModel):

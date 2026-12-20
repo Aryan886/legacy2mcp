@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   subscribes with client acknowledgement and closes without ACKing, which the
   tool description explains. Topics are send-only. `stomp.py` is lazy and
   lives in the optional `jms` extra.
+- **IBM MQ queue adapter** (#107): `type: queue` with `broker: ibmmq` browses
+  allowlisted queues through `pymqi` (`MQGMO_BROWSE_FIRST` /
+  `MQGMO_BROWSE_NEXT`, so nothing is removed, requeued or marked redelivered)
+  and puts to them only with `allow_write_operations: true` and a queue whose
+  `direction` allows writes. Its tools are `browse_<queue>` and `put_<queue>`,
+  and every browsed message carries its MQMD metadata in `headers`. The queue
+  manager, channel and listener come from config; the user, password and client
+  key repository come from environment variables named there; TLS is the
+  channel's `SSLCIPH` set on the MQCD. `pymqi` and IBM's MQ client libraries are
+  an optional extra: `pip install "legacy2mcp[ibmmq]"`.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
