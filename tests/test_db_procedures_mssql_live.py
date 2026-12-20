@@ -64,8 +64,15 @@ ROUTINES = [
     """CREATE FUNCTION {s}.order_total(@order_id int) RETURNS decimal(10, 2)
     AS BEGIN RETURN (SELECT total FROM {s}.orders WHERE id = @order_id) END""",
     "CREATE PROCEDURE {s}.sneaky_cleanup AS DELETE FROM {s}.orders",
+    """CREATE PROCEDURE {s}.list_then_fail @matched int OUTPUT
+    AS
+    BEGIN
+        SELECT id FROM {s}.orders;
+        RAISERROR('failed after listing', 16, 1);
+    END""",
 ]
 DROPS = [
+    "DROP PROCEDURE {s}.list_then_fail",
     "DROP PROCEDURE {s}.sneaky_cleanup",
     "DROP FUNCTION {s}.order_total",
     "DROP FUNCTION {s}.orders_by_status",
@@ -178,6 +185,16 @@ async def test_failed_call_leaves_the_connection_usable(tmp_path, schema):
             await _call(app, "orders_proc_apply_discount", {"order_id": 99, "pct": 10})
         result = await _call(app, "orders_proc_apply_discount", {"order_id": 3, "pct": 50})
         assert result["new_total"] == "15.00"
+    finally:
+        app.close()
+
+
+@pytest.mark.asyncio
+async def test_an_error_raised_after_a_result_set_still_fails_the_call(tmp_path, schema):
+    app = _app(tmp_path, schema, [{"name": "list_then_fail", "read_only": True}], allow_write_operations=False)
+    try:
+        with pytest.raises(ValueError, match="failed after listing"):
+            await _call(app, "orders_proc_list_then_fail", {})
     finally:
         app.close()
 
