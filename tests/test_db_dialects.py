@@ -24,6 +24,7 @@ from legacy2mcp.adapters.db_dialects import (
     PostgresDialect,
     SqlAnywhereDialect,
     SqlServerDialect,
+    SybaseAseDialect,
     TeradataDialect,
     _access_connection_string,
     build_dialect,
@@ -1046,6 +1047,156 @@ def test_openedge_config_accepts_tables_and_rejects_procedures():
         )
 
 
+class FakeQueuedProcCursor(FakeProcCursor):
+    def __init__(self, results):
+        super().__init__(None)
+        self._results = list(results)
+
+    def fetchall(self):
+        return self._results.pop(0)
+
+
+def _sybase_conn(results):
+    conn = FakeProcConnection([])
+    conn.cur = FakeQueuedProcCursor(results)
+    return conn
+
+
+def test_sybase_translates_repeated_named_params_to_ordered_positional():
+    conn = FakeConnection()
+    rows = SybaseAseDialect().execute_named(
+        conn,
+        "SELECT id FROM orders WHERE status = :status OR old_status = :status AND id = :id",
+        {"status": "open", "id": 7},
+    )
+
+    sql, values = conn.cur.calls[0]
+    assert sql == "SELECT id FROM orders WHERE status = ? OR old_status = ? AND id = ?"
+    assert values == ["open", "open", 7]
+    assert rows == [{"id": 1, "status": "open"}]
+    assert conn.committed
+
+
+def test_sybase_quotes_and_qualifies_identifiers():
+    dialect = SybaseAseDialect()
+    assert dialect.quote_ident('order "items"') == '[order "items"]'
+    assert dialect.quote_ident("odd]name") == "[odd]]name]"
+    assert dialect.qualify("ORDERS", "SALES") == "[SALES].[ORDERS]"
+    assert dialect.qualify("ORDERS", None) == "[ORDERS]"
+
+
+def test_sybase_lists_base_tables_for_current_user_by_default():
+    conn = FakeProcConnection([("CUSTOMERS",), ("ORDERS",)])
+
+    assert SybaseAseDialect().list_tables(conn, None) == ["CUSTOMERS", "ORDERS"]
+    sql, params = conn.cur.calls[0]
+    assert "sysobjects" in sql and "o.type = 'U'" in sql
+    assert "sysusers" in sql and "user_name()" in sql
+    assert params == (None,)
+
+    SybaseAseDialect().list_tables(conn, "SALES")
+    assert conn.cur.calls[1][1] == ("SALES",)
+
+
+def test_sybase_introspect_columns_maps_metadata_and_composite_primary_key():
+    columns_rows = [
+        ("ID", "int", 0, 0),
+        ("REGION", "char", 8, None),
+        ("TOTAL", "numeric", 0, 42),
+        ("SEQ", "bigint", 136, 0),
+    ]
+    conn = _sybase_conn(
+        [
+            columns_rows,
+            [(1, 2, 5)],
+            [("ID",)],
+            [("REGION",)],
+        ]
+    )
+
+    columns = SybaseAseDialect().introspect_columns(conn, "ORDERS", None)
+
+    calls = conn.cur.calls
+    assert "syscolumns" in calls[0][0] and "systypes" in calls[0][0]
+    assert calls[0][1] == ("ORDERS", None)
+    assert "sysindexes" in calls[1][0] and "(i.status & 2048) <> 0" in calls[1][0]
+    assert calls[1][1] == ("ORDERS", None)
+    assert "index_col" in calls[2][0] and calls[2][1] == ("ORDERS", 1, 1, 5)
+    assert calls[3][1] == ("ORDERS", 1, 2, 5)
+    assert [(c.name, c.sql_type, c.nullable, c.has_default, c.primary_key) for c in columns] == [
+        ("ID", "int", False, False, True),
+        ("REGION", "char", True, False, True),
+        ("TOTAL", "numeric", False, True, False),
+        ("SEQ", "bigint", True, True, False),
+    ]
+
+
+def test_sybase_introspect_columns_handles_a_table_without_primary_key():
+    conn = _sybase_conn([[("NAME", "varchar", 0, 0)], []])
+
+    columns = SybaseAseDialect().introspect_columns(conn, "ORDERS", "SALES")
+
+    assert len(conn.cur.calls) == 2
+    assert conn.cur.calls[0][1] == ("ORDERS", "SALES")
+    assert [(c.name, c.primary_key) for c in columns] == [("NAME", False)]
+
+
+def test_sybase_groups_procedure_rows_and_marks_output_parameters_inout():
+    rows = [
+        ("APPLY_DISCOUNT", "PROCEDURE", "order_id", "int", "IN"),
+        ("APPLY_DISCOUNT", "PROCEDURE", "new_total", "numeric", "INOUT"),
+        ("PING", "PROCEDURE", None, None, "IN"),
+    ]
+    conn = _sybase_conn([rows])
+
+    procs = {p.name: p for p in SybaseAseDialect().introspect_stored_procedures(conn, None)}
+
+    sql, params = conn.cur.calls[0]
+    assert "sysobjects" in sql and "o.type = 'P'" in sql
+    assert "syscolumns" in sql and "c.number = 1" in sql
+    assert "status2 = 2" in sql
+    assert params == (None,)
+    assert procs["APPLY_DISCOUNT"].kind == "procedure"
+    assert [(p.name, p.sql_type, p.mode) for p in procs["APPLY_DISCOUNT"].params] == [
+        ("order_id", "int", "IN"),
+        ("new_total", "numeric", "INOUT"),
+    ]
+    assert procs["PING"].params == []
+
+
+def test_sybase_connect_passes_an_opaque_dsn_and_timeout(monkeypatch):
+    calls = []
+    fake_driver = SimpleNamespace(
+        connect=lambda dsn, **kwargs: calls.append((dsn, kwargs)) or "conn"
+    )
+    monkeypatch.setitem(sys.modules, "pyodbc", fake_driver)
+
+    dsn = "Driver={Adaptive Server Enterprise};Server=db.internal;Port=5000;Database=legacy;UID=app;PWD=s3cret"
+    assert SybaseAseDialect().connect(dsn, 7.9) == "conn"
+    assert calls == [(dsn, {"timeout": 7})]
+
+
+def test_sybase_imports_pyodbc_only_on_connect(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pyodbc", None)
+
+    dialect = build_dialect("sybase")
+    assert isinstance(dialect, SybaseAseDialect)
+    with pytest.raises(ImportError):
+        dialect.connect("Driver={Adaptive Server Enterprise}", 5)
+
+
+def test_sybase_config_accepts_tables_and_rejects_procedures():
+    from legacy2mcp.config import DbAdapterSettings
+
+    settings = DbAdapterSettings.model_validate({"dialect": "sybase", "dsn_env": "SYBASE_DSN"})
+    assert settings.dialect == "sybase"
+
+    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+        DbAdapterSettings.model_validate(
+            {"dialect": "sybase", "dsn_env": "SYBASE_DSN", "procedures": [{"name": "close_order"}]}
+        )
+
+
 def test_teradata_is_a_registered_dialect_the_config_accepts():
     from legacy2mcp.config import DbAdapterSettings
 
@@ -1280,6 +1431,7 @@ _SELECT = 'SELECT "id" FROM "orders" WHERE "status" = :status'
         ("sqlanywhere", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
         ("firebird", 'SELECT FIRST 5 "id" FROM "orders" WHERE "status" = :status'),
         ("openedge", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
+        ("sybase", 'SELECT TOP 5 "id" FROM "orders" WHERE "status" = :status'),
     ],
 )
 def test_limit_select_writes_the_row_limit_in_each_dialects_syntax(dialect, expected):
@@ -1306,7 +1458,7 @@ def test_limit_select_refuses_a_statement_that_is_not_a_plain_select(dialect, sq
         build_dialect(dialect).limit_select(sql, 5)
 
 
-@pytest.mark.parametrize("dialect", ["mssql", "access", "teradata", "sqlanywhere", "firebird", "openedge"])
+@pytest.mark.parametrize("dialect", ["mssql", "access", "teradata", "sqlanywhere", "firebird", "openedge", "sybase"])
 @pytest.mark.parametrize("sql", ['SELECT DISTINCT "id" FROM "orders"', 'SELECT ALL "id" FROM "orders"'])
 def test_prefix_limits_refuse_distinct_and_all_rather_than_guess_the_order(dialect, sql):
     with pytest.raises(ValueError, match="DISTINCT"):

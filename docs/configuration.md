@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -286,6 +286,20 @@ their defined SQL width, and if a row exceeds that limit the OpenEdge SQL engine
 fails the whole `SELECT`. If you hit SQL-width errors against a live database,
 run Progress's `dbtool` utility to scan and widen column SQL widths first. Table
 selects send their row cap as `SELECT TOP n`, which needs OpenEdge 10.1B or later.
+
+`dialect: sybase` connects to SAP Adaptive Server Enterprise (Sybase ASE) over
+ODBC via `pyodbc` (`pip install "legacy2mcp[db-sybase]"`). The **SAP ASE ODBC
+driver (or FreeTDS) must be installed separately** on the host. Set `dsn_env` to
+an ODBC connection string, for example:
+`Driver={Adaptive Server Enterprise};Server=db.example;Port=5000;Database=legacy;UID=app;PWD=secret`.
+Identifiers are bracketed, so they work regardless of the session's
+`quoted_identifier` setting. A table's `schema` is its owner and defaults to the
+connecting user (`user_name()`). Tables, columns, and stored-procedure parameters
+come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
+columns come from `sysindexes` and `index_col()`, because ASE only fills the
+legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
+supports ASE procedures, while exposing configured `procedures:` for calls
+remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -707,8 +721,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, or `openedge` (Progress OpenEdge) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, `openedge` (Progress OpenEdge), or `sybase` (SAP ASE) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string; for `sybase`, an ODBC connection string for the SAP ASE ODBC driver or FreeTDS) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |

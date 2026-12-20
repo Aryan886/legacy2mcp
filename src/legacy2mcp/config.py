@@ -329,6 +329,7 @@ class DbAdapterSettings(BaseModel):
         "firebird",
         "sqlanywhere",
         "openedge",
+        "sybase",
     ]
     dsn_env: str
     allow_write_operations: bool = False

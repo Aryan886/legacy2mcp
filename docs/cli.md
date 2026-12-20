@@ -62,7 +62,7 @@ produces from a Salesforce WSDL, the session URL and auth handling, and a
 reviewed read-only allowlist.
 
 A live database has a flag of its own (no menu entry): `--db-dialect`
-(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `firebird`, `sqlanywhere`, or `openedge`) with `--db-dsn-env`, the environment
+(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `teradata`, `firebird`, `sqlanywhere`, `openedge`, or `sybase`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
 [A live database](#a-live-database---db-dialect) below.
 
@@ -290,6 +290,7 @@ nothing is written to the database.
   only.
 - `--db-schema` picks the schema (Oracle: the owner); the default is
   `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle and
+  SAP ASE (the connecting user as owner), and
   the DSN's database on MySQL/MariaDB (where a schema is a database).
   Each table in the config gets that `schema` (Oracle: written as typed,
   matched in upper case). Leave it out for SQLite: a
