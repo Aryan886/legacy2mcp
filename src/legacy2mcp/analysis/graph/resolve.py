@@ -20,6 +20,11 @@ class Resolver:
         self.modules = modules
         self.plsql_functions: dict[str, list[str]] = {}
         self.elixir_by_base: dict[str, list[tuple[str, str, int]]] = {}
+        # Scala: `OrderRepository.insert` -> every file::qualname that declares
+        # it. Scala names no file in a wildcard import (`import models._`), so
+        # a call is qualified by the type the receiver was declared with and
+        # resolved here instead.
+        self.scala_by_type: dict[str, list[str]] = {}
         self.by_name: dict[str, Module] = {}
         self.functions: dict[str, tuple[Module, Function]] = {}
         self.classes: dict[str, tuple[Module, Class]] = {}
@@ -42,6 +47,11 @@ class Resolver:
                     )
             for c in m.classes:
                 self.classes[f"{m.path}::{c.name}"] = (m, c)
+                if m.language == "scala":
+                    for method in c.methods:
+                        self.scala_by_type.setdefault(f"{c.name}.{method}", []).append(
+                            f"{m.path}::{c.name}.{method}"
+                        )
 
     @staticmethod
     def _aliases(m: Module) -> list[str]:
@@ -165,6 +175,11 @@ class Resolver:
                         return key
         found = self.split(name)
         if found is None:
+            if caller_module is not None and caller_module.language == "scala":
+                # `OrderRepository.insert`: resolved by the type the analyzer
+                # read off the receiver, when exactly one Scala type declares it.
+                matches = self.scala_by_type.get(name, [])
+                return matches[0] if len(matches) == 1 else None
             # A local class used qualified by its own module path is the only other case.
             return None
         mod, attr = found

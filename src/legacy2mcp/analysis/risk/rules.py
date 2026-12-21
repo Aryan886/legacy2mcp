@@ -41,7 +41,8 @@ DELETE_VERBS = {
     "bulk_delete",
 }
 _AUTH_MIDDLEWARE_RE = re.compile(
-    r"(auth|login|jwt|token|permission|session|protect|guard|require_?user|verify|passport|current_user|admin)",
+    r"(auth|login|jwt|token|permission|session|protect|guard|require_?user|verify|passport|current_user|admin"
+    r"|secured)",
     re.IGNORECASE,
 )
 # Decorators/middleware that switch authentication *off* or aren't about it:
