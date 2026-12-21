@@ -1,6 +1,6 @@
 # `legacy2mcp analyze`, `report` and `generate`
 
-Point legacy2mcp at a local Python, JavaScript/TypeScript, Java or Kotlin codebase and it
+Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir, Ruby or Oracle PL/SQL codebase and it
 tells you what the code does, which business flows exist, how risky each one
 is, which MCP tools to build and in what order. It can then generate the MCP
 server for the flows you approve.
@@ -19,12 +19,32 @@ A sample report generated from a public open-source app is in
 
 ## What it finds
 
-| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) |
-|---|---|---|---|---|
-| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) |
-| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs |
-| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) |
-| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` |
+| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) | Scala (tree-sitter) | Elixir (tree-sitter) | Ruby (tree-sitter) |
+|---|---|---|---|---|---|---|---|
+| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) | Phoenix router `scope`, `pipe_through`, `get`/`post`/`put`/`patch`/`delete` and `resources` | Rails `config/routes.rb` (`get`/`post`/…, `match`, `root`, `resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes, nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra `get "/x" do … end` at the top level or in a `Sinatra::Base` subclass |
+| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs | None yet: routes are the only entry points a Scala file contributes | Oban worker `perform/1`; Broadway `handle_message/3` and `handle_batch/4`; literal Quantum `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries. Dynamic job lists and callback closures are skipped. | ActiveJob and Sidekiq `perform`, Rake `task` blocks, `whenever` `every … do runner "Class.method" end` schedules |
+| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) | Ecto `Repo.all`/`get`/`one` and writes/transactions, raw SQL queries, HTTPoison/Req/Tesla, Swoosh/Bamboo, Stripe, `File` mutations, Oban inserts | ActiveRecord (`create`/`save`/`update`/`destroy`/`delete_all`/`update_all` vs `find`/`where`/`pluck`), raw SQL through `execute`/`find_by_sql`, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer `deliver_now`/`deliver_later`, `perform_later`/`perform_async`/Bunny `publish`, `File`/`FileUtils` writes, ActiveStorage `attach`, Devise `sign_in` and password changes |
+| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` | Phoenix `:id` route parameters are marked as path inputs. Other function parameters, including `params`, keep an unclassified location unless they match a route parameter; underscore-prefixed unused params and `conn` are omitted. | `params[:x]`, `params.require(:x).permit(…)`, `:id` route segments; Devise `before_action`/`skip_before_action` decide the route's `authenticated` flag |
+
+**Oracle PL/SQL** uses a lightweight, dependency-free parser:
+
+- Entry points: public package declarations, standalone procedures
+  and functions, ORDS REST handlers and Oracle scheduled jobs.
+- Public package routines and standalone procedures/functions appear
+  as `stored_procedure` entry points in the analysis report.
+  `generate` does not wire these entry points into MCP tools.
+- Files with `.pks`, `.pkb`, `.prc` and `.fnc` extensions are recognized
+  as PL/SQL. Generic `.sql` files are analyzed only when their content
+  contains recognizable Oracle-specific syntax. Other SQL files are
+  silently skipped.
+- Side effects: static DML, SELECT queries, outbound HTTP, email,
+  queue operations, file access and dynamic SQL.
+- Package specifications and implementations are resolved across
+  files, including calls from public routines to private helpers.
+- Dynamic SQL and SELECT FOR UPDATE are flagged for review.
+- Source is analyzed offline. No Oracle connection is required.
+
+
 
 Handlers that branch on the HTTP method (`if request.method == "POST"`,
 `form.validate_on_submit()`, `switch (req.method)`) are traced per method,
@@ -141,8 +161,21 @@ never contains an absolute local path. Top-level sections: `summary`, `scan`,
 This is static analysis. Calls through dynamic dispatch, dependency
 injection containers, reflection, or variables whose type isn't visible
 locally aren't followed, so "read-only" means "no write was found". Treat
-the report as a map to review, not a proof. Python, JS/TS, Java and Kotlin only for now;
+the report as a map to review, not a proof. Python, JS/TS, Java, Kotlin, Scala, Elixir and PL/SQL are currently supported;
 other languages are on the [roadmap](roadmap.md).
+
+PL/SQL analysis is deliberately limited to common static patterns.
+It is not a complete Oracle grammar or a runtime security audit.
+Overloaded and nested routine declarations are not supported.
+ORDS module, template and handler registrations must be visible in
+the same file, and their route arguments must be static literals.
+Dynamically constructed handler sources cannot be resolved.
+Procedure parameter signatures, package initialization effects,
+database privileges and ORDS authorization policies are not modeled.
+Authentication warnings mean that no supported authentication check
+was detected, not that access is necessarily unrestricted.
+Stored procedures are reported as entry points, not exposed as
+runtime tools by the analyzer.
 
 Kotlin has a few limits of its own. A file the parser cannot fully read is
 flagged, and the mapping or `@Scheduled` entry points it could not reach are
@@ -207,11 +240,110 @@ missing, and never list path-less, typed, regex or otherwise invisible
 registrations (an expression-bodied `fun Route.x() = …` group is not such
 a body).
 
+Scala support has limits of its own, and they are the ones this analyzer was
+built to be honest about.
+
+**Routes.** Play routes come from `conf/routes` and `conf/*.routes` only; a
+route table elsewhere is not read. `->  /api  api.Routes` prefixes an included
+*route table* (`conf/api.routes`); an include whose target is a hand-written
+router (`extends SimpleRouter` with `case GET(p"/x")`) produces no entry
+points, and the routes it serves are missing from the report. Akka and Pekko
+routes are found where the directive DSL is visible: `path`/`pathPrefix`/
+`pathEnd`/`pathSingleSlash`/`rawPathPrefix`, the `get`/`post`/… verbs,
+`&` conjunctions and `~`/`concat` alternation, the auth directives, and the
+pass-through wrappers (`respondWith*`, `withRequestTimeout`, `logRequest*`,
+`handleExceptions`, `entity`, `parameter`, `onSuccess`, …). A custom directive
+whose definition lives in another file is reported at the prefix where it is
+used, with no method (`ANY`), because what it adds to the path is not visible
+there. A `get { }` block inside a directive *implementation* — akka-http's own
+source, or a helper that returns a route fragment — is reported as a route at
+the current prefix; in an application this is rare, in akka-http's own source
+it produces a handful. A path segment built from a variable or a `PathMatcher`
+value is not read, so such a route's path can come out shorter than it really
+is. A route that delegates to another `Route` value
+(`pathPrefix("api") { apiRoutes }`) is reported as one route at that prefix
+with no method (`ANY`), and the routes `apiRoutes` declares are reported
+separately at the paths they declare — so such a table appears twice, once at
+the mount point and once unprefixed, and the delegated bodies are not merged
+into the mount. A Scala service whose HTTP layer is http4s, Scalatra, Finatra, ZIO HTTP or
+Lift gets **no entry points at all**: those frameworks are not read, and the
+report will look empty rather than wrong. snowplow's collector is the worked
+example of that.
+
+**Handlers.** A Play handler resolves when the controller's file is named
+after its class, or the class is the first type in the file. A file that
+declares several controllers resolves only the first. Two files declaring the
+same package and class name — a monorepo of sample apps — are ambiguous, and
+the handler is reported as unresolved rather than guessed at, so a route can
+show as read-only with "handler could not be resolved" when the class exists
+elsewhere under the same name.
+
+**Auth.** Play's action builder is read from the expression the method
+returns: `Action`, `SecuredAction`, `AuthenticatedAction`, `UserAwareAction`
+and any name ending in `Action` become the route's middleware, and `Action`
+alone is not authentication. A method that reaches its builder through a
+helper, a `match`, or a builder defined in another file is reported without
+that middleware, so the "no authentication detected" note is a question, not a
+verdict. Akka `authenticateBasic`/`authenticateOAuth2`/`authenticate`/
+`authorize` become the middleware of the routes they enclose; a custom
+`Directive1` that wraps them is not followed.
+
+**Effects.** Slick's table name comes from a `TableQuery` value declared in the
+same file (otherwise the val's own name is used). Anorm, Doobie and Slick
+plain SQL are read from the literal: the verb and the first table. A query
+whose SQL is assembled from a variable, a `doobie` `Fragment` combination, or
+an Anorm `SQL(...)` kept in a val and executed elsewhere is not classified.
+A Slick `DBIO` built in one method and run in another carries its effect on the
+method that builds it, not the one that runs it. Outbound calls are recognized
+for Play WS, sttp and `Http().singleRequest`; an `Http().outgoingConnection`
+piped through a stream, a Kafka `Producer.plainSink`, and an Akka `Actor` that
+does the work are not followed, so a route that sends through them looks
+read-only. Stripe and the other payment SDKs are recognized only when the
+class is imported from a payment package; a wrapper of your own around them
+is followed through the call graph if it is in the repo, and not otherwise.
+
+**Imports.** A wildcard import (`import models._`) names no file, so a call is
+resolved by the type the receiver was declared with — the class parameter, the
+`def` parameter or the typed `val`. That resolves a call when exactly one
+Scala type in the repo declares that method; two types with the same name and
+method leave it unresolved, and the write behind it is not seen.
+
+**Parsing.** `tree-sitter-scala` cannot read every construct: a `try`/`catch`
+inside a single-line `if` (two files in `scala/scala`) and a few similar
+one-liners come back as syntax errors. The file is still read for what parsed,
+`parse_error` names the lines, and the run continues. `build.sbt` is parsed as
+Scala and contributes nothing. 7,200 truncated and mangled variants of 800 real
+files raised no exception.
+
+Ruby has limits of its own. A route's handler is the controller constant the
+route names, and the analyzer finds it by constant path rather than by file
+path, so a controller under any directory resolves. It does not follow a
+`concern`, an included module or a parent controller: an action defined in one
+of those is reported as an unresolved handler with its `file:line` instead of
+being guessed, and `before_action` filters declared in `ApplicationController`
+are invisible from a subclass, so a route can be flagged "no authentication
+detected" when its parent applies the filter -- check that note against the
+parent before acting on it. `devise_for`, `mount`, `redirect` routes and
+`concern`/`concerns` route declarations produce no entry point, and
+`shallow: true` nested resources keep their full nested path. A route verb
+inside a `resources` block is read as a member route, which is Rails' default,
+and `on: :collection` is honoured. A strong-params helper method's inputs are
+recorded on the helper, not merged into the action that calls it. An
+ActiveRecord write on an instance variable (`@order.update!`) is reported as a
+database write without a table name, because Ruby gives the analyzer no type
+for the variable; only a constant receiver (`Order.find`) names its table.
+Side effects inside a `before_action` filter are not traced into the actions it
+wraps. `resource` pluralization covers the regular cases, so an irregular noun
+(`person`, `status`) lands on a controller that does not exist and shows up as
+an unresolved handler. As everywhere else, "read-only" means no write was
+found.
+
 ## Extending it
 
 Language analyzers implement a two-member protocol
 (`analysis/analyzers/base.py`: `languages` and `analyze(source, text) -> FileResult`);
 side-effect rules are plain functions in each analyzer
-(`classify_call` / `classify_js_call`); risk rules live in `analysis/risk/rules.py`.
+(`classify_call` / `classify_js_call` / `classify_ruby_call`); risk rules live in
+`analysis/risk/rules.py`.
 See [CONTRIBUTING.md](../CONTRIBUTING.md) and
 [good-first-issues.md](good-first-issues.md).

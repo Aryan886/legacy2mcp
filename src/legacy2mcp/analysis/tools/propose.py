@@ -237,6 +237,8 @@ def propose_tools(analysis: Analysis) -> list[ToolProposal]:
             notes.append("no authentication detected on this write")
         if not flow.steps:
             notes.append("handler not resolved; inputs may be incomplete")
+            if flow.entry_kind == "http_route" and flow.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                notes.append("write route risk is unverified because its handler could not be resolved")
         tools.append(
             ToolProposal(
                 name=tool_name(flow.method, flow.path, used, _action_name(flow.handler)),

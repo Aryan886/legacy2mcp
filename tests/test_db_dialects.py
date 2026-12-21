@@ -350,7 +350,7 @@ def test_access_config_accepts_tables_but_rejects_procedures():
     settings = DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
         "tables": [{"name": "Items", "operations": ["select"], "columns": ["ID"]}]})
     assert settings.dialect == "access"
-    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+    with pytest.raises(ValueError, match="only supported for dialects 'postgres', 'mssql' and 'oracle'"):
         DbAdapterSettings.model_validate({"dialect": "access", "dsn_env": "ACCESS_DB_DSN",
             "procedures": [{"name": "SavedThing"}]})
 
@@ -745,7 +745,7 @@ def test_db2_driver_is_imported_only_when_connect_is_called(monkeypatch):
 def test_procedures_are_rejected_until_calling_them_is_implemented(dialect):
     from legacy2mcp.config import DbAdapterSettings
 
-    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+    with pytest.raises(ValueError, match="only supported for dialects 'postgres', 'mssql' and 'oracle'"):
         DbAdapterSettings.model_validate(
             {"dialect": dialect, "dsn_env": "LEGACY_DB_DSN", "procedures": [{"name": "close_order"}]}
         )
@@ -1042,7 +1042,7 @@ def test_openedge_config_accepts_tables_and_rejects_procedures():
     settings = DbAdapterSettings.model_validate({"dialect": "openedge", "dsn_env": "OPENEDGE_DSN"})
     assert settings.dialect == "openedge"
 
-    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+    with pytest.raises(ValueError, match="only supported for dialects 'postgres', 'mssql' and 'oracle'"):
         DbAdapterSettings.model_validate(
             {"dialect": "openedge", "dsn_env": "OPENEDGE_DSN", "procedures": [{"name": "run_batch"}]}
         )
@@ -1192,7 +1192,7 @@ def test_sybase_config_accepts_tables_and_rejects_procedures():
     settings = DbAdapterSettings.model_validate({"dialect": "sybase", "dsn_env": "SYBASE_DSN"})
     assert settings.dialect == "sybase"
 
-    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+    with pytest.raises(ValueError, match="only supported for dialects 'postgres', 'mssql' and 'oracle'"):
         DbAdapterSettings.model_validate(
             {"dialect": "sybase", "dsn_env": "SYBASE_DSN", "procedures": [{"name": "close_order"}]}
         )
@@ -1335,7 +1335,7 @@ def test_informix_config_accepts_tables_and_rejects_procedures():
     settings = DbAdapterSettings.model_validate({"dialect": "informix", "dsn_env": "INFORMIX_DSN"})
     assert settings.dialect == "informix"
 
-    with pytest.raises(ValueError, match="only supported for dialect 'postgres'"):
+    with pytest.raises(ValueError, match="only supported for dialects 'postgres', 'mssql' and 'oracle'"):
         DbAdapterSettings.model_validate(
             {"dialect": "informix", "dsn_env": "INFORMIX_DSN", "procedures": [{"name": "close_order"}]}
         )

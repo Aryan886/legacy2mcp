@@ -15,6 +15,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ordered `?` placeholders, caps table selects with `SELECT FIRST n`, and
   double-quotes identifiers with `DELIMIDENT=y` set on the connection. The IBM
   Informix ODBC driver must be installed separately; SPL routines aren't read yet.
+- **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
+  topic a `peek_<topic>` and, with `allow_write_operations: true`, a
+  `publish_<topic>` tool. Peek returns the newest `max_messages` messages
+  across partitions with their partition, offset, timestamp and key. It uses
+  `assign` with a throwaway group id and never commits, so no consumer group's
+  position moves. Publish waits for `acks=all` and returns `<partition>:<offset>`.
+  Neither creates a topic. Bootstrap servers and optional SASL credentials
+  come from environment variables. `confluent-kafka` is lazy and optional:
+  `pip install "legacy2mcp[kafka]"`.
+
+- **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
+  standalone procedures and functions. A call is an anonymous PL/SQL block with named
+  notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and
+  `IN OUT` values come back in the result through typed bind variables, and a function's
+  return value comes back as one column named after it. A `read_only` call runs in a
+  read-only transaction, so Oracle refuses any DML the routine attempts.
+- **Scala analyzer** (#68): `legacy2mcp analyze` reads Play, Akka HTTP and
+  Pekko HTTP applications offline, with no Scala toolchain and nothing
+  compiled or run. Play's `conf/routes` table is parsed line by line (verbs,
+  `:id`/`*file`/`$id<regex>` paths, `->  /api  api.Routes` includes, `@`
+  injected controllers, `+` modifiers), and the Akka/Pekko directive DSL is
+  read from source (`path`, `pathPrefix`, `pathEnd`, `concat`, `~`, `&`
+  conjunctions, the `get`/`post`/… verbs) with one entry point per route and
+  a handler holding only that route's body. Play action builders
+  (`SecuredAction`, `AuthenticatedAction`, …) and the Akka auth directives
+  become the route's middleware, so an unauthenticated write is flagged.
+  Side effects: Slick (`+=`, `.update`, `.delete`, `.result`), Anorm, Doobie
+  and Slick plain SQL strings, Quill, JDBC statement calls, Play WS, sttp,
+  `Http().singleRequest`, play-mailer, Stripe and Kafka producers. Calls are
+  resolved through the types the file already spells out, including through a
+  wildcard import, so a write behind a repository or service layer is not
+  reported as read-only. `.scala` and `.sbt` are walked as Scala;
+  `conf/routes` and `conf/*.routes` as a route table. Two fixture apps
+  (`play_shop`, `akka_shop`) and their golden files, 21 snippet tests, and
+  the limits written down in `docs/analyze.md`.
+- **Ruby analyzer** (#64): `legacy2mcp analyze` reads Rails and Sinatra codebases
+  offline with `tree-sitter-ruby`. Rails routes come from `config/routes.rb`
+  (`resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes,
+  nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra
+  routes from `get "/x" do … end` blocks, plus ActiveJob/Sidekiq `perform`, Rake
+  tasks and `whenever` schedules. Side effects cover ActiveRecord reads and writes,
+  raw SQL, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer,
+  queue hand-offs, file writes, ActiveStorage `attach` and Devise auth, and a refund
+  inside a service object still makes its route high-risk. `before_action` and
+  `skip_before_action` filters become the route's middleware, so the
+  "no authentication detected" note follows what the controller actually applies.
+  No Ruby toolchain is needed and nothing in the scanned repo is executed.
+
+## [0.9.0] - 2026-12-20
+
+### Added
+- **`legacy2mcp start` and `legacy2mcp doctor`**: `start` asks what you have
+  (a codebase, a WSDL, a REST API or a website) and runs the matching
+  `analyze` or `init` command, printing it so the real command is learnt
+  along the way. `doctor` checks Python, the core packages, the analyze
+  extra and database drivers, prints the exact install command for anything
+  missing, and with `--config` checks that a config loads. It exits 1 only
+  for problems that stop legacy2mcp working; missing optional extras are
+  warnings.
+- **SQL Server stored procedures** (#10): `procedures:` now works on `dialect: mssql`.
+  A procedure runs through `EXEC` with every value bound, its `OUTPUT` parameters come back
+  in the result through declared variables (even when the procedure `SELECT`s rows of its
+  own), and table-valued and scalar functions return rows. SQL Server has no read-only
+  transaction, so a `read_only` call is rolled back instead of committed.
+- **JMS adapter** (#108): `type: jms` reaches ActiveMQ and Artemis over STOMP,
+  with one fixed `browse_<name>` and/or `send_<name>` tool per allowlisted
+  queue or topic. Sending needs `allow_write_operations: true`; browsing
+  subscribes with client acknowledgement and closes without ACKing, which the
+  tool description explains. Topics are send-only. `stomp.py` is lazy and
+  lives in the optional `jms` extra.
+- **IBM MQ queue adapter** (#107): `type: queue` with `broker: ibmmq` browses
+  allowlisted queues through `pymqi` (`MQGMO_BROWSE_FIRST` /
+  `MQGMO_BROWSE_NEXT`, so nothing is removed, requeued or marked redelivered)
+  and puts to them only with `allow_write_operations: true` and a queue whose
+  `direction` allows writes. Its tools are `browse_<queue>` and `put_<queue>`,
+  and every browsed message carries its MQMD metadata in `headers`. The queue
+  manager, channel and listener come from config; the user, password and client
+  key repository come from environment variables named there; TLS is the
+  channel's `SSLCIPH` set on the MQCD. `pymqi` and IBM's MQ client libraries are
+  an optional extra: `pip install "legacy2mcp[ibmmq]"`.
+- **Elixir / Phoenix analysis** (#75): optional Tree-sitter support extracts
+  Elixir modules and functions, Phoenix routes and scoped auth pipeline usage,
+  Ecto/SQL and selected HTTP, email, payment, file, Oban and Broadway callback
+  patterns. Install with `pip install "legacy2mcp[analyze]"`. Literal Quantum
+  `jobs` MFA tuples are resolved; dynamic job lists and callbacks are skipped.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
@@ -27,6 +112,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ASE ODBC driver (or FreeTDS) must be installed separately.
 - **Elasticsearch and OpenSearch adapters** (#252): configurable read-only
   index search and document retrieval with allowlisted returned fields.
+- **Read-only EDI X12 and UN/EDIFACT adapter** (#114): `type: edi` exposes
+  `list_documents` and `get_document` over allowlisted inbound folders with
+  built-in X12/EDIFACT parsing, newest-first bounded directory scans,
+  configurable `encoding` with UTF-8/Latin-1 fallback, and symlink/traversal
+  and transaction-set allowlist enforcement.
+- **Oracle PL/SQL source analyzer** (#80): detects public package
+  procedures and functions, ORDS REST handlers, `DBMS_SCHEDULER`
+  and `DBMS_JOB` jobs. Resolves calls across package files and traces
+  database, HTTP, email, queue and filesystem side effects with
+  source locations. Dynamic SQL and database row locks are flagged
+  for review. Includes regression tests and a PL/SQL billing fixture;
+  requires no Oracle connection or additional parser dependency.
 - **Microsoft Access database dialect** (#93): `dialect: access` supports
   `.mdb` and `.accdb` table metadata and parameterized queries through optional
   pyodbc. It requests read-only access by default and does not treat saved
@@ -250,6 +347,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `create_engine()`, sets `dialect: mysql`.
 
 ### Changed
+- **`analyze`: an unresolved write route is no longer read-only** (#272): a
+  `POST`/`PUT`/`PATCH` route whose handler can't be resolved rates as a
+  low-risk write and a `DELETE` as high risk, in every language, with a note
+  that its effects are unverified. Before, it counted as read-only.
 
 - **Table selects send the row cap to the database** (#248): `select_<table>`
   tools now write `min(limit, max_rows)` into the query through a new
@@ -273,6 +374,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   selections after re-running `analyze`.
 
 ### Fixed
+- **`web.xml` from a scanned repository is parsed as untrusted input**: a
+  document that declares entities (billion laughs, XXE) or isn't UTF-8 is
+  skipped, and `defusedxml` (now in the `analyze` extra) parses the rest
+  when installed. Without it the standard library parser is used, so an
+  older install keeps its servlet mappings.
+- **Table selects re-check filter names** against the table's allowlisted
+  columns before they reach the SQL text, instead of relying on the tool's
+  input schema alone.
 - **Keyword route paths in `analyze`** (#261): `@app.route(rule="/orders")` and
   `@router.get(path="/orders")` are now detected like their positional forms;
   a non-literal value is still skipped.

@@ -221,6 +221,7 @@ def _resolve_handlers(entry_points: list[EntryPoint], resolver: Resolver) -> lis
 
 _ROUTE_DECORATORS = {"route", "get", "post", "put", "patch", "delete", "head", "options", "api_view"}
 _JS_FRAMEWORKS = {"express", "nextjs"}
+_RUBY_FRAMEWORKS = {"rails", "sinatra"}
 _JS_PLUMBING = {"req", "res", "request", "response", "next", "ctx", "context"}
 
 _PRIMITIVES = {None, "str", "int", "float", "bool", "Optional[str]", "Optional[int]", "int | None", "str | None",
@@ -243,17 +244,32 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
         # dynamic path markers like /<m["{x}"]>, so Ktor is left as emitted.
         return ep
     path_names = _PATH_PARAM_RE.findall(ep.path)
+    if ep.framework == "phoenix":
+        path_names.extend(re.findall(r"(?<!:):([A-Za-z_]\w*)", ep.path))
     params = []
     for p in ep.params:
+        if ep.framework == "phoenix" and p.name == "conn":
+            continue  # Phoenix connection plumbing is not a caller input.
+        if ep.framework == "phoenix" and p.name.startswith("_"):
+            continue  # Elixir underscore-prefixed parameters are intentionally unused.
         if ep.framework in _JS_FRAMEWORKS and p.location is None:
             continue  # handler signature (req, res, { params }) is plumbing; inputs come from req.*
         if ep.method in {"GET", "HEAD", "DELETE"} and p.location in {"form", "body"}:
             continue  # read by another method's branch of the same view
         if p.name in path_names:
             p = replace(p, location="path", required=True)
+        elif ep.framework == "phoenix":
+            # `params` combines path/query/body values without proving a location.
+            params.append(p)
+            continue
         elif p.location is None:
-            primitive = p.type in _PRIMITIVES
-            p = replace(p, location="query" if primitive or ep.method in {"GET", "DELETE", "HEAD"} else "body")
+            if ep.framework in _RUBY_FRAMEWORKS:
+                # Ruby's `params` merges path, query and body values, so a bare
+                # `params[:x]` has no location of its own: the verb decides.
+                p = replace(p, location="query" if ep.method in {"GET", "HEAD", "DELETE", "OPTIONS"} else "body")
+            else:
+                primitive = p.type in _PRIMITIVES
+                p = replace(p, location="query" if primitive or ep.method in {"GET", "DELETE", "HEAD"} else "body")
         params.append(p)
     known = {p.name for p in params}
     params = [Param(name=n, required=True, location="path") for n in path_names if n not in known] + params

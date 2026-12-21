@@ -45,6 +45,8 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "smallfloat": ("number", None),
     "double precision": ("number", None),
     "double": ("number", None),
+    "binary_float": ("number", None),
+    "binary_double": ("number", None),
     "money": ("number", None),
     # text
     "character varying": ("string", None),
@@ -62,6 +64,7 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "nclob": ("string", None),
     # boolean
     "boolean": ("boolean", None),
+    "pl/sql boolean": ("boolean", None),
     "bool": ("boolean", None),
     "bit": ("boolean", None),
     "logical": ("boolean", None),
