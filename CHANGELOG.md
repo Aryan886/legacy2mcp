@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ordered `?` placeholders, caps table selects with `SELECT FIRST n`, and
   double-quotes identifiers with `DELIMIDENT=y` set on the connection. The IBM
   Informix ODBC driver must be installed separately; SPL routines aren't read yet.
+- **Amazon SQS queues in the queue adapter** (#277): `broker: sqs` gives each
+  configured queue its own allowlisted `url` (`https://`, or `http://` only for
+  localhost; `ListQueues` is never called) and a read-only `depth_<queue>` tool
+  with approximate visible, in-flight and delayed counts from
+  `GetQueueAttributes`. `peek_<queue>` calls `ReceiveMessage` with
+  `VisibilityTimeout=0`, never `DeleteMessage`, and refuses queues with a
+  redrive policy unless `allow_redrive_peek: true` (SQS counts the receive
+  toward `maxReceiveCount`); `max_messages` is capped at 10. `publish_<queue>`
+  keeps the existing `allow_write_operations` opt-in. Region and optional
+  credential env var names come from config, otherwise the standard AWS chain
+  is used; `boto3` is imported lazily from the new `queue-sqs` extra.
 - **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
   topic a `peek_<topic>` and, with `allow_write_operations: true`, a
   `publish_<topic>` tool. Peek returns the newest `max_messages` messages

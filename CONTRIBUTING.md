@@ -15,9 +15,9 @@ The authoritative, up-to-date list is always the open
 [`help wanted`](https://github.com/OWASP/legacy2mcp/labels/help%20wanted)
 issues, not this file -- but in short, the biggest gaps today are:
 
-- **More queue brokers** (`type: queue`) -- the adapter publishes to and
-  peeks at RabbitMQ queues, and browses and puts to IBM MQ queues; Kafka,
-  SQS and consuming for real are still future work.
+- **Queue brokers** (`type: queue`) -- the adapter speaks RabbitMQ, IBM MQ,
+  Kafka and Amazon SQS; consuming for real (ack/commit/delete) is still
+  future work.
 - **Stored-procedure calling** -- `discover --stored-procs` already reads
   a live procedure/function catalog, and the `db` adapter can call a
   Postgres one listed under `procedures:`; SQL Server and Oracle calling,
