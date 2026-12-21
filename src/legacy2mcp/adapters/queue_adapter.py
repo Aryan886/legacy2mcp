@@ -1048,7 +1048,7 @@ class SqsBroker:
                 QueueUrl=entry.url,
                 MaxNumberOfMessages=limit,
                 VisibilityTimeout=0,
-                AttributeNames=["ApproximateReceiveCount"],
+                MessageSystemAttributeNames=["ApproximateReceiveCount"],
                 MessageAttributeNames=["All"],
             ),
         )

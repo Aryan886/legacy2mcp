@@ -304,7 +304,7 @@ def test_sqs_peek_is_visibility_zero_and_never_deletes():
             "QueueUrl": SQS_URL,
             "MaxNumberOfMessages": 5,
             "VisibilityTimeout": 0,
-            "AttributeNames": ["ApproximateReceiveCount"],
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
             "MessageAttributeNames": ["All"],
         },
     )
@@ -336,7 +336,7 @@ def test_sqs_peek_caps_max_messages_at_ten():
             "QueueUrl": SQS_URL,
             "MaxNumberOfMessages": 10,
             "VisibilityTimeout": 0,
-            "AttributeNames": ["ApproximateReceiveCount"],
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
             "MessageAttributeNames": ["All"],
         },
     )
@@ -394,7 +394,7 @@ def test_sqs_peek_allows_redrive_queue_when_configured():
             "QueueUrl": SQS_URL,
             "MaxNumberOfMessages": 5,
             "VisibilityTimeout": 0,
-            "AttributeNames": ["ApproximateReceiveCount"],
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
             "MessageAttributeNames": ["All"],
         },
     )
@@ -601,7 +601,7 @@ async def test_sqs_peek_tool_through_server_parses_and_truncates_bodies(tmp_path
             "QueueUrl": SQS_URL,
             "MaxNumberOfMessages": 2,
             "VisibilityTimeout": 0,
-            "AttributeNames": ["ApproximateReceiveCount"],
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
             "MessageAttributeNames": ["All"],
         },
     )
