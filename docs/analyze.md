@@ -76,6 +76,45 @@ so a GET flow doesn't inherit its POST branch's writes.
 9. **Report**: `report.html`, one self-contained file.
 10. **Generate**: approved tools become a `type: rest` config.
 
+### How risk is decided
+
+Each side effect a flow step makes has one row here. A flow's risk is the
+highest level any of its steps or its entry point earns, and `info` reasons
+never raise it. The table is checked against `analysis/risk/rules.py` by
+`tests/test_analysis_risk_table.py`, so a rule change that misses the docs
+fails the test.
+
+| Kind | Op | Risk | Rule |
+| --- | --- | --- | --- |
+| `db` | `read` | read-only | reads never add risk |
+| `db` | `write` | low-risk write | writes the target rows; a delete verb (`DELETE`, `DROP`, `TRUNCATE`, `destroy`, `deleteMany`, ...) is high-risk |
+| `db` | `unknown` | low-risk write | SQL that couldn't be classified as read or write, including `SELECT FOR UPDATE`, `EXECUTE IMMEDIATE` and unresolved PL/SQL |
+| `http_out` | `read` | read-only | reads never add risk |
+| `http_out` | `write` | high-risk write | sends data to an external service; a URL that starts with `/` (the app's own API) is low-risk |
+| `http_out` | `unknown` | low-risk write | an outbound call whose method couldn't be read |
+| `email` | `read` | read-only | reads never add risk |
+| `email` | `write` | high-risk write | sends email outside the system |
+| `email` | `unknown` | high-risk write | sends email outside the system |
+| `payment` | `read` | read-only | reads never add risk |
+| `payment` | `write` | high-risk write | moves money through the payment provider |
+| `payment` | `unknown` | high-risk write | moves money through the payment provider |
+| `queue` | `read` | read-only | reads never add risk |
+| `queue` | `write` | low-risk write | enqueues background work |
+| `queue` | `unknown` | low-risk write | enqueues background work |
+| `file` | `read` | read-only | reads never add risk |
+| `file` | `write` | low-risk write | writes or deletes local files |
+| `file` | `unknown` | low-risk write | writes or deletes local files |
+| `auth` | `read` | read-only | reads never add risk |
+| `auth` | `write` | high-risk write | changes credentials or issues tokens |
+| `auth` | `unknown` | high-risk write | changes credentials or issues tokens |
+
+The entry point itself adds two rules. An HTTP `DELETE` is a high-risk write,
+and a `POST`/`PUT`/`PATCH` whose handler shows no write is a low-risk write
+with a "verify" reason. A read-only flow whose handler name suggests a write
+gets the same low-risk reason. Authentication is tracked separately: a write
+with no visible auth middleware or token check is flagged, but that flag does
+not change the risk level.
+
 ## The report
 
 `report.html` opens offline from disk. Cytoscape.js is inlined and a
