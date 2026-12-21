@@ -1,6 +1,6 @@
 # `legacy2mcp analyze`, `report` and `generate`
 
-Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin, Elixir or Oracle PL/SQL codebase and it
+Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin, Elixir, Ruby or Oracle PL/SQL codebase and it
 tells you what the code does, which business flows exist, how risky each one
 is, which MCP tools to build and in what order. It can then generate the MCP
 server for the flows you approve.
@@ -19,12 +19,12 @@ A sample report generated from a public open-source app is in
 
 ## What it finds
 
-| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) | Elixir (tree-sitter) |
-|---|---|---|---|---|---|
-| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) | Phoenix router `scope`, `pipe_through`, `get`/`post`/`put`/`patch`/`delete` and `resources` |
-| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs | Oban worker `perform/1`; Broadway `handle_message/3` and `handle_batch/4`; literal Quantum `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries. Dynamic job lists and callback closures are skipped. |
-| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) | Ecto `Repo.all`/`get`/`one` and writes/transactions, raw SQL queries, HTTPoison/Req/Tesla, Swoosh/Bamboo, Stripe, `File` mutations, Oban inserts |
-| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` | Phoenix `:id` route parameters are marked as path inputs. Other function parameters, including `params`, keep an unclassified location unless they match a route parameter; underscore-prefixed unused params and `conn` are omitted. |
+| | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) | Elixir (tree-sitter) | Ruby (tree-sitter) |
+|---|---|---|---|---|---|---|
+| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) | Phoenix router `scope`, `pipe_through`, `get`/`post`/`put`/`patch`/`delete` and `resources` | Rails `config/routes.rb` (`get`/`post`/…, `match`, `root`, `resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes, nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra `get "/x" do … end` at the top level or in a `Sinatra::Base` subclass |
+| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs | Oban worker `perform/1`; Broadway `handle_message/3` and `handle_batch/4`; literal Quantum `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries. Dynamic job lists and callback closures are skipped. | ActiveJob and Sidekiq `perform`, Rake `task` blocks, `whenever` `every … do runner "Class.method" end` schedules |
+| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) | Ecto `Repo.all`/`get`/`one` and writes/transactions, raw SQL queries, HTTPoison/Req/Tesla, Swoosh/Bamboo, Stripe, `File` mutations, Oban inserts | ActiveRecord (`create`/`save`/`update`/`destroy`/`delete_all`/`update_all` vs `find`/`where`/`pluck`), raw SQL through `execute`/`find_by_sql`, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer `deliver_now`/`deliver_later`, `perform_later`/`perform_async`/Bunny `publish`, `File`/`FileUtils` writes, ActiveStorage `attach`, Devise `sign_in` and password changes |
+| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` | Phoenix `:id` route parameters are marked as path inputs. Other function parameters, including `params`, keep an unclassified location unless they match a route parameter; underscore-prefixed unused params and `conn` are omitted. | `params[:x]`, `params.require(:x).permit(…)`, `:id` route segments; Devise `before_action`/`skip_before_action` decide the route's `authenticated` flag |
 
 **Oracle PL/SQL** uses a lightweight, dependency-free parser:
 
@@ -43,6 +43,7 @@ A sample report generated from a public open-source app is in
   files, including calls from public routines to private helpers.
 - Dynamic SQL and SELECT FOR UPDATE are flagged for review.
 - Source is analyzed offline. No Oracle connection is required.
+
 
 
 Handlers that branch on the HTTP method (`if request.method == "POST"`,
@@ -239,11 +240,35 @@ missing, and never list path-less, typed, regex or otherwise invisible
 registrations (an expression-bodied `fun Route.x() = …` group is not such
 a body).
 
+Ruby has limits of its own. A route's handler is the controller constant the
+route names, and the analyzer finds it by constant path rather than by file
+path, so a controller under any directory resolves. It does not follow a
+`concern`, an included module or a parent controller: an action defined in one
+of those is reported as an unresolved handler with its `file:line` instead of
+being guessed, and `before_action` filters declared in `ApplicationController`
+are invisible from a subclass, so a route can be flagged "no authentication
+detected" when its parent applies the filter -- check that note against the
+parent before acting on it. `devise_for`, `mount`, `redirect` routes and
+`concern`/`concerns` route declarations produce no entry point, and
+`shallow: true` nested resources keep their full nested path. A route verb
+inside a `resources` block is read as a member route, which is Rails' default,
+and `on: :collection` is honoured. A strong-params helper method's inputs are
+recorded on the helper, not merged into the action that calls it. An
+ActiveRecord write on an instance variable (`@order.update!`) is reported as a
+database write without a table name, because Ruby gives the analyzer no type
+for the variable; only a constant receiver (`Order.find`) names its table.
+Side effects inside a `before_action` filter are not traced into the actions it
+wraps. `resource` pluralization covers the regular cases, so an irregular noun
+(`person`, `status`) lands on a controller that does not exist and shows up as
+an unresolved handler. As everywhere else, "read-only" means no write was
+found.
+
 ## Extending it
 
 Language analyzers implement a two-member protocol
 (`analysis/analyzers/base.py`: `languages` and `analyze(source, text) -> FileResult`);
 side-effect rules are plain functions in each analyzer
-(`classify_call` / `classify_js_call`); risk rules live in `analysis/risk/rules.py`.
+(`classify_call` / `classify_js_call` / `classify_ruby_call`); risk rules live in
+`analysis/risk/rules.py`.
 See [CONTRIBUTING.md](../CONTRIBUTING.md) and
 [good-first-issues.md](good-first-issues.md).
