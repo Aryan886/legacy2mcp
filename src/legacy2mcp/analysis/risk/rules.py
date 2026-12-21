@@ -68,12 +68,18 @@ def _middleware_name(qualified: str) -> str:
     return name
 
 
+# The CFML app-wide gate, as _apply_cfml_application_guard() writes it:
+# "<directory>/Application.cfc::onRequestStart". Only that marker counts; a
+# middleware that merely has "onRequest" in its name is not authentication.
+_CFML_APPLICATION_GUARD_RE = re.compile(r"(^|/)Application\.cfc::onRequest(Start)?$")
+
+
 def is_auth_middleware(qualified: str) -> bool:
-    name = _middleware_name(qualified)
-    if "onrequest" in name.lower():
+    if _CFML_APPLICATION_GUARD_RE.search(qualified):
         # CFML: Application.cfc's per-request prelude runs before every page, so
         # a login check in onRequestStart/onRequest is the app-wide gate.
         return True
+    name = _middleware_name(qualified)
     return bool(_AUTH_MIDDLEWARE_RE.search(name)) and not _NOT_AUTH_MIDDLEWARE_RE.search(name)
 
 
