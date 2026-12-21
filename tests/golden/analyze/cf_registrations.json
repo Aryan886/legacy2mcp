@@ -2,12 +2,12 @@
   "schema_version": "1",
   "project": "cf_registrations",
   "summary": {
-    "files": 14,
-    "lines": 171,
+    "files": 19,
+    "lines": 204,
     "languages": {
       "cfml": {
-        "files": 14,
-        "lines": 171
+        "files": 19,
+        "lines": 204
       }
     },
     "frameworks": [
@@ -15,24 +15,24 @@
       "coldbox",
       "fw1"
     ],
-    "entry_points": 12,
-    "functions": 21,
+    "entry_points": 16,
+    "functions": 27,
     "side_effects": {
-      "auth": 4,
-      "db": 11,
+      "auth": 5,
+      "db": 15,
       "email": 2,
-      "file": 1,
-      "http_out": 1
+      "file": 2,
+      "http_out": 2
     },
-    "flows": 12,
+    "flows": 16,
     "risk": {
-      "read_only": 7,
+      "read_only": 11,
       "low_risk_write": 3,
       "high_risk": 2
     }
   },
   "scan": {
-    "included_files": 14,
+    "included_files": 19,
     "excluded": {},
     "ignore_files": [],
     "exclude_patterns": [],
@@ -202,6 +202,44 @@
       "parse_error": null
     },
     {
+      "path": "bulletin.cfm",
+      "language": "cfml",
+      "name": "bulletin",
+      "lines": 3,
+      "imports": {},
+      "exports": {
+        "bulletin": "bulletin",
+        "default": "bulletin"
+      },
+      "functions": [
+        {
+          "qualname": "bulletin",
+          "line": 1,
+          "end_line": 3,
+          "params": [],
+          "decorators": [],
+          "calls": [],
+          "side_effects": [
+            {
+              "kind": "file",
+              "op": "read",
+              "call": "cffile",
+              "line": 2,
+              "detail": "/var/reports/inscrits-r\u00e9sum\u00e9.csv",
+              "verb": "read"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {},
+          "method_branches": []
+        }
+      ],
+      "classes": [],
+      "parse_error": null
+    },
+    {
       "path": "controllers/registrations.cfc",
       "language": "cfml",
       "name": "controllers.registrations",
@@ -283,6 +321,35 @@
           "docstring": ""
         }
       ],
+      "parse_error": null
+    },
+    {
+      "path": "customtags/status_badge.cfm",
+      "language": "cfml",
+      "name": "customtags/status_badge",
+      "lines": 2,
+      "imports": {},
+      "exports": {
+        "customtags/status_badge": "customtags/status_badge",
+        "default": "customtags/status_badge"
+      },
+      "functions": [
+        {
+          "qualname": "customtags/status_badge",
+          "line": 1,
+          "end_line": 2,
+          "params": [],
+          "decorators": [],
+          "calls": [],
+          "side_effects": [],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {},
+          "method_branches": []
+        }
+      ],
+      "classes": [],
       "parse_error": null
     },
     {
@@ -482,7 +549,7 @@
               "call": "cfquery",
               "line": 1,
               "detail": "audit_log",
-              "verb": "INSERT"
+              "verb": "INSERT (interpolated)"
             }
           ],
           "docstring": "",
@@ -596,10 +663,11 @@
       "path": "lib/ReportMailer.cfc",
       "language": "cfml",
       "name": "lib.ReportMailer",
-      "lines": 14,
+      "lines": 20,
       "imports": {},
       "exports": {
         "health": "ReportMailer.health",
+        "postSummary": "ReportMailer.postSummary",
         "sendSummary": "ReportMailer.sendSummary"
       },
       "functions": [
@@ -656,9 +724,59 @@
           "method_branches": []
         },
         {
-          "qualname": "ReportMailer.health",
+          "qualname": "ReportMailer.postSummary",
           "line": 11,
-          "end_line": 13,
+          "end_line": 15,
+          "params": [
+            {
+              "name": "endpoint",
+              "type": "string",
+              "required": true,
+              "location": null
+            },
+            {
+              "name": "body",
+              "type": "string",
+              "required": true,
+              "location": null
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "http.send",
+            "lib.ReportMailer.queryExecute"
+          ],
+          "side_effects": [
+            {
+              "kind": "http_out",
+              "op": "write",
+              "call": "req.send",
+              "line": 13,
+              "detail": "",
+              "verb": "post"
+            },
+            {
+              "kind": "db",
+              "op": "write",
+              "call": "queryExecute",
+              "line": 14,
+              "detail": "mail_log",
+              "verb": "INSERT (interpolated)"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "http.send": 13,
+            "lib.ReportMailer.queryExecute": 14
+          },
+          "method_branches": []
+        },
+        {
+          "qualname": "ReportMailer.health",
+          "line": 17,
+          "end_line": 19,
           "params": [],
           "decorators": [],
           "calls": [],
@@ -677,6 +795,7 @@
           "bases": [],
           "methods": [
             "health",
+            "postSummary",
             "sendSummary"
           ],
           "docstring": ""
@@ -769,7 +888,7 @@
               "call": "cfquery",
               "line": 21,
               "detail": "registrations",
-              "verb": "UPDATE"
+              "verb": "UPDATE (interpolated)"
             }
           ],
           "docstring": "",
@@ -832,7 +951,7 @@
               "call": "cfquery",
               "line": 37,
               "detail": "registrations",
-              "verb": "DELETE"
+              "verb": "DELETE (interpolated)"
             }
           ],
           "docstring": "",
@@ -907,6 +1026,155 @@
       "parse_error": null
     },
     {
+      "path": "reports/Application.cfc",
+      "language": "cfml",
+      "name": "reports.Application",
+      "lines": 7,
+      "imports": {},
+      "exports": {
+        "onRequestStart": "Application.onRequestStart"
+      },
+      "functions": [
+        {
+          "qualname": "Application.onRequestStart",
+          "line": 2,
+          "end_line": 6,
+          "params": [
+            {
+              "name": "targetPage",
+              "type": "string",
+              "required": true,
+              "location": null
+            }
+          ],
+          "decorators": [],
+          "calls": [
+            "reports.Application.getAuthUser"
+          ],
+          "side_effects": [
+            {
+              "kind": "auth",
+              "op": "read",
+              "call": "getAuthUser",
+              "line": 4,
+              "detail": "",
+              "verb": "getAuthUser"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {
+            "reports.Application.getAuthUser": 4
+          },
+          "method_branches": []
+        }
+      ],
+      "classes": [
+        {
+          "name": "Application",
+          "line": 1,
+          "bases": [],
+          "methods": [
+            "onRequestStart"
+          ],
+          "docstring": ""
+        }
+      ],
+      "parse_error": null
+    },
+    {
+      "path": "reports/monthly.cfm",
+      "language": "cfml",
+      "name": "reports/monthly",
+      "lines": 4,
+      "imports": {},
+      "exports": {
+        "default": "reports/monthly",
+        "reports/monthly": "reports/monthly"
+      },
+      "functions": [
+        {
+          "qualname": "reports/monthly",
+          "line": 1,
+          "end_line": 4,
+          "params": [],
+          "decorators": [],
+          "calls": [],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "read",
+              "call": "cfquery",
+              "line": 1,
+              "detail": "registrations",
+              "verb": "SELECT"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {},
+          "method_branches": []
+        }
+      ],
+      "classes": [],
+      "parse_error": null
+    },
+    {
+      "path": "search.cfm",
+      "language": "cfml",
+      "name": "search",
+      "lines": 9,
+      "imports": {},
+      "exports": {
+        "default": "search",
+        "search": "search"
+      },
+      "functions": [
+        {
+          "qualname": "search",
+          "line": 1,
+          "end_line": 9,
+          "params": [
+            {
+              "name": "q",
+              "type": null,
+              "required": false,
+              "location": "query"
+            }
+          ],
+          "decorators": [],
+          "calls": [],
+          "side_effects": [
+            {
+              "kind": "db",
+              "op": "read",
+              "call": "cfquery",
+              "line": 3,
+              "detail": "events",
+              "verb": "SELECT (interpolated)"
+            },
+            {
+              "kind": "db",
+              "op": "read",
+              "call": "cfquery",
+              "line": 6,
+              "detail": "events",
+              "verb": "SELECT"
+            }
+          ],
+          "docstring": "",
+          "is_async": false,
+          "http_methods": [],
+          "call_sites": {},
+          "method_branches": []
+        }
+      ],
+      "classes": [],
+      "parse_error": null
+    },
+    {
       "path": "services/PaymentGateway.cfc",
       "language": "cfml",
       "name": "services.PaymentGateway",
@@ -972,7 +1240,7 @@
       "path": "thanks.cfm",
       "language": "cfml",
       "name": "thanks",
-      "lines": 5,
+      "lines": 7,
       "imports": {},
       "exports": {
         "default": "thanks",
@@ -982,7 +1250,7 @@
         {
           "qualname": "thanks",
           "line": 1,
-          "end_line": 5,
+          "end_line": 7,
           "params": [
             {
               "name": "id",
@@ -992,7 +1260,9 @@
             }
           ],
           "decorators": [],
-          "calls": [],
+          "calls": [
+            "customtags/status_badge"
+          ],
           "side_effects": [
             {
               "kind": "db",
@@ -1006,7 +1276,9 @@
           "docstring": "",
           "is_async": false,
           "http_methods": [],
-          "call_sites": {},
+          "call_sites": {
+            "customtags/status_badge": 6
+          },
           "method_branches": []
         }
       ],
@@ -1132,6 +1404,30 @@
     {
       "kind": "http_route",
       "framework": "cfml",
+      "handler": "bulletin.cfm::bulletin",
+      "file": "bulletin.cfm",
+      "line": 1,
+      "name": "ANY /bulletin.cfm",
+      "method": "ANY",
+      "path": "/bulletin.cfm",
+      "params": [],
+      "middleware": []
+    },
+    {
+      "kind": "http_route",
+      "framework": "cfml",
+      "handler": "customtags/status_badge.cfm::customtags/status_badge",
+      "file": "customtags/status_badge.cfm",
+      "line": 1,
+      "name": "ANY /customtags/status_badge.cfm",
+      "method": "ANY",
+      "path": "/customtags/status_badge.cfm",
+      "params": [],
+      "middleware": []
+    },
+    {
+      "kind": "http_route",
+      "framework": "cfml",
       "handler": "event.cfm::event",
       "file": "event.cfm",
       "line": 1,
@@ -1210,7 +1506,7 @@
       "framework": "cfml",
       "handler": "lib/ReportMailer.cfc::ReportMailer.health",
       "file": "lib/ReportMailer.cfc",
-      "line": 11,
+      "line": 17,
       "name": "ANY /lib/ReportMailer.cfc?method=health",
       "method": "ANY",
       "path": "/lib/ReportMailer.cfc?method=health",
@@ -1238,6 +1534,39 @@
           "type": null,
           "required": false,
           "location": "form"
+        }
+      ],
+      "middleware": []
+    },
+    {
+      "kind": "http_route",
+      "framework": "cfml",
+      "handler": "reports/monthly.cfm::reports/monthly",
+      "file": "reports/monthly.cfm",
+      "line": 1,
+      "name": "ANY /reports/monthly.cfm",
+      "method": "ANY",
+      "path": "/reports/monthly.cfm",
+      "params": [],
+      "middleware": [
+        "reports/Application.cfc::onRequestStart"
+      ]
+    },
+    {
+      "kind": "http_route",
+      "framework": "cfml",
+      "handler": "search.cfm::search",
+      "file": "search.cfm",
+      "line": 1,
+      "name": "ANY /search.cfm",
+      "method": "ANY",
+      "path": "/search.cfm",
+      "params": [
+        {
+          "name": "q",
+          "type": null,
+          "required": false,
+          "location": "query"
         }
       ],
       "middleware": []
@@ -1311,6 +1640,12 @@
         "target": "model/RegistrationService.cfc::RegistrationService.register",
         "kind": "call",
         "line": 5
+      },
+      {
+        "source": "thanks.cfm::thanks",
+        "target": "customtags/status_badge.cfm::customtags/status_badge",
+        "kind": "call",
+        "line": 6
       }
     ],
     "module_edges": [],
@@ -1336,6 +1671,11 @@
         "label": "events"
       },
       {
+        "id": "db:mail_log",
+        "kind": "db",
+        "label": "mail_log"
+      },
+      {
         "id": "db:registrations",
         "kind": "db",
         "label": "registrations"
@@ -1351,9 +1691,19 @@
         "label": "/var/log/reports.log"
       },
       {
+        "id": "file:/var/reports/inscrits-r\u00e9sum\u00e9.csv",
+        "kind": "file",
+        "label": "/var/reports/inscrits-r\u00e9sum\u00e9.csv"
+      },
+      {
         "id": "http:api.stripe.com",
         "kind": "http_out",
         "label": "api.stripe.com"
+      },
+      {
+        "id": "http:external",
+        "kind": "http_out",
+        "label": "external HTTP"
       }
     ],
     "data_edges": [
@@ -1370,6 +1720,11 @@
       {
         "function": "admin/reports.cfm::admin/reports",
         "resource": "db:events",
+        "op": "read"
+      },
+      {
+        "function": "bulletin.cfm::bulletin",
+        "resource": "file:/var/reports/inscrits-r\u00e9sum\u00e9.csv",
         "op": "read"
       },
       {
@@ -1391,6 +1746,16 @@
         "function": "index.cfm::index",
         "resource": "db:events",
         "op": "read"
+      },
+      {
+        "function": "lib/ReportMailer.cfc::ReportMailer.postSummary",
+        "resource": "db:mail_log",
+        "op": "write"
+      },
+      {
+        "function": "lib/ReportMailer.cfc::ReportMailer.postSummary",
+        "resource": "http:external",
+        "op": "write"
       },
       {
         "function": "lib/ReportMailer.cfc::ReportMailer.sendSummary",
@@ -1428,6 +1793,21 @@
         "op": "write"
       },
       {
+        "function": "reports/Application.cfc::Application.onRequestStart",
+        "resource": "auth",
+        "op": "read"
+      },
+      {
+        "function": "reports/monthly.cfm::reports/monthly",
+        "resource": "db:registrations",
+        "op": "read"
+      },
+      {
+        "function": "search.cfm::search",
+        "resource": "db:events",
+        "op": "read"
+      },
+      {
         "function": "services/PaymentGateway.cfc::PaymentGateway.refund",
         "resource": "db:dbo.RegistrationChargeId",
         "op": "unknown"
@@ -1444,8 +1824,8 @@
       }
     ],
     "stats": {
-      "internal_calls": 8,
-      "unresolved_calls": 12,
+      "internal_calls": 9,
+      "unresolved_calls": 15,
       "external_packages": []
     }
   },
@@ -1628,6 +2008,11 @@
         {
           "level": "high_risk",
           "text": "deletes registrations records",
+          "where": "model/RegistrationService.cfc:37"
+        },
+        {
+          "level": "info",
+          "text": "builds SQL on registrations by interpolating #variables# without <cfqueryparam>; verify it cannot be injected",
           "where": "model/RegistrationService.cfc:37"
         },
         {
@@ -1824,6 +2209,11 @@
           "where": "includes/_audit.cfm:1"
         },
         {
+          "level": "info",
+          "text": "builds SQL on audit_log by interpolating #variables# without <cfqueryparam>; verify it cannot be injected",
+          "where": "includes/_audit.cfm:1"
+        },
+        {
           "level": "low_risk_write",
           "text": "calls stored procedure dbo.RegistrationChargeId; its effects are not visible here",
           "where": "services/PaymentGateway.cfc:4"
@@ -1836,6 +2226,11 @@
         {
           "level": "low_risk_write",
           "text": "writes registrations",
+          "where": "model/RegistrationService.cfc:21"
+        },
+        {
+          "level": "info",
+          "text": "builds SQL on registrations by interpolating #variables# without <cfqueryparam>; verify it cannot be injected",
           "where": "model/RegistrationService.cfc:21"
         },
         {
@@ -1943,6 +2338,91 @@
       "truncated": false
     },
     {
+      "id": "any-bulletin-cfm",
+      "name": "ANY /bulletin.cfm",
+      "entry_kind": "http_route",
+      "entry_name": "ANY /bulletin.cfm",
+      "handler": "bulletin.cfm::bulletin",
+      "framework": "cfml",
+      "method": "ANY",
+      "path": "/bulletin.cfm",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "bulletin.cfm::bulletin",
+          "line": 1,
+          "label": "ANY /bulletin.cfm -> bulletin",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "bulletin.cfm::bulletin",
+          "line": 2,
+          "label": "file read /var/reports/inscrits-r\u00e9sum\u00e9.csv",
+          "effect_kind": "file",
+          "op": "read",
+          "resource": "file:/var/reports/inscrits-r\u00e9sum\u00e9.csv",
+          "risk": "read_only"
+        }
+      ],
+      "functions": [
+        "bulletin.cfm::bulletin"
+      ],
+      "resources": [
+        {
+          "resource": "file:/var/reports/inscrits-r\u00e9sum\u00e9.csv",
+          "op": "read"
+        }
+      ],
+      "risk": "read_only",
+      "reasons": [],
+      "authenticated": false,
+      "middleware": [],
+      "truncated": false
+    },
+    {
+      "id": "any-customtags-status-badge-cfm",
+      "name": "ANY /customtags/status_badge.cfm",
+      "entry_kind": "http_route",
+      "entry_name": "ANY /customtags/status_badge.cfm",
+      "handler": "customtags/status_badge.cfm::customtags/status_badge",
+      "framework": "cfml",
+      "method": "ANY",
+      "path": "/customtags/status_badge.cfm",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "customtags/status_badge.cfm::customtags/status_badge",
+          "line": 1,
+          "label": "ANY /customtags/status_badge.cfm -> customtags/status_badge",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        }
+      ],
+      "functions": [
+        "customtags/status_badge.cfm::customtags/status_badge"
+      ],
+      "resources": [],
+      "risk": "read_only",
+      "reasons": [],
+      "authenticated": false,
+      "middleware": [],
+      "truncated": false
+    },
+    {
       "id": "any-event-cfm",
       "name": "ANY /event.cfm",
       "entry_kind": "http_route",
@@ -2043,6 +2523,11 @@
         {
           "level": "low_risk_write",
           "text": "writes audit_log",
+          "where": "includes/_audit.cfm:1"
+        },
+        {
+          "level": "info",
+          "text": "builds SQL on audit_log by interpolating #variables# without <cfqueryparam>; verify it cannot be injected",
           "where": "includes/_audit.cfm:1"
         },
         {
@@ -2223,7 +2708,7 @@
           "depth": 0,
           "kind": "enter",
           "function": "lib/ReportMailer.cfc::ReportMailer.health",
-          "line": 11,
+          "line": 17,
           "label": "ANY /lib/ReportMailer.cfc?method=health -> ReportMailer.health",
           "effect_kind": null,
           "op": null,
@@ -2329,6 +2814,128 @@
       "truncated": false
     },
     {
+      "id": "any-reports-monthly-cfm",
+      "name": "ANY /reports/monthly.cfm",
+      "entry_kind": "http_route",
+      "entry_name": "ANY /reports/monthly.cfm",
+      "handler": "reports/monthly.cfm::reports/monthly",
+      "framework": "cfml",
+      "method": "ANY",
+      "path": "/reports/monthly.cfm",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "reports/monthly.cfm::reports/monthly",
+          "line": 1,
+          "label": "ANY /reports/monthly.cfm -> reports/monthly",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "reports/monthly.cfm::reports/monthly",
+          "line": 1,
+          "label": "reads registrations",
+          "effect_kind": "db",
+          "op": "read",
+          "resource": "db:registrations",
+          "risk": "read_only"
+        }
+      ],
+      "functions": [
+        "reports/monthly.cfm::reports/monthly"
+      ],
+      "resources": [
+        {
+          "resource": "db:registrations",
+          "op": "read"
+        }
+      ],
+      "risk": "read_only",
+      "reasons": [],
+      "authenticated": true,
+      "middleware": [
+        "reports/Application.cfc::onRequestStart"
+      ],
+      "truncated": false
+    },
+    {
+      "id": "any-search-cfm",
+      "name": "ANY /search.cfm",
+      "entry_kind": "http_route",
+      "entry_name": "ANY /search.cfm",
+      "handler": "search.cfm::search",
+      "framework": "cfml",
+      "method": "ANY",
+      "path": "/search.cfm",
+      "description": "",
+      "steps": [
+        {
+          "order": 1,
+          "depth": 0,
+          "kind": "enter",
+          "function": "search.cfm::search",
+          "line": 1,
+          "label": "ANY /search.cfm -> search",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
+        },
+        {
+          "order": 2,
+          "depth": 0,
+          "kind": "effect",
+          "function": "search.cfm::search",
+          "line": 3,
+          "label": "reads events",
+          "effect_kind": "db",
+          "op": "read",
+          "resource": "db:events",
+          "risk": "read_only"
+        },
+        {
+          "order": 3,
+          "depth": 0,
+          "kind": "effect",
+          "function": "search.cfm::search",
+          "line": 6,
+          "label": "reads events",
+          "effect_kind": "db",
+          "op": "read",
+          "resource": "db:events",
+          "risk": "read_only"
+        }
+      ],
+      "functions": [
+        "search.cfm::search"
+      ],
+      "resources": [
+        {
+          "resource": "db:events",
+          "op": "read"
+        }
+      ],
+      "risk": "read_only",
+      "reasons": [
+        {
+          "level": "info",
+          "text": "builds SQL on events by interpolating #variables# without <cfqueryparam>; verify it cannot be injected",
+          "where": "search.cfm:3"
+        }
+      ],
+      "authenticated": false,
+      "middleware": [],
+      "truncated": false
+    },
+    {
       "id": "any-thanks-cfm",
       "name": "ANY /thanks.cfm",
       "entry_kind": "http_route",
@@ -2362,9 +2969,22 @@
           "op": "read",
           "resource": "db:registrations",
           "risk": "read_only"
+        },
+        {
+          "order": 3,
+          "depth": 1,
+          "kind": "call",
+          "function": "customtags/status_badge.cfm::customtags/status_badge",
+          "line": 6,
+          "label": "calls customtags/status_badge",
+          "effect_kind": null,
+          "op": null,
+          "resource": null,
+          "risk": "read_only"
         }
       ],
       "functions": [
+        "customtags/status_badge.cfm::customtags/status_badge",
         "thanks.cfm::thanks"
       ],
       "resources": [
@@ -2513,6 +3133,46 @@
       "exposable": false,
       "method": "ANY",
       "path": "/admin/reports.cfm",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "notes": [
+        "method ANY isn't concrete; `generate` can't wire it without review"
+      ],
+      "source": "rules"
+    },
+    {
+      "name": "any_bulletin_cfm",
+      "flow_id": "any-bulletin-cfm",
+      "description": "ANY /bulletin.cfm. Reads /var/reports/inscrits-r\u00e9sum\u00e9.csv.",
+      "risk": "read_only",
+      "safe": true,
+      "include": false,
+      "exposable": false,
+      "method": "ANY",
+      "path": "/bulletin.cfm",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "notes": [
+        "method ANY isn't concrete; `generate` can't wire it without review"
+      ],
+      "source": "rules"
+    },
+    {
+      "name": "any_customtags_status_badge_cfm",
+      "flow_id": "any-customtags-status-badge-cfm",
+      "description": "ANY /customtags/status_badge.cfm.",
+      "risk": "read_only",
+      "safe": true,
+      "include": false,
+      "exposable": false,
+      "method": "ANY",
+      "path": "/customtags/status_badge.cfm",
       "input_schema": {
         "type": "object",
         "properties": {},
@@ -2675,6 +3335,51 @@
       "source": "rules"
     },
     {
+      "name": "any_reports_monthly_cfm",
+      "flow_id": "any-reports-monthly-cfm",
+      "description": "ANY /reports/monthly.cfm. Reads registrations.",
+      "risk": "read_only",
+      "safe": true,
+      "include": false,
+      "exposable": false,
+      "method": "ANY",
+      "path": "/reports/monthly.cfm",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "notes": [
+        "method ANY isn't concrete; `generate` can't wire it without review"
+      ],
+      "source": "rules"
+    },
+    {
+      "name": "any_search_cfm",
+      "flow_id": "any-search-cfm",
+      "description": "ANY /search.cfm. Reads events.",
+      "risk": "read_only",
+      "safe": true,
+      "include": false,
+      "exposable": false,
+      "method": "ANY",
+      "path": "/search.cfm",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "q": {
+            "type": "string",
+            "description": "query-string parameter"
+          }
+        },
+        "additionalProperties": false
+      },
+      "notes": [
+        "method ANY isn't concrete; `generate` can't wire it without review"
+      ],
+      "source": "rules"
+    },
+    {
       "name": "any_thanks_cfm",
       "flow_id": "any-thanks-cfm",
       "description": "ANY /thanks.cfm. Reads registrations.",
@@ -2739,6 +3444,30 @@
         "risk": "high_risk"
       },
       {
+        "id": "bulletin-cfm-agent",
+        "name": "Bulletin cfm agent",
+        "role": "specialist",
+        "description": "Handles bulletin cfm requests with 0 tools, all read-only.",
+        "domain": "bulletin-cfm",
+        "flows": [
+          "any-bulletin-cfm"
+        ],
+        "tool_flows": [],
+        "risk": "read_only"
+      },
+      {
+        "id": "customtags-agent",
+        "name": "Customtags agent",
+        "role": "specialist",
+        "description": "Handles customtags requests with 0 tools, all read-only.",
+        "domain": "customtags",
+        "flows": [
+          "any-customtags-status-badge-cfm"
+        ],
+        "tool_flows": [],
+        "risk": "read_only"
+      },
+      {
         "id": "event-cfm-agent",
         "name": "Event cfm agent",
         "role": "specialist",
@@ -2775,42 +3504,22 @@
         "risk": "low_risk_write"
       },
       {
-        "id": "lib-agent",
-        "name": "Lib agent",
-        "role": "specialist",
-        "description": "Handles lib requests with 0 tools, all read-only.",
-        "domain": "lib",
-        "flows": [
-          "any-lib-reportmailer-cfc-method-health"
-        ],
-        "tool_flows": [],
-        "risk": "read_only"
-      },
-      {
-        "id": "refund-cfm-agent",
-        "name": "Refund cfm agent",
-        "role": "specialist",
-        "description": "Handles refund cfm requests with 0 tools; 1 changes data and needs approval.",
-        "domain": "refund-cfm",
-        "flows": [
-          "any-admin-refund-cfm"
-        ],
-        "tool_flows": [],
-        "risk": "high_risk"
-      },
-      {
         "id": "other-agent",
         "name": "Other agent",
         "role": "specialist",
-        "description": "Handles other requests with 0 tools; 1 changes data and needs approval.",
+        "description": "Handles other requests with 0 tools; 2 change data and need approval.",
         "domain": "other",
         "flows": [
+          "any-lib-reportmailer-cfc-method-health",
+          "any-admin-refund-cfm",
           "any-register-cfm",
+          "any-reports-monthly-cfm",
           "any-admin-reports-cfm",
+          "any-search-cfm",
           "any-thanks-cfm"
         ],
         "tool_flows": [],
-        "risk": "low_risk_write"
+        "risk": "high_risk"
       }
     ],
     "approvals": [],
@@ -2823,11 +3532,27 @@
       "description": "Let an agent read uploaded or emailed documents (PDFs, receipts, spreadsheets) and fill these flows' inputs, with the extracted fields shown to a person before any write.",
       "flows": [
         "any-admin-reports-cfm",
-        "any-lib-reportmailer-cfc-method-health"
+        "any-bulletin-cfm",
+        "any-lib-reportmailer-cfc-method-health",
+        "any-reports-monthly-cfm"
       ],
       "evidence": [
         "ANY /admin/reports.cfm: report",
-        "ANY /lib/ReportMailer.cfc?method=health: report"
+        "ANY /bulletin.cfm: file",
+        "ANY /lib/ReportMailer.cfc?method=health: report",
+        "ANY /reports/monthly.cfm: report"
+      ],
+      "source": "rules"
+    },
+    {
+      "kind": "voice",
+      "title": "Voice self-service",
+      "description": "Expose the read-only lookups in these flows to a voice agent (phone or assistant), so callers can check status without waiting for staff. Keep writes behind confirmation.",
+      "flows": [
+        "any-customtags-status-badge-cfm"
+      ],
+      "evidence": [
+        "ANY /customtags/status_badge.cfm: status"
       ],
       "source": "rules"
     }
@@ -2871,9 +3596,9 @@
       {
         "id": "phase-3",
         "name": "Phase 3: Agent orchestration",
-        "summary": "Run a coordinator with 8 specialist agent(s) over the phase 1-2 tools and add 1 multimodal intake path(s).",
-        "effort": "M",
-        "effort_days": 15,
+        "summary": "Run a coordinator with 8 specialist agent(s) over the phase 1-2 tools and add 2 multimodal intake path(s).",
+        "effort": "L",
+        "effort_days": 18,
         "risk": "read_only",
         "tool_flows": [],
         "prerequisites": [

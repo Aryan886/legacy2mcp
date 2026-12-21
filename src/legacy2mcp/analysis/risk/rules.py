@@ -11,7 +11,13 @@ from __future__ import annotations
 
 import re
 
-from legacy2mcp.analysis.model import RISK_LEVELS, EntryPoint, RiskReason, SideEffect
+from legacy2mcp.analysis.model import (
+    INTERPOLATED_SQL_SUFFIX,
+    RISK_LEVELS,
+    EntryPoint,
+    RiskReason,
+    SideEffect,
+)
 from legacy2mcp.discovery.heuristics import looks_like_write
 
 READ_ONLY, LOW, HIGH = RISK_LEVELS
@@ -64,6 +70,10 @@ def _middleware_name(qualified: str) -> str:
 
 def is_auth_middleware(qualified: str) -> bool:
     name = _middleware_name(qualified)
+    if "onrequest" in name.lower():
+        # CFML: Application.cfc's per-request prelude runs before every page, so
+        # a login check in onRequestStart/onRequest is the app-wide gate.
+        return True
     return bool(_AUTH_MIDDLEWARE_RE.search(name)) and not _NOT_AUTH_MIDDLEWARE_RE.search(name)
 
 
@@ -100,8 +110,31 @@ def max_level(*levels: str) -> str:
     return max(ranked, key=RISK_LEVELS.index) if ranked else READ_ONLY
 
 
+def sql_verb(effect: SideEffect) -> str:
+    """The SQL verb of a db effect, without the interpolation marker."""
+    verb = effect.verb
+    if verb.endswith(INTERPOLATED_SQL_SUFFIX):
+        return verb[: -len(INTERPOLATED_SQL_SUFFIX)]
+    return verb
+
+
 def is_delete(effect: SideEffect) -> bool:
-    return effect.verb.lower() in DELETE_VERBS
+    return sql_verb(effect).lower() in DELETE_VERBS
+
+
+def effect_notes(effect: SideEffect, resource_label: str = "") -> list[tuple[str, str]]:
+    """Advisory reasons for one side effect. An "info" reason never raises a
+    flow's risk level, so this is where a shape worth a human's look is
+    reported without turning a read into a write."""
+    notes: list[tuple[str, str]] = []
+    if effect.kind == "db" and effect.verb.endswith(INTERPOLATED_SQL_SUFFIX):
+        target = resource_label or effect.detail or "the database"
+        notes.append((
+            "info",
+            f"builds SQL on {target} by interpolating #variables# without <cfqueryparam>;"
+            " verify it cannot be injected",
+        ))
+    return notes
 
 
 def classify_effect(effect: SideEffect, resource_label: str = "") -> tuple[str, str | None]:

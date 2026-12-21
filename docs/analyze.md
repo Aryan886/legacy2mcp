@@ -368,10 +368,17 @@ runs inside every request -- and is not listed; a `.cfm` used purely as an
 include fragment still is, because it is still reachable.
 
 **What is not read at all.** REST mappings (`restInitApplication`, the
-`restpath`/`httpmethod` attributes), `<cfthread>`, `cfexecute`, `.cfr` scripts,
-scheduled tasks (they live in the server administrator, not in source), and
-custom tags (`<cf_myTag>`) contribute nothing: a page that only calls a custom
-tag reports no call for it.
+`restpath`/`httpmethod` attributes), `<cfthread>`, `cfexecute`, `.cfr` scripts
+and scheduled tasks (they live in the server administrator, not in source)
+contribute nothing. A custom tag is a call into another file and is followed --
+`<cf_myTag>` is `customtags/myTag.cfm`, `<cfmodule name="myTag">` the same,
+`<cfmodule template="x.cfm">` a template relative to the calling file, and
+`<ui:button>` is `tags/button.cfm` after a
+`<cfimport taglib="/tags" prefix="ui">`. Two limits remain: a tag directory
+configured in `this.customtagpaths` or the server administrator is not known, so
+only the conventional `customtags/` is resolved, and a tag whose prefix was
+never imported is not a custom tag at all (`<o:p>` pasted out of Word is not
+one).
 
 **The tag scanner.** A tag header ends at the first `>` outside quotes, so a
 bare `>` comparison inside a tag expression (`<cfif a > 5>`) ends the tag early
@@ -380,6 +387,13 @@ recommends) cannot hit this. An unterminated quote, `<cfscript>`, `<cfquery>` or
 `<!--- --->` comment sets `parse_error` and the scan resumes at the next `<`, so
 a broken tag does not hide the rest of the file. A file that starts with a
 byte-order mark is read normally.
+
+**Encoding.** A CFML file that is not valid UTF-8 is decoded as Windows-1252,
+which is what a page authored on a Windows box usually is, so an accented
+character in a literal (a file path, a table name, a message) survives instead
+of becoming a replacement character. A file that is valid UTF-8 is never
+re-read that way, and a file that is valid in neither is read with replacement
+characters so one odd byte cannot lose the rest of the file.
 
 **Entry points are conventions.** A remote method is
 `/path/File.cfc?method=name`. A ColdBox action is `/{handler}/{action}`, and
@@ -407,12 +421,22 @@ braces -- is a page anyone can fetch; `if (getAuthUser() != "") { ... }` is a
 gated page, because the question is asked in the condition. A non-empty
 `roles="..."` is a gate too.
 
-Three guards are **not** attributed, on purpose, and a page that relies on one
+A login check in `Application.cfc`'s `onRequestStart` (or `onRequest`), the
+usual app-wide guard, is applied to what it covers, and the route's middleware
+names the file it came from (`admin/Application.cfc::onRequestStart`). Coverage
+follows ColdFusion's own rule: the `Application.cfc` closest to the requested
+file is the one that runs, so a subdirectory's prelude replaces the one above it
+rather than adding to it, and a prelude that does not check the caller gates
+nothing even when the directory above it does. `onRequestStart` runs for every
+request, so it gates pages and remote component methods alike; `onRequest`
+wraps a template, so it gates pages only. Only a prelude that already counts as
+a gate below is attributed -- one that asks `isUserLoggedIn()` to decide what to
+render still does not.
+
+Two guards are **not** attributed, on purpose, and a page that relies on one
 is reported as not authenticated -- the safe direction, and a question rather
 than a verdict:
 
-- a login check in `Application.cfc`'s `onRequestStart`, the usual app-wide
-  guard, is not applied to the pages it protects;
 - a guard in an included file (`<cfinclude template="_auth.cfm">`) is not
   applied to the page that includes it, although the included file's own code is
   read;
@@ -429,19 +453,46 @@ than a verdict:
   "not authenticated" note on such a page as the question it is, and check the
   page before acting on it.
 
-**Effects.** A `<cfquery>` body gives its verb and first table. SQL assembled
-from a variable (`<cfquery>#variables.sql#</cfquery>`) or passed to
-`queryExecute()` as a non-literal is reported as an unclassified database effect
-and never as read-only. `<cfquery dbtype="query">` is a query of queries, not a
-database access. A `<cfstoredproc>` is a low-risk write to review, because the
-procedure body is not in the repo. `<cfhttp>` with no `method` is a `GET`, which
-is ColdFusion's default. `<cfquery>` text inside an HTML or CFML comment is not
+**Effects.** A `<cfquery>` body gives its verb and first table, read from the
+literal text of the statement. A body that interpolates variables is read the
+same way, with each `#expression#` standing where its value goes, so
+`SELECT id FROM orders WHERE id = #url.id#` is a read of `orders` and not an
+unknown statement. A hole outside a `<cfqueryparam>` is the classic ColdFusion
+injection risk, and the flow carries a reason saying so -- at `info` level, so
+it does not turn a read into a write:
+
+> builds SQL on orders by interpolating #variables# without `<cfqueryparam>`;
+> verify it cannot be injected
+
+A hole inside a `<cfqueryparam>` is bound and is not reported, `##` is CFML's
+literal `#` and is not a hole, and a hole holding a call with no arguments
+(`#now()#`, `#createUUID()#`) is a value the code computes rather than a
+variable a caller can reach. A statement whose verb and table are both invisible
+(`<cfquery>#variables.sql#</cfquery>`, or `queryExecute()` given a variable
+instead of a literal) is reported as an unclassified database effect and never
+as read-only. `<cfquery dbtype="query">` is a query of queries, not a database
+access. A `<cfstoredproc>` is a low-risk write to review, because the procedure
+body is not in the repo. `<cfhttp>` with no `method` is a `GET`, which is
+ColdFusion's default. `<cfquery>` text inside an HTML or CFML comment is not
 read.
 
+**Tags and CFScript.** Both dialects are read. In a `<cfscript>` block or a
+script-syntax component, `queryExecute()`, `cffile()` and `cfhttp()` are the
+same effects as their tag forms, the `file*()` functions (`fileWrite`,
+`fileRead`, `fileDelete`, `fileMove`, `fileCopy`, `fileRename`, `fileUpload`)
+are file effects, and `new http(...)` is an HTTP request reported where it is
+sent -- `req.send()`, or `new http(...).send()` inline -- carrying the `method`
+and `url` the object was built with. A `new http()` that is never sent is not
+reported as a call. The method and URL are only read when they are literals at
+the construction site: `req.setUrl(...)`/`req.setMethod(...)` called afterwards
+are not followed, so such a request is reported with an unknown method, which is
+a low-risk call to review and never a read.
+
 **Calls.** `createObject("component", ...)`, `new path.To.Cfc()`,
-`getInstance()`, `<cfobject>`, `<cfinvoke>` and `<cfinclude>` are followed when
-the component path or template names a file in the repo, and a variable holding
-one of those keeps its component path for the rest of the function. A call
+`getInstance()`, `<cfobject>`, `<cfinvoke>`, `<cfinclude>`, `<cfmodule>` and
+custom tags are followed when the component path or template names a file in
+the repo, and a variable holding one of those keeps its component path for the
+rest of the function. A call
 through a component the scan cannot see (`application.orderService.refund()`, a
 WireBox id resolved at runtime, `arguments.svc.save()`) is recorded but not
 followed, so a write behind it is not seen. `<cfinclude>` with a dynamic

@@ -40,6 +40,10 @@ class FileResult:
     mounts: list[Mount] = field(default_factory=list)
     frameworks: set[str] = field(default_factory=set)
     nestjs_global_prefixes: list[NestJSGlobalPrefix] = field(default_factory=list)
+    # CFML: an Application.cfc whose per-request prelude checks the caller
+    # gates every page in the app, which is a cross-file fact the pipeline
+    # applies once all files are read.
+    cfml_application_guard: list[str] = field(default_factory=list)
 
 
 class Analyzer(Protocol):

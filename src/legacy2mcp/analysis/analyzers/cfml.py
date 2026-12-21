@@ -41,7 +41,15 @@ from dataclasses import dataclass, field
 
 from legacy2mcp.analysis.analyzers.base import FileResult
 from legacy2mcp.analysis.analyzers.common import sql_effect
-from legacy2mcp.analysis.model import Class, EntryPoint, Function, Module, Param, SideEffect
+from legacy2mcp.analysis.model import (
+    INTERPOLATED_SQL_SUFFIX,
+    Class,
+    EntryPoint,
+    Function,
+    Module,
+    Param,
+    SideEffect,
+)
 from legacy2mcp.analysis.walk import SourceFile
 
 PAGE_SUFFIX = ".cfm"
@@ -76,6 +84,17 @@ _CALL_KEYWORDS = {
 }
 
 _CF_TAG = re.compile(r"<([A-Za-z][\w:.\-]*)")
+# A `<cfqueryparam>` binds the expression it is given, so an interpolation
+# inside one is not the injection risk the bare form is.
+_QUERY_PARAM_TAG_RE = re.compile(r"<\s*cfqueryparam\b[^>]*>", re.IGNORECASE)
+# `#expression#` inside SQL. CFML escapes a literal `#` by doubling it.
+_SQL_INTERPOLATION_RE = re.compile(r"#([^#\n]{1,400})#")
+# A hole holding a call with no arguments (`#now()#`, `#createUUID()#`) is a
+# value the code computes, not a variable a caller supplies.
+_SQL_COMPUTED_RE = re.compile(r"[A-Za-z_$][\w$.]*\s*\(\s*\)")
+# `new http(...)` and the `cfhttp(...)` tag-as-function form.
+_HTTP_OBJECT_RE = re.compile(r"\bnew\s+http\s*\(", re.IGNORECASE)
+_SEND_RE = re.compile(r"\s*\.\s*send\s*\(", re.IGNORECASE)
 _CLOSE_TAG = re.compile(r"</\s*([A-Za-z][\w:.\-]*)\s*>")
 _SCRIPT_CLOSE = re.compile(r"</\s*cfscript\s*>", re.IGNORECASE)
 _QUERY_CLOSE = re.compile(r"</\s*cfquery\s*>", re.IGNORECASE)
@@ -168,6 +187,9 @@ class _Scope:
     guard_depth: int = 0  # <cflogin> blocks open when this unit started
     branch_depth: int = 0  # <cfif> blocks open when this unit started
     types: dict[str, str] = field(default_factory=dict)  # variable -> component path
+    # variable -> (method, url) of a `new http(...)` it holds, so the request is
+    # reported where `.send()` fires it rather than where the object is made.
+    http: dict[str, tuple[str, str]] = field(default_factory=dict)
     auth: set[str] = field(default_factory=set)
 
 
@@ -378,6 +400,16 @@ def _args_at(text: str, open_paren: int) -> tuple[str, int]:
     return text[open_paren + 1:], len(text)
 
 
+def _assigned_name(expr: str, position: int) -> str | None:
+    """The variable whose value starts at `position`, when it starts one:
+    `var req = new http()` -> `req`."""
+    name = None
+    for match in _ASSIGN_RE.finditer(expr, 0, position):
+        if expr[match.end():position].strip() in ("", "var"):
+            name = match.group(1)
+    return name
+
+
 def _strip_strings(text: str) -> str:
     """The expression with its string literals blanked out, at their own width
     so that every other match keeps its offset. SQL and URLs are not calls."""
@@ -555,14 +587,52 @@ def _http_op(method: str) -> str:
 # -- side effects -----------------------------------------------------------
 
 
-def _query_effect(sql: str, call: str, line: int) -> SideEffect | None:
+def sql_literal_text(body: str) -> tuple[str, bool]:
+    """(the SQL with its `#variables#` replaced by `?`, whether one was unbound).
+
+    A `<cfquery>` body is SQL with holes in it. Replacing a hole with a
+    placeholder leaves the literal text around it intact, so the verb and the
+    table are still read from what is actually written there:
+    `SELECT * FROM orders WHERE id = #url.id#` is a read of `orders`. A hole
+    inside a `<cfqueryparam>` is bound and is not reported; a bare one is the
+    classic ColdFusion injection risk, and the caller adds the reason. A hole
+    that holds a call with no arguments (`#now()#`) is a computed value rather
+    than a variable, so it is not a hole a caller can reach."""
+    text = _QUERY_PARAM_TAG_RE.sub(" ? ", body)
+    out: list[str] = []
+    index, unbound = 0, False
+    while index < len(text):
+        if text[index] != "#":
+            out.append(text[index])
+            index += 1
+            continue
+        if text.startswith("##", index):
+            out.append("#")  # `##` is how CFML writes a literal hash
+            index += 2
+            continue
+        match = _SQL_INTERPOLATION_RE.match(text, index)
+        if match is None:
+            out.append(text[index])
+            index += 1
+            continue
+        out.append("?")
+        if _SQL_COMPUTED_RE.fullmatch(match.group(1).strip()) is None:
+            unbound = True
+        index = match.end()
+    return "".join(out), unbound
+
+
+def _query_effect(body: str, call: str, line: int) -> SideEffect | None:
+    sql, unbound = sql_literal_text(body)
     parsed = sql_effect(sql)
     if parsed:
-        return SideEffect(kind="db", op=parsed[0], call=call, line=line, detail=parsed[1], verb=parsed[2])
+        verb = parsed[2] + INTERPOLATED_SQL_SUFFIX if unbound else parsed[2]
+        return SideEffect(kind="db", op=parsed[0], call=call, line=line, detail=parsed[1], verb=verb)
     if sql.strip():
         # SQL built from a variable or a condition cannot be classified, and an
         # unclassified write must not come out read-only.
-        return SideEffect(kind="db", op="unknown", call=call, line=line, verb="dynamic sql")
+        verb = "dynamic sql" + INTERPOLATED_SQL_SUFFIX if unbound else "dynamic sql"
+        return SideEffect(kind="db", op="unknown", call=call, line=line, verb=verb)
     return None
 
 
@@ -666,6 +736,7 @@ class CFMLAnalyzer:
         self._extends_value = ""
         self._declared: dict[str, list[str]] = {}
         self._access: dict[str, str] = {}
+        self._taglibs: dict[str, str] = {}
 
     def analyze(self, source: SourceFile, text: str) -> FileResult:
         if text.startswith("\ufeff"):
@@ -681,7 +752,7 @@ class CFMLAnalyzer:
         result = FileResult(module=module)
         self._auth, self._remote, self._cflogin, self._extends_value = {}, [], [], ""
         self._login_branch = []
-        self._declared, self._access = {}, {}
+        self._declared, self._access, self._taglibs = {}, {}, {}
 
         if is_component and _starts_script(text):
             events, errors = [_Event("script", line=1, text=text)], []
@@ -692,6 +763,19 @@ class CFMLAnalyzer:
         self._walk(events, outer, component, module, result, is_component)
         outer.function.end_line = max(1, _count_lines(text))
         self._close(outer, module, always=not is_component)
+        if rel.rsplit("/", 1)[-1].lower() == "application.cfc":
+            # ColdFusion runs the prelude of the closest Application.cfc before
+            # every page in that directory tree, so a login check in one of
+            # these gates the pages it covers. The pipeline applies it, because
+            # the pages it covers are other files. Every prelude is recorded,
+            # gated or not: the closest one is the one that runs, so an
+            # ungated prelude below a gated one still wins.
+            name = _component_name(module_name)
+            defined = [m for m in ("onRequestStart", "onRequest")
+                       if any(f.qualname == f"{name}.{m}" for f in module.functions)]
+            if defined:
+                gated = [m for m in defined if self._auth.get(f"{name}.{m}")]
+                result.cfml_application_guard.append(f"{rel}::{','.join(gated)}")
         if errors:
             module.parse_error = "; ".join(errors[:3]) + (" ..." if len(errors) > 3 else "")
 
@@ -789,6 +873,17 @@ class CFMLAnalyzer:
             if tag.name == "cfinclude" and not tag.closing:
                 self._include(tag, scope, module.path, component)
                 continue
+            if tag.name == "cfimport" and not tag.closing:
+                prefix = tag.attrs.get("prefix", "").lower()
+                if prefix and tag.attrs.get("taglib"):
+                    self._taglibs[prefix] = tag.attrs["taglib"]
+                continue
+            if tag.name == "cfmodule" and not tag.closing:
+                self._cfmodule(tag, scope, module.path)
+                continue
+            if not tag.closing and (tag.name.startswith("cf_") or ":" in tag.name):
+                self._custom_tag(tag, scope, module.path)
+                continue
             if tag.name == "cfinvoke" and not tag.closing:
                 self._invoke(tag, scope, component)
                 continue
@@ -856,7 +951,11 @@ class CFMLAnalyzer:
             scope.params.setdefault(param, Param(name=param, required=False, location=location))
 
     def _include(self, tag: _Tag, scope: _Scope, rel: str, component: str) -> None:
-        template = tag.attrs.get("template", "")
+        self._template_call(tag.attrs.get("template", ""), scope, rel, tag.line)
+
+    def _template_call(self, template: str, scope: _Scope, rel: str, line: int) -> None:
+        """Record a call into another template: an include, a custom tag or a
+        `<cfmodule>`. A template starting with `/` is from the web root."""
         if not template or "#" in template:
             return  # a dynamic template names no file this scan can follow
         target = template.lstrip("/")
@@ -865,7 +964,34 @@ class CFMLAnalyzer:
         target = target[:-len(PAGE_SUFFIX)] if target.lower().endswith(PAGE_SUFFIX) else target
         if target.startswith(".."):
             return
-        scope.calls.setdefault(target, tag.line)
+        scope.calls.setdefault(target, line)
+
+    def _custom_tag(self, tag: _Tag, scope: _Scope, rel: str) -> None:
+        """`<cf_myTag>` is a call into `customtags/myTag.cfm`, and a tag from a
+        `<cfimport taglib="/tags" prefix="ui">` is a call into `tags/button.cfm`
+        for `<ui:button>`. A prefix that was never imported is not a custom tag:
+        `<o:p>` pasted out of Word is not one either."""
+        name = tag.name
+        if name.startswith("cf_"):
+            target = f"/customtags/{name[3:]}.cfm"
+        else:
+            prefix, _, tag_name = name.partition(":")
+            directory = self._taglibs.get(prefix)
+            if not tag_name or not directory:
+                return
+            target = f"/{directory.strip('/')}/{tag_name}.cfm"
+        self._template_call(target, scope, rel, tag.line)
+
+    def _cfmodule(self, tag: _Tag, scope: _Scope, rel: str) -> None:
+        """`<cfmodule template="x.cfm">` names a file; `<cfmodule name="myTag">`
+        goes through the custom tags directory."""
+        template = tag.attrs.get("template", "")
+        if template:
+            self._template_call(template, scope, rel, tag.line)
+            return
+        name = tag.attrs.get("name", "")
+        if name and "#" not in name:
+            self._template_call(f"/customtags/{name.strip('/')}.cfm", scope, rel, tag.line)
 
     def _invoke(self, tag: _Tag, scope: _Scope, component: str) -> None:
         method = tag.attrs.get("method", "")
@@ -889,7 +1015,7 @@ class CFMLAnalyzer:
     def _expression(self, expr: str, line: int, scope: _Scope, component: str) -> None:
         self._types(expr, scope)
         self._params(expr, line, scope)
-        plain = _strip_strings(expr)
+        plain = self._http_objects(expr, _strip_strings(expr), line, scope)
         # A constructor chain names its component in a string literal, so it is
         # read from the expression itself; the plain scan only finds real calls.
         for match in _CHAIN_RE.finditer(expr):
@@ -902,6 +1028,32 @@ class CFMLAnalyzer:
                 continue
             args, _ = _args_at(expr, match.end() - 1)
             self._call(name, args, line + expr.count("\n", 0, match.start()), scope, component)
+
+    def _http_objects(self, expr: str, plain: str, line: int, scope: _Scope) -> str:
+        """Read `new http(...)`, which CFML fires with `.send()`.
+
+        The request is reported where it is sent, carrying the method and URL
+        the object was built with, so a `new http()` that is never sent is not
+        reported as a call. The constructor is blanked out of the text the
+        generic call scan sees, because `new http()` names no component."""
+        chars = list(plain)
+        for match in _HTTP_OBJECT_RE.finditer(expr):
+            args, end = _args_at(expr, match.end() - 1)
+            method = _literal(_named(args, "method") or "") or "get"
+            url = _literal(_named(args, "url") or "") or ""
+            at = line + expr.count("\n", 0, match.start())
+            for index in range(match.start(), end):
+                if chars[index] != "\n":
+                    chars[index] = " "
+            if _SEND_RE.match(expr, end):
+                scope.effects.append(SideEffect(kind="http_out", op=_http_op(method),
+                                                call="new http", line=at, detail=url,
+                                                verb=method.lower()))
+                continue
+            variable = _assigned_name(expr, match.start())
+            if variable:
+                scope.http[variable] = (method, url)
+        return "".join(chars)
 
     def _types(self, expr: str, scope: _Scope) -> None:
         for match in _ASSIGN_RE.finditer(expr):
@@ -933,6 +1085,11 @@ class CFMLAnalyzer:
     def _call(self, name: str, args: str, line: int, scope: _Scope, component: str) -> None:
         if name.rsplit(".", 1)[-1].lower() in _CONSTRUCTORS:
             return  # an object is made here; its calls are followed through its type
+        head, _, tail = name.rpartition(".")
+        if tail.lower() == "send" and head in scope.http:
+            method, url = scope.http[head]
+            scope.effects.append(SideEffect(kind="http_out", op=_http_op(method), call=name,
+                                            line=line, detail=url, verb=method.lower()))
         qualified = self._qualify(name, scope, component)
         scope.calls.setdefault(qualified, line)
         effect = call_effect(name, qualified, args, line)

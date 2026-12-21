@@ -165,7 +165,7 @@ def test_a_query_of_queries_is_not_a_database_read(tmp_path: Path):
 
 def test_sql_that_cannot_be_classified_is_never_read_only(tmp_path: Path):
     assert effects(tmp_path, "p.cfm", '<cfquery name="x" datasource="d">#variables.sql#</cfquery>') == [
-        ("db", "unknown", "", "dynamic sql", 1)
+        ("db", "unknown", "", "dynamic sql (interpolated)", 1)
     ]
     assert effects(tmp_path, "p.cfm", '<cfset r = queryExecute(variables.sql)>') == [
         ("db", "unknown", "", "queryExecute", 1)
@@ -653,7 +653,7 @@ def test_fixture_high_risk_flow_points_at_real_lines():
 
 def test_fixture_summary_matches_the_fixture():
     analysis = run_analysis(FIXTURES / "cf_registrations")
-    assert analysis.summary.languages["cfml"].files == 14
+    assert analysis.summary.languages["cfml"].files == 19
     assert analysis.summary.frameworks == ["cfml", "coldbox", "fw1"]
     assert analysis.summary.risk["high_risk"] == 2  # the admin refund and the handler that deletes
     # The unauthenticated write the issue asks for, and the one include-guarded
@@ -663,3 +663,307 @@ def test_fixture_summary_matches_the_fixture():
     assert flows["ANY /register.cfm"].authenticated is False
     assert flows["ANY /admin/reports.cfm"].authenticated is False
     assert flows["ANY /index.cfm?action=registrations.create"].risk == "low_risk_write"
+
+
+# -- dynamic SQL ------------------------------------------------------------
+
+
+def test_an_interpolated_query_keeps_the_verb_and_table_read_from_the_literal_text(tmp_path: Path):
+    assert effects(
+        tmp_path,
+        "p.cfm",
+        '<cfquery name="x" datasource="d">SELECT id FROM orders WHERE id = #url.id#</cfquery>',
+    ) == [("db", "read", "orders", "SELECT (interpolated)", 1)]
+
+
+def test_a_bound_hole_and_a_computed_value_are_not_reported(tmp_path: Path):
+    # <cfqueryparam> binds the expression it is given, and #now()# is a value
+    # the code computes rather than a variable a caller supplies.
+    assert effects(
+        tmp_path,
+        "p.cfm",
+        """<cfquery name="x" datasource="d">
+  SELECT id FROM orders
+  WHERE id = <cfqueryparam value="#url.id#" cfsqltype="cf_sql_integer">
+  AND created_at < #now()#
+</cfquery>""",
+    ) == [("db", "read", "orders", "SELECT", 1)]
+
+
+def test_a_doubled_hash_in_sql_is_a_literal_not_a_hole(tmp_path: Path):
+    assert effects(
+        tmp_path,
+        "p.cfm",
+        '<cfquery name="x" datasource="d">SELECT id FROM orders WHERE tag = \'a##b\'</cfquery>',
+    ) == [("db", "read", "orders", "SELECT", 1)]
+
+
+def test_the_interpolation_is_a_reason_and_does_not_change_the_risk(tmp_path: Path):
+    root = tmp_path / "site"
+    root.mkdir()
+    (root / "search.cfm").write_text(
+        '<cfquery name="x" datasource="d">SELECT id FROM orders WHERE id = #url.id#</cfquery>\n'
+    )
+    analysis = run_analysis(root)
+    flow = next(f for f in analysis.flows if f.entry_name == "ANY /search.cfm")
+    assert flow.risk == "read_only"
+    notes = [r for r in flow.reasons if "cfqueryparam" in r.text]
+    assert len(notes) == 1
+    assert notes[0].level == "info"
+    assert notes[0].where == "search.cfm:1"
+    assert "orders" in notes[0].text
+
+
+def test_a_delete_with_interpolation_is_still_a_delete():
+    from legacy2mcp.analysis.model import SideEffect
+
+    effect = SideEffect(kind="db", op="write", call="cfquery", line=2, detail="orders",
+                        verb="DELETE (interpolated)")
+    assert rules.is_delete(effect)
+    assert rules.classify_effect(effect, "orders")[0] == rules.HIGH
+
+
+# -- tags and CFScript ------------------------------------------------------
+
+
+def test_script_http_requests_are_reported_where_they_are_sent(tmp_path: Path):
+    assert effects(
+        tmp_path,
+        "lib/Client.cfc",
+        """component {
+    public void function push(required string url) {
+        var req = new http(url=arguments.url, method="post");
+        req.send();
+    }
+    public void function dry(required string url) {
+        var req = new http(url=arguments.url, method="put");
+    }
+    public void function inline(required string url) {
+        new http(url=arguments.url, method="delete").send();
+    }
+}
+""",
+    ) == [
+        ("http_out", "write", "", "post", 4),
+        ("http_out", "write", "", "delete", 10),
+    ]
+
+
+def test_script_tag_as_function_forms_are_side_effects(tmp_path: Path):
+    assert effects(
+        tmp_path,
+        "lib/Tools.cfc",
+        """component {
+    public void function save(required string path) {
+        cffile(action="write", file=arguments.path, output="x");
+        cfhttp(url="https://api.example.com/rates", method="get");
+    }
+}
+""",
+    ) == [
+        ("file", "write", "", "write", 3),
+        ("http_out", "read", "https://api.example.com/rates", "get", 4),
+    ]
+
+
+# -- routes -----------------------------------------------------------------
+
+
+def test_a_login_check_in_application_cfc_gates_the_pages_it_covers(tmp_path: Path):
+    root = tmp_path / "site"
+    (root / "admin").mkdir(parents=True)
+    (root / "admin" / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequestStart" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfset var who = getAuthUser()>
+    <cfreturn true>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "admin" / "orders.cfm").write_text('<cfquery datasource="d">SELECT * FROM orders</cfquery>\n')
+    (root / "public.cfm").write_text('<cfquery datasource="d">SELECT * FROM events</cfquery>\n')
+    analysis = run_analysis(root)
+    flows = {f.entry_name: f for f in analysis.flows}
+    assert flows["ANY /admin/orders.cfm"].authenticated is True
+    assert flows["ANY /public.cfm"].authenticated is False
+    covered = next(e for e in analysis.entry_points if e.path == "/admin/orders.cfm")
+    assert covered.middleware == ["admin/Application.cfc::onRequestStart"]
+
+
+def test_an_application_cfc_prelude_gates_remote_component_methods_too(tmp_path: Path):
+    # onRequestStart runs for every request in the tree, a remote method
+    # call included; onRequest only wraps a template.
+    root = tmp_path / "site"
+    (root / "api").mkdir(parents=True)
+    (root / "api" / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequestStart" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfset var who = getAuthUser()>
+    <cfreturn true>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "api" / "Orders.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="list" access="remote" returntype="array">
+    <cfquery datasource="d">SELECT * FROM orders</cfquery>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    analysis = run_analysis(root)
+    flow = next(f for f in analysis.flows if f.entry_name == "ANY /api/Orders.cfc?method=list")
+    assert flow.authenticated is True
+
+
+def test_onrequest_alone_does_not_gate_a_remote_method(tmp_path: Path):
+    root = tmp_path / "site"
+    (root / "api").mkdir(parents=True)
+    (root / "api" / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequest" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfset var who = getAuthUser()>
+    <cfinclude template="#arguments.targetPage#">
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "api" / "Orders.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="list" access="remote" returntype="array">
+    <cfquery datasource="d">SELECT * FROM orders</cfquery>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    analysis = run_analysis(root)
+    flow = next(f for f in analysis.flows if f.entry_name == "ANY /api/Orders.cfc?method=list")
+    assert flow.authenticated is False
+
+
+def test_application_cfc_is_a_gate_only_when_it_checks_the_caller(tmp_path: Path):
+    root = tmp_path / "site"
+    root.mkdir()
+    (root / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequestStart" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfreturn true>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "orders.cfm").write_text('<cfquery datasource="d">SELECT * FROM orders</cfquery>\n')
+    analysis = run_analysis(root)
+    flow = next(f for f in analysis.flows if f.entry_name == "ANY /orders.cfm")
+    assert flow.authenticated is False
+
+
+def test_the_closest_application_cfc_is_the_one_that_runs(tmp_path: Path):
+    # ColdFusion runs the Application.cfc nearest the page, so a subdirectory's
+    # own prelude is not extended by the one above it.
+    root = tmp_path / "site"
+    (root / "admin").mkdir(parents=True)
+    (root / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequestStart" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfset var who = getAuthUser()>
+    <cfreturn true>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "admin" / "Application.cfc").write_text(
+        """<cfcomponent output="false">
+  <cffunction name="onRequestStart" access="public" returntype="boolean">
+    <cfargument name="targetPage" type="string" required="true">
+    <cfreturn true>
+  </cffunction>
+</cfcomponent>
+"""
+    )
+    (root / "admin" / "orders.cfm").write_text('<cfquery datasource="d">SELECT * FROM orders</cfquery>\n')
+    (root / "public.cfm").write_text('<cfquery datasource="d">SELECT * FROM events</cfquery>\n')
+    analysis = run_analysis(root)
+    flows = {f.entry_name: f for f in analysis.flows}
+    assert flows["ANY /public.cfm"].authenticated is True
+    assert flows["ANY /admin/orders.cfm"].authenticated is False
+
+
+# -- includes ---------------------------------------------------------------
+
+
+def test_custom_tags_are_calls_into_another_file(tmp_path: Path):
+    result = analyze(
+        tmp_path,
+        "pages/thanks.cfm",
+        """<cf_status_badge seats="3">
+<cfmodule template="../lib/badge.cfm">
+<cfmodule name="status_badge">
+<cfimport taglib="/tags" prefix="ui">
+<ui:button label="Go">
+<o:p>Pasted out of Word</o:p>
+""",
+    )
+    assert result.module.functions[0].calls == ["customtags/status_badge", "lib/badge", "tags/button"]
+
+
+def test_a_write_behind_a_custom_tag_is_not_dropped(tmp_path: Path):
+    root = tmp_path / "site"
+    (root / "customtags").mkdir(parents=True)
+    (root / "customtags" / "audit.cfm").write_text(
+        '<cfquery datasource="d">INSERT INTO audit_log (actor) VALUES (1)</cfquery>\n'
+    )
+    (root / "page.cfm").write_text("<cf_audit>\n")
+    analysis = run_analysis(root)
+    flow = next(f for f in analysis.flows if f.entry_name == "ANY /page.cfm")
+    assert flow.risk == "low_risk_write"
+    assert any(step.kind == "call" and step.function.endswith("customtags/audit") for step in flow.steps)
+
+
+# -- encoding ---------------------------------------------------------------
+
+
+def test_a_windows_1252_file_is_decoded_with_a_fallback(tmp_path: Path):
+    root = tmp_path / "site"
+    root.mkdir()
+    (root / "bulletin.cfm").write_bytes(b'<cffile action="read" file="/var/r\xe9sum\xe9.csv">\n')
+    analysis = run_analysis(root)
+    effect = analysis.modules[0].functions[0].side_effects[0]
+    assert effect.detail == "/var/r\u00e9sum\u00e9.csv"
+
+
+# -- the fixture covers all five --------------------------------------------
+
+
+def test_fixture_covers_the_five_details():
+    analysis = run_analysis(FIXTURES / "cf_registrations")
+    flows = {f.entry_name: f for f in analysis.flows}
+    modules = {m.path: m for m in analysis.modules}
+
+    # Dynamic SQL: the read is still a read, and the hole is a reason.
+    assert flows["ANY /search.cfm"].risk == "read_only"
+    assert any("interpolating #variables#" in r.text for r in flows["ANY /search.cfm"].reasons)
+
+    # Tags and CFScript: a script-syntax CFC's new http() and queryExecute().
+    post = next(f for f in modules["lib/ReportMailer.cfc"].functions
+                if f.qualname == "ReportMailer.postSummary")
+    assert [(s.kind, s.op, s.verb) for s in post.side_effects] == [
+        ("http_out", "write", "post"),
+        ("db", "write", "INSERT (interpolated)"),
+    ]
+
+    # Routes: the Application.cfc prelude gates the pages under it.
+    assert flows["ANY /reports/monthly.cfm"].authenticated is True
+
+    # Includes: a custom tag is a call, in both spellings.
+    assert "customtags/status_badge" in modules["thanks.cfm"].functions[0].calls
+
+    # Encoding: a Windows-1252 page keeps its accented path.
+    assert modules["bulletin.cfm"].functions[0].side_effects[0].detail == "/var/reports/inscrits-r\u00e9sum\u00e9.csv"
