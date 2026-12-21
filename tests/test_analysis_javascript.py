@@ -143,6 +143,40 @@ def test_express_routes_mounts_and_middleware():
     ]
     assert "express" in result.frameworks
 
+def test_fastify_routes_route_options_and_register_prefix():
+    result = _analyze("src/server.js", """
+        const Fastify = require("fastify");
+        const orders = require("./routes/orders");
+        const app = Fastify({ logger: true });
+        app.register(orders, { prefix: "/api" });
+        app.get("/health", async () => ({ ok: true }));
+        app.route({ method: "POST", url: "/events/:id", handler: async (request, reply) => {
+          await db.save(request.body);
+        } });
+    """)
+    routes = sorted((e.name, e.method, e.path, e.framework) for e in result.entry_points)
+    assert routes == [
+        ("GET /health", "GET", "/health", "fastify"),
+        ("POST /events/{id}", "POST", "/events/{id}", "fastify"),
+    ]
+    assert [(m.prefix, m.target, m.framework) for m in result.mounts] == [("/api", "src/routes/orders", "fastify")]
+    assert "fastify" in result.frameworks
+
+
+def test_fastify_plugin_parameter_routes():
+    result = _analyze("src/routes/orders.js", """
+        module.exports = async function orders(fastify) {
+          fastify.get("/orders/:id", async (request, reply) => request.params.id);
+          fastify.delete("/orders/:id", async (request, reply) => {});
+        };
+    """)
+    assert sorted((e.name, e.framework) for e in result.entry_points) == [
+        ("DELETE /orders/{id}", "fastify"),
+        ("GET /orders/{id}", "fastify"),
+    ]
+    assert "fastify" in result.frameworks
+
+
 def test_nestjs_controller_routes():
     result = _analyze("src/orders.controller.ts", """
         import { Controller, Get, Post } from "@nestjs/common";
