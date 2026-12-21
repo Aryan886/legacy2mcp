@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **MongoDB adapter, read-only** (#97): a new `type: mongodb` adapter. Each
+  collection listed in config becomes one `find_<collection>` tool whose
+  arguments are the fields marked `filter: equality` (one scalar each) or
+  `filter: range` (`<name>_gte` / `<name>_lte`), plus a `limit` capped at
+  `max_rows`. The adapter builds the filter itself, so no query document,
+  `$where`, pipeline or other operator ever comes from the model; dict/list
+  values and `$` keys are refused. The projection is always the field
+  allowlist, queries carry `max_time_ms`, `ObjectId`/`datetime` arguments are
+  converted, and BSON values come back JSON-safe. The connection string comes
+  from `dsn_env` and never appears in errors. `pymongo` is an optional extra
+  (`legacy2mcp[mongodb]`). Writes and drafting fields from sampled documents
+  at `init` are a follow-up.
 - **SOAP mutual TLS and WS-Security UsernameToken** (#127): the existing
   `soap` adapter can use environment-named client certificate, unencrypted
   private-key, and CA-bundle paths on the same Requests session that fetches
