@@ -10,8 +10,8 @@ the app.
 v0.1 implements the "soap" adapter type. v0.2 adds "db" (Postgres /
 SQL Server / Oracle, table allowlist + named parameterized queries
 only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ, IBM MQ
-through pymqi, or Kafka through confluent-kafka) publishes to and reads the
-queues or topics listed in config.
+through pymqi, Kafka through confluent-kafka, or Amazon SQS through boto3)
+publishes to and reads the queues or topics listed in config.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import re
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -716,7 +717,37 @@ class QueueSettings(BaseModel):
     # queue each peek counts toward its `delivery-limit`. False drops the peek
     # tool for this queue even when its direction is read or both.
     peek: bool = True
+    # Amazon SQS only: this queue's URL, an explicit allowlist entry. Never
+    # list queues through the API, and never put credentials in the URL.
+    url: str | None = None
+    # Amazon SQS only: ReceiveMessage still counts toward the queue's redrive
+    # maxReceiveCount, so a peek can move messages to its dead-letter queue.
+    # False leaves peeks refused on a queue that has a redrive policy.
+    allow_redrive_peek: bool = False
     fields: list[QueueFieldSettings] = Field(default_factory=list)
+
+    @field_validator("url")
+    @classmethod
+    def _valid_queue_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = urlsplit(value)
+        loopback = parts.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (
+            parts.scheme not in {"https", "http"}
+            or (parts.scheme == "http" and not loopback)
+            or not parts.hostname
+            or any(ch.isspace() for ch in value)
+            or parts.username
+            or parts.password
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError(
+                "must be an https:// queue URL (or http:// only for localhost) without "
+                "credentials, query or fragment"
+            )
+        return value
 
 
 def queue_tool_suffix(queue_name: str) -> str:
@@ -727,14 +758,24 @@ def queue_tool_suffix(queue_name: str) -> str:
 class QueueAdapterSettings(BaseModel):
     # `rabbitmq` speaks AMQP through pika; `ibmmq` speaks MQI through pymqi;
     # `kafka` speaks the Kafka protocol through confluent-kafka, with each
-    # queue `name` being a topic. Each broker reads its own connection keys
-    # (below); mixing them is a config error rather than a silently ignored key.
-    broker: Literal["rabbitmq", "ibmmq", "kafka"] = "rabbitmq"
+    # queue `name` being a topic; `sqs` speaks Amazon SQS through boto3, with
+    # each queue `name` carrying its own allowlisted `url`. Each broker reads
+    # its own connection keys (below); mixing them is a config error rather
+    # than a silently ignored key.
+    broker: Literal["rabbitmq", "ibmmq", "kafka", "sqs"] = "rabbitmq"
     # RabbitMQ: names the environment variable holding the broker URL
     # (amqp(s)://user:pass@host/vhost). Kafka: names the environment variable
     # holding the bootstrap servers (host:9092[,host2:9092]). Never the value
     # itself.
     url_env: str | None = None
+    # Amazon SQS: region (when unset, the AWS chain / AWS_REGION decides) and
+    # optional env var names for explicit credentials. When the credential env
+    # names are unset, the standard AWS chain (profile, instance/task role,
+    # environment) is used.
+    region: str | None = None
+    access_key_id_env: str | None = None
+    secret_access_key_env: str | None = None
+    session_token_env: str | None = None
     # IBM MQ: the queue manager, server-connection channel and listener to
     # connect to. `host` plus `port` becomes the MQI connection name,
     # "host(port)".
@@ -790,6 +831,41 @@ class QueueAdapterSettings(BaseModel):
                 raise ValueError("url_env only applies to broker 'rabbitmq' or 'kafka'")
         if self.broker == "kafka":
             self._kafka_sasl_settings()
+        if self.broker == "sqs":
+            if self.url_env:
+                raise ValueError("url_env only applies to broker 'rabbitmq' or 'kafka'")
+            if found := stray((*_IBMMQ_KEYS, *_KAFKA_KEYS, *_CREDENTIAL_KEYS)):
+                raise ValueError(f"{', '.join(found)} does not apply to broker 'sqs'")
+            if bool(self.access_key_id_env) != bool(self.secret_access_key_env):
+                raise ValueError(
+                    "access_key_id_env and secret_access_key_env must be set together"
+                )
+            if self.session_token_env and not self.access_key_id_env:
+                raise ValueError(
+                    "session_token_env needs access_key_id_env and secret_access_key_env"
+                )
+            for queue in self.queues:
+                if not queue.url:
+                    raise ValueError(
+                        f"queue '{queue.name}': url is required for broker 'sqs'"
+                    )
+                if queue.max_messages > 10:
+                    raise ValueError(
+                        f"queue '{queue.name}': max_messages cannot exceed 10 for SQS "
+                        "(ReceiveMessage returns at most 10 messages)"
+                    )
+        else:
+            if found := stray(_SQS_KEYS):
+                raise ValueError(f"{', '.join(found)} only applies to broker 'sqs'")
+            for queue in self.queues:
+                if queue.url:
+                    raise ValueError(
+                        f"queue '{queue.name}': url only applies to broker 'sqs'"
+                    )
+                if queue.allow_redrive_peek:
+                    raise ValueError(
+                        f"queue '{queue.name}': allow_redrive_peek only applies to broker 'sqs'"
+                    )
         return self
 
     def _kafka_sasl_settings(self) -> None:
@@ -859,6 +935,16 @@ class QueueAdapterSettings(BaseModel):
         password = self._env_value(self.password_env, "the Kafka SASL password")
         return user or "", password or ""
 
+    def resolve_sqs_credentials(self) -> tuple[str | None, str | None, str | None]:
+        """The SQS access key id, secret access key and optional session token
+        from the environment variables named in config, or (None, None, None)
+        when no explicit credentials are configured (the standard AWS chain
+        then decides)."""
+        access_key = self._env_value(self.access_key_id_env, "the SQS access key id")
+        secret_key = self._env_value(self.secret_access_key_env, "the SQS secret access key")
+        session_token = self._env_value(self.session_token_env, "the SQS session token")
+        return access_key, secret_key, session_token
+
     def ibmmq_conn_info(self) -> str:
         """The MQI connection name, `host(port)`, built from config only."""
         return f"{self.host}({self.port})"
@@ -897,6 +983,13 @@ _IBMMQ_KEYS = (
 _CREDENTIAL_KEYS = ("user_env", "password_env")
 # The Kafka-only keys.
 _KAFKA_KEYS = ("security_protocol", "sasl_mechanism")
+# The SQS-only keys.
+_SQS_KEYS = (
+    "region",
+    "access_key_id_env",
+    "secret_access_key_env",
+    "session_token_env",
+)
 
 
 class JmsFieldSettings(BaseModel):

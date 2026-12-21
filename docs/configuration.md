@@ -552,8 +552,8 @@ Every call opens its own connection and closes it when done. `legacy2mcp init
 [`examples/queue/config.template.yaml`](../examples/queue/config.template.yaml).
 
 An adapter-level `authorization` block works here as for every other adapter (see
-[Authorization](#authorization)); a queue's tools are `peek_<queue>` and `publish_<queue>`
-without the adapter prefix:
+[Authorization](#authorization)); a queue's tools are `peek_<queue>`, `publish_<queue>`
+and, on SQS, `depth_<queue>` without the adapter prefix:
 
 ```yaml
     authorization:
@@ -789,6 +789,78 @@ config is written by hand from
 For `authorization`, its tools are `peek_<topic>` and `publish_<topic>` without
 the adapter prefix. See [security.md](security.md#queue-adapter-kafka) for what
 a peek and a publish do to a live cluster.
+
+## Point it at an Amazon SQS queue
+
+The same `queue` adapter reads and writes Amazon SQS through `boto3`, with
+`broker: sqs`. Each queue `name` carries its own allowlisted `url`, and the
+tools are `depth_<queue>`, `peek_<queue>` and `publish_<queue>`.
+
+```bash
+pip install "legacy2mcp[queue-sqs]"   # adds boto3
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_sqs
+    type: queue
+    config:
+      broker: sqs
+      region: us-east-1               # optional; otherwise AWS_REGION / the AWS chain
+      # Optional explicit credentials; omit to use the standard AWS chain.
+      access_key_id_env: ORDERS_AWS_ACCESS_KEY_ID
+      secret_access_key_env: ORDERS_AWS_SECRET_ACCESS_KEY
+      # session_token_env: ORDERS_AWS_SESSION_TOKEN
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      queues:                         # same queue fields as RabbitMQ, plus url
+        - name: order-events
+          url: https://sqs.us-east-1.amazonaws.com/123456789012/order-events
+          direction: both             # read -> depth + peek, write -> publish, both -> all
+          max_messages: 10            # SQS ReceiveMessage returns at most 10
+          peek: true                  # false: no peek tool for this queue
+          allow_redrive_peek: false   # true: allow peeking even with a redrive policy
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+```
+
+Each queue gets fixed tools; no tool takes a queue name or URL, and queue URLs
+are allowlisted individually (the adapter never calls `ListQueues`):
+
+- **`orders_sqs_depth_order_events`** (read-only, for `read` and `both` queues)
+  returns approximate counts from `GetQueueAttributes`: `visible`, `in_flight`
+  (not visible), `delayed`, and `"approximate": true`. No message is read or
+  removed.
+- **`orders_sqs_peek_order_events`** (read-only, for `read` and `both` queues)
+  calls `ReceiveMessage` with `VisibilityTimeout=0` and `MaxNumberOfMessages`
+  up to 10, and never calls `DeleteMessage`. Messages stay on the queue, but SQS
+  counts the receive toward the queue's redrive `maxReceiveCount`, so peeking a
+  queue with a redrive policy can move messages to its dead-letter queue. Such
+  queues refuse peeks unless `allow_redrive_peek: true`; messages received
+  before come back marked `redelivered`. Message attributes come back in
+  `headers`, a body over `max_body_bytes` is cut short and flagged
+  `"body_truncated": true`, and `max_messages` cannot exceed 10 for SQS.
+- **`orders_sqs_publish_order_events`** (a write, for `write` and `both` queues)
+  only exists with `allow_write_operations: true`. Its arguments are the
+  queue's `fields`, sent as one UTF-8 JSON message with `SendMessage`, and it
+  returns the SQS `MessageId`.
+
+Credentials come from the standard AWS chain (environment, profile,
+instance/task role) unless `access_key_id_env` / `secret_access_key_env` (and
+optionally `session_token_env`) name environment variables; values are read at
+call time and never logged or written to config. `region` can be set in config,
+otherwise the AWS chain / `AWS_REGION` decides. The queue `url` must be
+`https://` (or `http://` only for `localhost`) without embedded credentials,
+query or fragment. `legacy2mcp init --from-contract` still writes a RabbitMQ
+config, so an SQS config is written by hand from
+[`examples/sqs/config.template.yaml`](../examples/sqs/config.template.yaml).
+For `authorization`, its tools are `depth_<queue>`, `peek_<queue>` and
+`publish_<queue>` without the adapter prefix. See
+[security.md](security.md#queue-adapter-amazon-sqs) for what a peek and a
+publish do to a live queue.
 
 ## Point it at a Redis key space
 
@@ -1058,9 +1130,9 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `jms`, `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ or IBM MQ), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ), `graphql`, `sap_rfc`, `cassandra`, `elasticsearch`, or `edi` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `jms`, `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `graphql`, `sap_rfc`, `cassandra`, `elasticsearch`, or `edi` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -1162,8 +1234,11 @@ to use `auth` and environment variables, independently of this media type.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika), `ibmmq` (MQI, through pymqi) or `kafka` (through confluent-kafka; each queue `name` is a topic). Each reads only its own connection keys below |
+| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika), `ibmmq` (MQI, through pymqi), `kafka` (through confluent-kafka; each queue `name` is a topic) or `sqs` (through boto3; each queue `name` carries its own allowlisted `url`). Each reads only its own connection keys below |
 | `adapters[].config.url_env` | — | RabbitMQ and Kafka, required: env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) or the Kafka bootstrap servers (`host:9092[,host2:9092]`) |
+| `adapters[].config.region` | unset | SQS only: region; when unset, `AWS_REGION` / the AWS chain decides |
+| `adapters[].config.access_key_id_env` / `.secret_access_key_env` | unset | SQS only: env vars for explicit credentials; must be set together. Omit to use the standard AWS chain |
+| `adapters[].config.session_token_env` | unset | SQS only: env var for a session token, with the key pair |
 | `adapters[].config.queue_manager` | — | IBM MQ only, required: the queue manager to connect to |
 | `adapters[].config.channel` | — | IBM MQ only, required: the server-connection channel |
 | `adapters[].config.host` | — | IBM MQ only, required: the listener host; `host` + `port` is the MQI connection name `host(port)` |
@@ -1173,13 +1248,15 @@ to use `auth` and environment variables, independently of this media type.
 | `adapters[].config.ssl_key_repository_env` | unset | IBM MQ only: env var naming the client key repository directory |
 | `adapters[].config.security_protocol` | `PLAINTEXT` | Kafka only: `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL` |
 | `adapters[].config.sasl_mechanism` | unset | Kafka only, required with `SASL_*`: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512` |
-| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ, Kafka) or put (IBM MQ) tools |
-| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, the longest a peek or browse runs, and how long a Kafka publish waits for its acknowledgement |
+| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ, Kafka, SQS) or put (IBM MQ) tools |
+| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, the longest a peek or browse runs, how long a Kafka publish waits for its acknowledgement, and the SQS client connect/read timeout |
 | `adapters[].config.max_body_bytes` | `65536` | largest body a write sends; longer read bodies are cut short |
 | `adapters[].config.queues[].name` / `.description` | — | one allowlisted queue (on Kafka, a topic) |
-| `adapters[].config.queues[].direction` | `both` | `read` (peek/browse tool), `write` (publish/put tool), or `both` |
-| `adapters[].config.queues[].max_messages` | `10` | most messages one peek or browse returns |
-| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse and a Kafka peek change nothing) |
+| `adapters[].config.queues[].url` | — | SQS only, required: the queue URL (`https://`; `http://` only for localhost; no credentials). No `ListQueues` |
+| `adapters[].config.queues[].direction` | `both` | `read` (depth/peek/browse tools), `write` (publish/put tool), or `both` |
+| `adapters[].config.queues[].max_messages` | `10` | most messages one peek or browse returns; at most 10 for SQS |
+| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse and a Kafka peek change nothing; SQS counts the receive toward `maxReceiveCount`) |
+| `adapters[].config.queues[].allow_redrive_peek` | `false` | SQS only: allow peeking a queue with a redrive policy, which can move messages to its dead-letter queue |
 | `adapters[].config.queues[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the publish tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
 
 **JMS adapter config:**

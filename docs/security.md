@@ -150,12 +150,13 @@ returned as-is), no pagination state between calls, and no write support at all.
    messages name that variable, never the URL (which carries the
    password).
 
-What it does *not* do yet: SQS, named exchanges, message
+What it does *not* do yet: named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
-options beyond what an `amqps://` URL gives pika by default. IBM MQ and Kafka
-are the other brokers the adapter speaks: see
-[Queue adapter (IBM MQ)](#queue-adapter-ibm-mq) and
-[Queue adapter (Kafka)](#queue-adapter-kafka).
+options beyond what an `amqps://` URL gives pika by default. IBM MQ, Kafka and
+Amazon SQS are the other brokers the adapter speaks: see
+[Queue adapter (IBM MQ)](#queue-adapter-ibm-mq),
+[Queue adapter (Kafka)](#queue-adapter-kafka) and
+[Queue adapter (Amazon SQS)](#queue-adapter-amazon-sqs).
 
 ## Queue adapter (IBM MQ)
 
@@ -245,6 +246,48 @@ What it does not do yet: keys or headers on a publish, a chosen partition,
 OAUTHBEARER or GSSAPI (Kerberos) login, custom CA or client certificate paths
 for `SSL` (librdkafka's defaults apply), and consuming for real (a committing
 consumer group).
+
+## Queue adapter (Amazon SQS)
+
+The same `queue` adapter reads and writes Amazon SQS through `boto3`
+(`broker: sqs`, `pip install "legacy2mcp[queue-sqs]"`). Each queue `name` is an
+allowlisted SQS queue with its own `url`. The rules have the same shape as the
+RabbitMQ ones:
+
+1. **Queue URLs are allowlisted in config.** Each queue entry carries its
+   `url` (`https://`; `http://` only for localhost), required and without
+   embedded credentials, query or fragment. `ListQueues` is never called, and
+   no tool takes a queue name or URL, so no call can reach a queue that isn't
+   listed. Tool inputs use `additionalProperties: false`.
+2. **`depth_<queue>` only reads counts.** It calls `GetQueueAttributes` for
+   the approximate visible, in-flight and delayed counts; no message is read
+   or removed, and the result is marked `"approximate": true`.
+3. **Peek doesn't delete, but SQS still counts the receive.** A peek calls
+   `ReceiveMessage` with `VisibilityTimeout=0` and never calls
+   `DeleteMessage`, so messages return to the queue immediately. However, SQS
+   counts every receive toward a redrive policy's `maxReceiveCount`, so
+   peeking a queue with a redrive policy can eventually move messages to its
+   dead-letter queue. Such a queue refuses peeks unless its config sets
+   `allow_redrive_peek: true`; the tool's description says so too, and
+   `peek: false` drops the tool entirely. `ReceiveMessage` returns at most 10
+   messages, so `max_messages` is capped at 10. Message bodies are decoded as
+   UTF-8, cut at `max_body_bytes` and flagged `body_truncated`; message
+   attributes come back in `headers`, and a message already received before
+   comes back marked `redelivered`.
+4. **Publishing is the same write opt-in.** `publish_<queue>` exists only when
+   `allow_write_operations: true` and the queue's direction is `write` or
+   `both`. The body is the tool's arguments as one UTF-8 JSON object, checked
+   against the queue's `fields` and capped at `max_body_bytes`, sent with
+   `SendMessage`.
+5. **Credentials never live in the config file.** `region` and optional
+   credential env var names (`access_key_id_env`, `secret_access_key_env`,
+   `session_token_env`) are config; the values come from the standard AWS
+   chain or those env vars at call time, and error messages name the variable
+   or AWS error code, never a credential value. `boto3` is imported lazily from
+   the optional `queue-sqs` extra.
+6. **Every call is bounded.** One client per call, with connect/read timeouts
+   from `timeout_seconds` and no retries beyond one attempt. Consuming for
+   real (deleting a message off the queue) is not offered.
 
 ## JMS adapter
 
