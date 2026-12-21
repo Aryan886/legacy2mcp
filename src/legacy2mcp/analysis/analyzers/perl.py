@@ -43,6 +43,7 @@ classified; docs/analyze.md lists that and the other limits.
 from __future__ import annotations
 
 import re
+import warnings
 
 from legacy2mcp.analysis.analyzers.base import FileResult
 from legacy2mcp.analysis.analyzers.common import sql_effect
@@ -54,6 +55,7 @@ try:
     import tree_sitter_perl
 except ImportError:  # pragma: no cover - exercised only without the extra installed
     tree_sitter = None
+    tree_sitter_perl = None
 
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 # `del` is Dancer's spelling of DELETE; `any` matches every verb.
@@ -155,8 +157,26 @@ _NEGATION_TOKENS = {"public", "anonymous", "exempt", "optional", "skip", "csrf",
 _PLACEHOLDER_RE = re.compile(r"[:*]([A-Za-z_]\w*)")
 
 
+def _build_language():
+    """Build the Perl language, or return None when it cannot be built.
+
+    tree-sitter-perl 2.1.4 hands back a bare int, which current tree-sitter
+    still accepts but warns about. The warning is silenced here so analyze
+    output stays clean, and any failure to build the language is reported as
+    "not available" instead of escaping into the caller.
+    """
+    if tree_sitter is None or tree_sitter_perl is None:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return tree_sitter.Language(tree_sitter_perl.language())
+    except Exception:  # noqa: BLE001 - a broken grammar must not stop analyze
+        return None
+
+
 def available() -> bool:
-    return tree_sitter is not None
+    return _build_language() is not None
 
 
 # -- small tree helpers -----------------------------------------------------
@@ -919,9 +939,10 @@ class PerlAnalyzer:
     languages = ("perl",)
 
     def __init__(self) -> None:
-        if tree_sitter is None:
-            raise RuntimeError("tree-sitter is not installed")
-        self._parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_perl.language()))
+        language = _build_language()
+        if language is None:
+            raise RuntimeError("tree-sitter-perl is not installed or not usable")
+        self._parser = tree_sitter.Parser(language)
         self._pending: list[Function] = []
 
     def analyze(self, source: SourceFile, text: str) -> FileResult:

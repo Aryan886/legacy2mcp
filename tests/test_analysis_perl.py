@@ -769,3 +769,25 @@ sub open_orders {
     assert any("external service" in reason.text for reason in refund.reasons)
     assert any(step.kind == "call" and step.function.endswith("Refunds.refund") for step in refund.steps)
     assert flows["GET /admin/orders"].risk == "read_only"
+
+
+def test_a_broken_grammar_does_not_take_down_the_other_analyzers(monkeypatch):
+    """A tree-sitter release that rejects the Perl grammar must not stop analyze."""
+    import tree_sitter
+    import tree_sitter_perl
+
+    from legacy2mcp.analysis.analyzers import default_analyzers
+
+    real_language = tree_sitter.Language
+    perl_grammar = tree_sitter_perl.language()
+
+    def rejects_the_perl_grammar(value=None, *args, **kwargs):
+        if value == perl_grammar:
+            raise RuntimeError("int argument support was removed")
+        return real_language(value, *args, **kwargs)
+
+    monkeypatch.setattr(tree_sitter, "Language", rejects_the_perl_grammar)
+
+    languages = [analyzer.languages for analyzer in default_analyzers()]
+    assert ("perl",) not in languages
+    assert ("python",) in languages
