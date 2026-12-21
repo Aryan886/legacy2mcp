@@ -29,6 +29,7 @@ from legacy2mcp.adapters.db_adapter import DbAdapter
 from legacy2mcp.adapters.edi_adapter import EdiAdapter
 from legacy2mcp.adapters.elasticsearch_adapter import ElasticsearchAdapter
 from legacy2mcp.adapters.graphql_adapter import GraphQLAdapter
+from legacy2mcp.adapters.grpc_adapter import GrpcAdapter
 from legacy2mcp.adapters.jms_adapter import JmsAdapter
 from legacy2mcp.adapters.mongodb_adapter import MongoAdapter
 from legacy2mcp.adapters.mqtt_adapter import MqttAdapter
@@ -79,6 +80,8 @@ def build_adapter(adapter_config: AdapterConfig) -> BaseAdapter:
         return MongoAdapter(adapter_config.id, adapter_config.mongodb_settings())
     if adapter_config.type == "mqtt":
         return MqttAdapter(adapter_config.id, adapter_config.mqtt_settings())
+    if adapter_config.type == "grpc":
+        return GrpcAdapter(adapter_config.id, adapter_config.grpc_settings())
     raise ValueError(f"Unknown adapter type: '{adapter_config.type}'")
 
 

@@ -1,0 +1,246 @@
+"""
+gRPC adapter.
+
+Exposes one MCP tool per unary RPC allowlisted in config. Message types
+come from a precompiled FileDescriptorSet (`protoc --descriptor_set_out
+--include_imports`), loaded into a DescriptorPool of this adapter's own --
+never the process-wide default pool -- so request and response types
+resolve only against what this backend declared. Each tool's input schema
+is the request message's protobuf JSON mapping (see
+schema/protobuf_to_jsonschema.py); arguments are encoded with
+`json_format.ParseDict` and the response decoded with `MessageToDict`,
+both through that pool.
+
+Errors never carry backend text: a failed call reports the gRPC status
+code name only, and the original exception is dropped (`from None`), so
+`details()`, `debug_error_string()` and peer addresses never reach the
+caller, the audit log or a traceback.
+
+`grpc` and `google.protobuf` are imported inside methods, so the core
+install works without the grpc extra.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import logging
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
+from legacy2mcp.config import GrpcAdapterSettings, GrpcOperationSettings
+from legacy2mcp.schema.protobuf_to_jsonschema import ProtobufSchemaError, request_schema
+
+logger = logging.getLogger("legacy2mcp.grpc")
+
+# Until the full read/write classifier lands, only methods named like
+# `Get`, `GetAccount` or `get_account` are exposed; anything else fails
+# startup rather than being exposed as a read.
+_GET_METHOD = re.compile(r"^[Gg][Ee][Tt](?:$|[A-Z0-9_])")
+
+
+@dataclass
+class _Rpc:
+    path: str
+    request_cls: Any
+    response_cls: Any
+    request_type: str
+    response_type: str
+
+
+class GrpcAdapter(BaseAdapter):
+    adapter_type = "grpc"
+
+    def __init__(self, adapter_id: str, settings: GrpcAdapterSettings):
+        super().__init__(adapter_id, settings.model_dump())
+        self.settings = settings
+        self._pool: Any = None
+        self._channel: Any = None
+        # tool name -> resolved RPC; only exposed tools are in here.
+        self._tool_index: dict[str, _Rpc] = {}
+
+    def _tool_name(self, method: str) -> str:
+        return f"{self.adapter_id}_{method}"
+
+    def _require_grpc_extra(self) -> None:
+        try:
+            import google.protobuf  # noqa: F401
+            import grpc  # noqa: F401
+        except ImportError:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': the gRPC adapter needs the grpc extra. "
+                f'Install it with: pip install "legacy2mcp[grpc]"'
+            ) from None
+
+    # --- discovery --------------------------------------------------------
+
+    def _load_descriptor_set(self) -> Any:
+        from google.protobuf import descriptor_pb2, descriptor_pool
+        from google.protobuf.message import DecodeError
+
+        path = Path(self.settings.descriptor_set)
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': descriptor_set '{path}' could not be read."
+            ) from None
+        try:
+            descriptor_set = descriptor_pb2.FileDescriptorSet.FromString(data)
+        except DecodeError:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': descriptor_set '{path}' is not a FileDescriptorSet."
+            ) from None
+
+        pool = descriptor_pool.DescriptorPool()
+        for file_proto in descriptor_set.file:
+            try:
+                pool.Add(file_proto)
+            except (TypeError, ValueError):
+                raise AdapterError(
+                    f"Adapter '{self.adapter_id}': descriptor_set '{path}' could not be loaded "
+                    f"(file '{file_proto.name}'). Rebuild it with protoc --include_imports."
+                ) from None
+        return pool
+
+    def _resolve(self, pool: Any, op: GrpcOperationSettings) -> Any:
+        label = f"{op.service}/{op.method}"
+        try:
+            method = pool.FindServiceByName(op.service).methods_by_name[op.method]
+        except KeyError:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': {label} is not in descriptor_set."
+            ) from None
+        if method.client_streaming or method.server_streaming:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': {label} is a streaming RPC; only unary RPCs "
+                f"can be exposed."
+            )
+        if not _GET_METHOD.match(op.method):
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': {label} is not a Get method; only Get methods "
+                f"can be exposed yet."
+            )
+        return method
+
+    def discover_tools(self) -> list[ToolDefinition]:
+        self._require_grpc_extra()
+        from google.protobuf import message_factory
+
+        pool = self._load_descriptor_set()
+        tools: list[ToolDefinition] = []
+        index: dict[str, _Rpc] = {}
+        for op in self.settings.operations:
+            method = self._resolve(pool, op)
+            try:
+                schema = request_schema(method.input_type)
+            except ProtobufSchemaError as exc:
+                raise AdapterError(
+                    f"Adapter '{self.adapter_id}': {op.service}/{op.method}: {exc}"
+                ) from None
+            tool_name = self._tool_name(op.method)
+            index[tool_name] = _Rpc(
+                path=f"/{op.service}/{op.method}",
+                request_cls=message_factory.GetMessageClass(method.input_type),
+                response_cls=message_factory.GetMessageClass(method.output_type),
+                request_type=method.input_type.full_name,
+                response_type=method.output_type.full_name,
+            )
+            tools.append(
+                ToolDefinition(
+                    name=tool_name,
+                    description=f"gRPC {op.service}/{op.method} (adapter: {self.adapter_id}).",
+                    input_schema=copy.deepcopy(schema),
+                    metadata={
+                        "adapter_type": "grpc",
+                        "adapter_id": self.adapter_id,
+                        "grpc_service": op.service,
+                        "grpc_method": op.method,
+                        "write": False,
+                        "side_effect": "read",
+                    },
+                )
+            )
+        self._pool = pool
+        self._tool_index = index
+        return tools
+
+    # --- invocation -------------------------------------------------------
+
+    def _channel_for_calls(self) -> Any:
+        if self._channel is None:
+            import grpc
+
+            if self.settings.insecure:
+                self._channel = grpc.insecure_channel(self.settings.target)
+            else:
+                self._channel = grpc.secure_channel(
+                    self.settings.target, grpc.ssl_channel_credentials()
+                )
+        return self._channel
+
+    async def invoke(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        rpc = self._tool_index.get(tool_name)
+        if rpc is None:
+            raise AdapterError(f"Unknown tool '{tool_name}' for adapter '{self.adapter_id}'.")
+
+        self._require_grpc_extra()
+        import grpc
+        from google.protobuf import json_format
+
+        # Encoding and decoding happen here, not in serializer callbacks
+        # handed to grpc: grpc logs a callback's exception with its text,
+        # which for a malformed response is backend-controlled. The channel
+        # only ever carries bytes.
+        try:
+            request = json_format.ParseDict(
+                arguments, rpc.request_cls(), descriptor_pool=self._pool
+            )
+            request_bytes = request.SerializeToString()
+        except Exception:
+            raise AdapterError(
+                f"{tool_name}: arguments could not be encoded as {rpc.request_type}."
+            ) from None
+
+        try:
+            call = self._channel_for_calls().unary_unary(rpc.path)
+        except Exception:
+            raise AdapterError(
+                f"{tool_name}: the gRPC channel to {self.settings.target} could not be set up."
+            ) from None
+
+        try:
+            response_bytes = await asyncio.to_thread(
+                call, request_bytes, timeout=self.settings.timeout_seconds
+            )
+        except grpc.RpcError as exc:
+            code = exc.code() if isinstance(exc, grpc.Call) else None
+            name = code.name if isinstance(code, grpc.StatusCode) else "UNKNOWN"
+            logger.info(
+                "gRPC call %s on adapter '%s' returned %s.", rpc.path, self.adapter_id, name
+            )
+            raise AdapterError(f"{tool_name}: backend returned {name}.") from None
+        except Exception:
+            raise AdapterError(f"{tool_name}: the call could not be made.") from None
+
+        try:
+            response = rpc.response_cls.FromString(response_bytes)
+            return json_format.MessageToDict(
+                response,
+                descriptor_pool=self._pool,
+                preserving_proto_field_name=False,
+                always_print_fields_with_no_presence=True,
+                use_integers_for_enums=False,
+            )
+        except Exception:
+            raise AdapterError(
+                f"{tool_name}: response could not be decoded as {rpc.response_type}."
+            ) from None
+
+    def close(self) -> None:
+        if self._channel is not None:
+            self._channel.close()
+            self._channel = None

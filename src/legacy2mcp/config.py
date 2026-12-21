@@ -1581,6 +1581,99 @@ class EdiAdapterSettings(BaseModel):
         return self
 
 
+# Matched with fullmatch, so a trailing newline can't slip past `$`.
+_GRPC_SERVICE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_GRPC_METHOD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_GRPC_TARGET = re.compile(r"(?P<host>\[[^\]]*\]|[^:\[\]]+):(?P<port>[0-9]{1,5})")
+_DNS_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_GRPC_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+def _valid_grpc_host(host: str) -> bool:
+    """A bracketed IPv6 address, an IPv4 address, or a DNS name."""
+    if host.startswith("["):
+        address = host[1:-1]
+        if "%" in address:  # IPv6Address accepts zone IDs (`%eth0`); a target doesn't
+            return False
+        try:
+            ipaddress.IPv6Address(address)
+        except ValueError:
+            return False
+        return True
+    labels = host.split(".")
+    if labels[-1].isdigit():  # all-numeric last label: only a real IPv4 address
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+        return True
+    return len(host) <= 253 and all(_DNS_LABEL.fullmatch(label) for label in labels)
+
+
+class GrpcOperationSettings(BaseModel):
+    """One explicitly allowlisted unary RPC."""
+
+    model_config = {"extra": "forbid"}
+
+    # Fully qualified protobuf service name, e.g. `banking.AccountService`.
+    service: str
+    method: str
+
+    @field_validator("service")
+    @classmethod
+    def _valid_service(cls, value: str) -> str:
+        if not _GRPC_SERVICE_NAME.fullmatch(value):
+            raise ValueError(
+                f"service {value!r} must be a dot-separated protobuf name such as "
+                f"'banking.AccountService'"
+            )
+        return value
+
+    @field_validator("method")
+    @classmethod
+    def _valid_method(cls, value: str) -> str:
+        if not _GRPC_METHOD_NAME.fullmatch(value):
+            raise ValueError(f"method {value!r} must be a protobuf identifier such as 'GetAccount'")
+        return value
+
+
+class GrpcAdapterSettings(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    # host:port, no URL scheme.
+    target: str
+    # A FileDescriptorSet built with `protoc --descriptor_set_out --include_imports`.
+    descriptor_set: str = Field(min_length=1)
+    # Plaintext needs this explicit opt-in; TLS is the default.
+    insecure: bool = False
+    timeout_seconds: float = Field(default=15.0, gt=0, le=300)
+    max_response_bytes: int = Field(default=4 * 1024 * 1024, ge=1, le=_GRPC_MAX_RESPONSE_BYTES)
+    allow_write_operations: bool = False
+    operations: list[GrpcOperationSettings] = Field(default_factory=list)
+
+    @field_validator("target")
+    @classmethod
+    def _valid_target(cls, value: str) -> str:
+        match = _GRPC_TARGET.fullmatch(value)
+        if (
+            not match
+            or not 1 <= int(match["port"]) <= 65535
+            or not _valid_grpc_host(match["host"])
+        ):
+            raise ValueError(
+                f"target {value!r} must be host:port with no URL scheme, e.g. "
+                f"'banking.example.com:443'"
+            )
+        return value
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _finite_timeout(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("timeout_seconds must be finite")
+        return value
+
+
 class AdapterAuthorizationConfig(BaseModel):
     """`adapters[].authorization`: glob patterns over this adapter's tool
     names, written without the `<adapter_id>_` prefix. They are applied to
@@ -1640,6 +1733,7 @@ class AdapterConfig(BaseModel):
         "edi",
         "mongodb",
         "mqtt",
+        "grpc",
     ]
     enabled: bool = True
     config: dict[str, Any] = Field(default_factory=dict)
@@ -1710,6 +1804,11 @@ class AdapterConfig(BaseModel):
         if self.type != "mqtt":
             raise ValueError(f"Adapter '{self.id}' is type '{self.type}', not 'mqtt'.")
         return MqttAdapterSettings.model_validate(self.config)
+
+    def grpc_settings(self) -> GrpcAdapterSettings:
+        if self.type != "grpc":
+            raise ValueError(f"Adapter '{self.id}' is type '{self.type}', not 'grpc'.")
+        return GrpcAdapterSettings.model_validate(self.config)
 
 
 class AuditConfig(BaseModel):

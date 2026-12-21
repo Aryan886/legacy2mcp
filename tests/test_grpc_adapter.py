@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError as PydanticValidationError
+
+from legacy2mcp.adapters.base import AdapterError
+from legacy2mcp.config import (
+    AdapterConfig,
+    AuditConfig,
+    GrpcAdapterSettings,
+    Legacy2McpConfig,
+    SecurityConfig,
+    ServerConfig,
+)
+
+# The grpc extra is optional: without it this module is skipped and the
+# rest of the suite still runs on the core install.
+pytest.importorskip("grpc")
+
+import grpc  # noqa: E402
+
+from legacy2mcp.adapters.grpc_adapter import GrpcAdapter  # noqa: E402
+from legacy2mcp.server import Legacy2McpApp  # noqa: E402
+from tests.grpc_test_service import SERVICE, AccountServer, write_descriptor_set  # noqa: E402
+
+
+def _config(
+    descriptor_set: Path, target: str = "127.0.0.1:50051", **overrides: Any
+) -> dict[str, Any]:
+    config = {
+        "target": target,
+        "insecure": True,
+        "descriptor_set": str(descriptor_set),
+        "timeout_seconds": 5,
+        "operations": [{"service": SERVICE, "method": "GetAccount"}],
+    }
+    config.update(overrides)
+    return config
+
+
+def _adapter(descriptor_set: Path, **overrides: Any) -> GrpcAdapter:
+    return GrpcAdapter(
+        "bank", GrpcAdapterSettings.model_validate(_config(descriptor_set, **overrides))
+    )
+
+
+@pytest.fixture
+def descriptor_set(tmp_path: Path) -> Path:
+    return write_descriptor_set(tmp_path / "bank.protoset")
+
+
+@pytest.fixture
+def server() -> Iterator[AccountServer]:
+    with AccountServer() as running:
+        yield running
+
+
+# --- settings -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), float("nan"), 0, -1, 301])
+def test_timeout_must_be_finite_and_bounded(descriptor_set, timeout):
+    with pytest.raises(PydanticValidationError, match="timeout_seconds"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, timeout_seconds=timeout))
+
+
+def test_timeout_upper_bound_is_inclusive(descriptor_set):
+    settings = GrpcAdapterSettings.model_validate(_config(descriptor_set, timeout_seconds=300))
+    assert settings.timeout_seconds == 300
+
+
+@pytest.mark.parametrize("size", [0, -1, 64 * 1024 * 1024 + 1])
+def test_max_response_bytes_is_bounded(descriptor_set, size):
+    with pytest.raises(PydanticValidationError, match="max_response_bytes"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, max_response_bytes=size))
+
+
+def test_defaults(descriptor_set):
+    raw = _config(descriptor_set)
+    del raw["insecure"], raw["timeout_seconds"]
+    settings = GrpcAdapterSettings.model_validate(raw)
+    assert settings.insecure is False
+    assert settings.timeout_seconds == 15
+    assert settings.max_response_bytes == 4 * 1024 * 1024
+    assert settings.allow_write_operations is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://bank.example.com:443",
+        "dns:///bank:443",
+        "bank.example.com",
+        "bank:0",
+        "bank:65536",
+        "",
+        # full-string match: no trailing newline or junk
+        "bank.example.com:443\n",
+        "bank.example.com:443/x",
+        " bank.example.com:443",
+        # IPv6 must be a real, bracketed address
+        "::1:50051",
+        "[::1:50051",
+        "[::g]:50051",
+        "[1:2:3:4:5:6:7:8:9]:50051",
+        "[fe80::1%eth0]:50051",
+        "[]:50051",
+        # IPv4 must be a real address
+        "999.1.1.1:443",
+        "1.2.3:443",
+        "1.2.3.4.5:443",
+        # DNS labels
+        "-bank.example.com:443",
+        "bank-.example.com:443",
+        "bank..example.com:443",
+        ".bank.example.com:443",
+        "bank.example.com.:443",
+        "bank_1.example.com:443",
+        "b" * 64 + ".example.com:443",
+        ".".join(["a" * 63] * 4) + ":443",  # 255 characters
+        "user@bank:443",
+    ],
+)
+def test_target_is_host_and_port_only(descriptor_set, target):
+    with pytest.raises(PydanticValidationError, match="target"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, target=target))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "bank.example.com:443",
+        "localhost:1",
+        "bank-1.example.com:65535",
+        "127.0.0.1:50051",
+        "[::1]:50051",
+        "[2001:db8::8a2e:370:7334]:443",
+        "[::ffff:192.0.2.1]:443",
+        "b" * 63 + ".example.com:443",
+        "1bank.example.com:443",
+    ],
+)
+def test_valid_targets(descriptor_set, target):
+    assert (
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, target=target)).target == target
+    )
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        {"service": "bank/AccountService", "method": "GetAccount"},
+        {"service": ".bank.AccountService", "method": "GetAccount"},
+        {"service": SERVICE, "method": "Get.Account"},
+        {"service": SERVICE, "method": "/GetAccount"},
+        {"service": SERVICE, "method": "GetAccount", "unknown": 1},
+        # full-string match: a trailing newline is not part of a name
+        {"service": SERVICE + "\n", "method": "GetAccount"},
+        {"service": SERVICE, "method": "GetAccount\n"},
+        {"service": "bank..AccountService", "method": "GetAccount"},
+        {"service": "bank.AccountService.", "method": "GetAccount"},
+        {"service": "bank.1Account", "method": "GetAccount"},
+        {"service": SERVICE, "method": "1GetAccount"},
+        {"service": SERVICE, "method": ""},
+        {"service": "", "method": "GetAccount"},
+    ],
+)
+def test_operation_names_are_validated(descriptor_set, operation):
+    with pytest.raises(PydanticValidationError):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=[operation]))
+
+
+def test_unknown_keys_are_rejected(descriptor_set):
+    with pytest.raises(PydanticValidationError, match="extra"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, retries=3))
+
+
+def test_adapter_config_accepts_grpc_type(descriptor_set):
+    adapter_config = AdapterConfig(id="bank", type="grpc", config=_config(descriptor_set))
+    assert adapter_config.grpc_settings().operations[0].method == "GetAccount"
+
+
+# --- tools ----------------------------------------------------------------
+
+
+def test_get_rpc_becomes_a_tool(descriptor_set):
+    adapter = _adapter(descriptor_set)
+    try:
+        [tool] = adapter.discover_tools()
+    finally:
+        adapter.close()
+    assert tool.name == "bank_GetAccount"
+    assert tool.input_schema == {
+        "type": "object",
+        "properties": {"accountId": {"type": "string"}, "includeClosed": {"type": "boolean"}},
+        "additionalProperties": False,
+    }
+    assert tool.metadata == {
+        "adapter_type": "grpc",
+        "adapter_id": "bank",
+        "grpc_service": SERVICE,
+        "grpc_method": "GetAccount",
+        "write": False,
+        "side_effect": "read",
+    }
+
+
+def test_empty_operations_expose_no_tools(descriptor_set):
+    assert _adapter(descriptor_set, operations=[]).discover_tools() == []
+
+
+@pytest.mark.parametrize("method", ["TransferFunds", "GetAccountStream"])
+def test_non_get_and_streaming_methods_fail_closed(descriptor_set, method):
+    adapter = _adapter(descriptor_set, operations=[{"service": SERVICE, "method": method}])
+    with pytest.raises(AdapterError, match=f"{SERVICE}/{method}"):
+        adapter.discover_tools()
+
+
+def test_missing_method_fails_startup(descriptor_set):
+    adapter = _adapter(descriptor_set, operations=[{"service": SERVICE, "method": "GetNothing"}])
+    with pytest.raises(AdapterError, match=f"{SERVICE}/GetNothing"):
+        adapter.discover_tools()
+
+
+def test_unreadable_descriptor_set_is_a_clear_error(tmp_path):
+    adapter = _adapter(tmp_path / "missing.protoset")
+    with pytest.raises(AdapterError, match="descriptor_set"):
+        adapter.discover_tools()
+
+
+# --- invocation -----------------------------------------------------------
+
+
+def test_invoke_returns_json(descriptor_set, server):
+    adapter = _adapter(descriptor_set, target=server.target)
+    try:
+        adapter.discover_tools()
+        result = asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert result == {
+        "accountId": "A-1",
+        "owner": "Ada",
+        "balanceCents": "9007199254740993",
+        "interestRate": 0.25,
+        "active": True,
+        "tag": "AAE=",
+    }
+    assert server.calls == 1
+    assert server.last_request.account_id == "A-1"
+
+
+def test_backend_status_is_reported_without_details(descriptor_set, server):
+    server.fail_with = grpc.StatusCode.NOT_FOUND
+    server.fail_details = "SECRET-DETAIL-123"
+    adapter = _adapter(descriptor_set, target=server.target)
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError) as info:
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert str(info.value) == "bank_GetAccount: backend returned NOT_FOUND."
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+
+
+def test_malformed_response_is_sanitized_and_not_logged(descriptor_set, server, caplog):
+    # A truncated length-delimited field: tag for field 2 (owner), length 100, 1 byte.
+    server.malformed_response = b"\x12\x64S"
+    adapter = _adapter(descriptor_set, target=server.target)
+    caplog.set_level(logging.DEBUG)
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError) as info:
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert str(info.value) == ("bank_GetAccount: response could not be decoded as bank.Account.")
+    assert info.value.__cause__ is None
+    assert info.value.__suppress_context__ is True
+    for record in caplog.records:
+        text = record.getMessage() + (str(record.exc_info[1]) if record.exc_info else "")
+        assert "Exception deserializing" not in text
+        assert "DecodeError" not in text and "parse" not in text.lower(), text
+        assert record.exc_info is None, record.name
+
+
+@pytest.mark.parametrize("module", ["grpc", "google.protobuf"])
+def test_missing_extra_gives_an_install_hint(descriptor_set, monkeypatch, module):
+    adapter = _adapter(descriptor_set)
+    adapter.discover_tools()
+    monkeypatch.setitem(sys.modules, module, None)  # makes `import <module>` fail
+    for attempt in (
+        adapter.discover_tools,
+        lambda: asyncio.run(adapter.invoke("bank_GetAccount", {})),
+    ):
+        with pytest.raises(AdapterError, match=r'pip install "legacy2mcp\[grpc\]"') as info:
+            attempt()
+        assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_channel_setup_failure_is_a_clean_error(descriptor_set, monkeypatch):
+    adapter = _adapter(descriptor_set)
+    adapter.discover_tools()
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("SECRET-DETAIL-123")
+
+    monkeypatch.setattr(grpc, "insecure_channel", broken)
+    with pytest.raises(AdapterError) as info:
+        asyncio.run(adapter.invoke("bank_GetAccount", {}))
+    assert str(info.value) == (
+        "bank_GetAccount: the gRPC channel to 127.0.0.1:50051 could not be set up."
+    )
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_unknown_tool_is_rejected(descriptor_set, server):
+    adapter = _adapter(descriptor_set, target=server.target)
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError, match="Unknown tool"):
+            asyncio.run(adapter.invoke("bank_TransferFunds", {}))
+    finally:
+        adapter.close()
+    assert server.calls == 0
+
+
+def test_close_releases_the_channel(descriptor_set, server):
+    adapter = _adapter(descriptor_set, target=server.target)
+    adapter.discover_tools()
+    asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    adapter.close()
+    assert adapter._channel is None
+    adapter.close()  # idempotent
+
+
+# --- end to end -----------------------------------------------------------
+
+
+def _app(tmp_path: Path, descriptor_set: Path, target: str) -> Legacy2McpApp:
+    config = Legacy2McpConfig(
+        server=ServerConfig(name="test"),
+        adapters=[
+            AdapterConfig(id="bank", type="grpc", config=_config(descriptor_set, target=target))
+        ],
+        security=SecurityConfig(audit=AuditConfig(enabled=True, path=str(tmp_path / "audit.log"))),
+    )
+    return Legacy2McpApp(config)
+
+
+def test_end_to_end_call_is_audit_logged(tmp_path, descriptor_set, server):
+    app = _app(tmp_path, descriptor_set, server.target)
+    try:
+        [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
+        assert json.loads(content.text)["accountId"] == "A-7"
+
+        server.fail_with = grpc.StatusCode.UNAVAILABLE
+        server.fail_details = "SECRET-DETAIL-123"
+        with pytest.raises(ValueError, match="backend returned UNAVAILABLE"):
+            asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-8"}))
+
+        # Rejected by the schema before the backend is called.
+        with pytest.raises(ValueError, match="schema validation"):
+            asyncio.run(app._dispatch("bank_GetAccount", {"account_id": "A-9"}))
+    finally:
+        app.close()
+
+    log = app.audit.path.read_text()
+    events = [json.loads(line)["event"] for line in log.splitlines()]
+    assert events == [
+        "tool_call_start",
+        "tool_call_success",
+        "tool_call_start",
+        "tool_call_error",
+        "tool_call_start",
+        "tool_call_error",
+    ]
+    assert "SECRET-DETAIL-123" not in log
+    assert server.calls == 2
+
+
+# --- optional dependency --------------------------------------------------
+
+
+def test_importing_the_adapter_does_not_import_grpc():
+    code = (
+        "import sys, legacy2mcp.server, legacy2mcp.adapters.grpc_adapter, "
+        "legacy2mcp.schema.protobuf_to_jsonschema; "
+        "loaded = [m for m in ('grpc', 'grpc_reflection', 'google.protobuf') if m in sys.modules]; "
+        "assert not loaded, loaded"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
