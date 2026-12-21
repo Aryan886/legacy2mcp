@@ -5,24 +5,32 @@ adapter's counterpart to graphql_to_jsonschema.py.
 Only the *request* type is converted: it's what the caller sends, so the
 schema is checked before anything reaches the backend. Responses are
 never inspected here; they're converted at call time by
-`json_format.MessageToDict`.
+`json_format.MessageToDict`, which handles well-known types itself.
 
 The schema describes the protobuf JSON mapping that `json_format.ParseDict`
 reads: property names are each field's `json_name` (lowerCamelCase unless
 the .proto overrides it), 64-bit integers are decimal strings (a JSON
-number loses precision past 2**53), and `bytes` are base64 strings. Every
-object is closed with `additionalProperties: false`.
+number loses precision past 2**53), `bytes` are base64 strings, enums are
+value names, repeated fields are arrays and maps are objects whose keys
+are checked with a typed `patternProperties`. Nested messages are inlined,
+and every object is closed with `additionalProperties: false`. A real
+oneof with two or more members allows at most one of them; proto3
+`optional` fields (wrapped in a synthetic oneof) are plain optional
+properties.
 
-Like the GraphQL mapper there is no permissive fallback: a field this
-module can't map yet (repeated, enum, nested message, map, oneof) is an
-error, never a free-form `object`.
+Like the GraphQL mapper there is no permissive fallback: a shape this
+module can't map -- a recursive message, a group, a well-known type with
+a special JSON mapping (Timestamp, Any, Struct, the wrappers, ...) -- is a `ProtobufSchemaError`, never a
+free-form `object`.
 
-`google.protobuf` is imported lazily, inside the function, so importing
+`google.protobuf` is imported lazily, inside the functions, so importing
 this module doesn't need the grpc extra.
 """
 
 from __future__ import annotations
 
+import copy
+import itertools
 from typing import Any
 
 _INT32 = {"type": "integer", "minimum": -(2**31), "maximum": 2**31 - 1}
@@ -42,6 +50,44 @@ _BYTES = {
     "type": "string",
     "pattern": f"^(?:{_B64}{{4}})*(?:{_B64}{{2}}(?:==)?|{_B64}{{3}}=?)?{_END}",
 }
+
+# Map keys are JSON object keys, so always strings; these say which strings
+# a key type allows. String keys may be anything, newlines included (`.`
+# would not match one). Integer keys must be canonical decimals: ParseDict
+# reads "1" and "01" (or "0" and "-0") as the same key and silently merges
+# their entries, so only one spelling of each number is allowed. Integer
+# key ranges are left to ParseDict.
+_STRING_KEY = "^[\\s\\S]*$"
+_SIGNED_KEY = f"^(?:0|-?[1-9][0-9]*){_END}"
+_UNSIGNED_KEY = f"^(?:0|[1-9][0-9]*){_END}"
+_BOOL_KEY = f"^(true|false){_END}"
+
+# Well-known types with a special JSON mapping this converter doesn't
+# describe. Other types in the google.protobuf packages (Empty,
+# compiler.Version, ...) are ordinary messages and go through the normal
+# rules.
+_UNSUPPORTED_WELL_KNOWN = frozenset(
+    f"google.protobuf.{name}"
+    for name in (
+        "Any",
+        "Struct",
+        "Value",
+        "ListValue",
+        "NullValue",
+        "Timestamp",
+        "Duration",
+        "FieldMask",
+        "DoubleValue",
+        "FloatValue",
+        "Int64Value",
+        "UInt64Value",
+        "Int32Value",
+        "UInt32Value",
+        "BoolValue",
+        "StringValue",
+        "BytesValue",
+    )
+)
 
 
 class ProtobufSchemaError(ValueError):
@@ -70,41 +116,166 @@ def _scalar_schemas() -> dict[int, dict[str, Any]]:
     }
 
 
-def _unsupported(field: Any) -> str | None:
+def _map_key_patterns() -> dict[int, str]:
     from google.protobuf.descriptor import FieldDescriptor as F
 
-    if field.is_repeated:
-        return "repeated"
-    if field.containing_oneof is not None:
-        return "oneof"
-    if field.type == F.TYPE_ENUM:
-        return "enum"
-    if field.type in (F.TYPE_MESSAGE, F.TYPE_GROUP):
-        return "message"
-    return None
+    return {
+        F.TYPE_STRING: _STRING_KEY,
+        F.TYPE_BOOL: _BOOL_KEY,
+        F.TYPE_INT32: _SIGNED_KEY,
+        F.TYPE_SINT32: _SIGNED_KEY,
+        F.TYPE_SFIXED32: _SIGNED_KEY,
+        F.TYPE_INT64: _SIGNED_KEY,
+        F.TYPE_SINT64: _SIGNED_KEY,
+        F.TYPE_SFIXED64: _SIGNED_KEY,
+        F.TYPE_UINT32: _UNSIGNED_KEY,
+        F.TYPE_FIXED32: _UNSIGNED_KEY,
+        F.TYPE_UINT64: _UNSIGNED_KEY,
+        F.TYPE_FIXED64: _UNSIGNED_KEY,
+    }
+
+
+def _refuse_well_known(full_name: str, where: str) -> None:
+    if full_name in _UNSUPPORTED_WELL_KNOWN:
+        raise ProtobufSchemaError(
+            f"{where}: {full_name} is a well-known type that is not supported in a gRPC request."
+        )
+
+
+class _Converter:
+    def __init__(self) -> None:
+        self._scalars = _scalar_schemas()
+        self._key_patterns = _map_key_patterns()
+        # Finished schemas and the messages being built, both keyed by the
+        # message's full name (never the descriptor object).
+        self._built: dict[str, dict[str, Any]] = {}
+        self._building: list[str] = []
+        # Parsed FileDescriptorProto per file name, for _synthetic_oneofs.
+        self._files: dict[str, Any] = {}
+
+    def _synthetic_oneofs(self, message: Any) -> set[int]:
+        """Indexes of the oneofs that only wrap a proto3 `optional` field.
+
+        The installed protobuf has no `is_synthetic` flag on
+        `OneofDescriptor`, so this reads `proto3_optional` from the field
+        protos rather than guessing from the oneof's name. They come from
+        the file's `serialized_pb`: `Descriptor.CopyToProto` fails under the
+        pure-Python runtime for descriptors added to a pool at run time."""
+        from google.protobuf import descriptor_pb2
+
+        file = message.file
+        file_proto = self._files.get(file.name)
+        if file_proto is None:
+            file_proto = descriptor_pb2.FileDescriptorProto.FromString(file.serialized_pb)
+            self._files[file.name] = file_proto
+
+        # Walk from the package down through nested types to this message.
+        prefix = f"{file_proto.package}." if file_proto.package else ""
+        path = message.full_name[len(prefix) :].split(".")
+        candidates = file_proto.message_type
+        proto = None
+        for name in path:
+            proto = next((m for m in candidates if m.name == name), None)
+            if proto is None:
+                raise ProtobufSchemaError(
+                    f"{message.full_name}: its descriptor could not be found in {file.name}."
+                )
+            candidates = proto.nested_type
+        return {field.oneof_index for field in proto.field if field.proto3_optional}
+
+    def message(self, message: Any) -> dict[str, Any]:
+        name = message.full_name
+        if name in self._built:
+            return copy.deepcopy(self._built[name])
+        if name in self._building:
+            cycle = " -> ".join([*self._building[self._building.index(name) :], name])
+            raise ProtobufSchemaError(
+                f"{name} is recursive ({cycle}); recursive messages are not supported "
+                f"in a gRPC request."
+            )
+        self._building.append(name)
+        try:
+            schema = self._object(message)
+        finally:
+            self._building.pop()
+        self._built[name] = schema
+        return copy.deepcopy(schema)
+
+    def _object(self, message: Any) -> dict[str, Any]:
+        properties: dict[str, Any] = {}
+        required: list[str] = []
+        for field in message.fields:
+            properties[field.json_name] = self._field(field, f"{message.full_name}.{field.name}")
+            if field.is_required:
+                required.append(field.json_name)
+
+        synthetic = self._synthetic_oneofs(message)
+        exclusions = []
+        for oneof in message.oneofs:
+            members = [field.json_name for field in oneof.fields]
+            # A single-member oneof needs no constraint, and an empty anyOf
+            # would be invalid JSON Schema.
+            if oneof.index in synthetic or len(members) < 2:
+                continue
+            pairs = [{"required": list(pair)} for pair in itertools.combinations(members, 2)]
+            exclusions.append({"not": {"anyOf": pairs}})
+
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": False,
+        }
+        if required:
+            schema["required"] = required
+        if exclusions:
+            schema["allOf"] = exclusions
+        return schema
+
+    def _field(self, field: Any, where: str) -> dict[str, Any]:
+        from google.protobuf.descriptor import FieldDescriptor as F
+
+        if field.type == F.TYPE_GROUP:
+            raise ProtobufSchemaError(f"{where}: group fields are not supported in a gRPC request.")
+        if (
+            field.type == F.TYPE_MESSAGE
+            and field.is_repeated
+            and field.message_type.GetOptions().map_entry
+        ):
+            return self._map(field, where)
+        value = self._value(field, where)
+        if field.is_repeated:
+            return {"type": "array", "items": value}
+        return value
+
+    def _value(self, field: Any, where: str) -> dict[str, Any]:
+        """The schema of one value of `field`: a scalar, an enum or a message."""
+        from google.protobuf.descriptor import FieldDescriptor as F
+
+        if field.type == F.TYPE_ENUM:
+            _refuse_well_known(field.enum_type.full_name, where)
+            return {"type": "string", "enum": [value.name for value in field.enum_type.values]}
+        if field.type == F.TYPE_MESSAGE:
+            _refuse_well_known(field.message_type.full_name, where)
+            return self.message(field.message_type)
+        if field.type in self._scalars:
+            return dict(self._scalars[field.type])
+        raise ProtobufSchemaError(f"{where}: this field type is not supported in a gRPC request.")
+
+    def _map(self, field: Any, where: str) -> dict[str, Any]:
+        entry = field.message_type
+        key = entry.fields_by_name["key"]
+        pattern = self._key_patterns.get(key.type)
+        if pattern is None:
+            raise ProtobufSchemaError(f"{where}: this map key type is not supported.")
+        value = self._value(entry.fields_by_name["value"], f"{where} (map value)")
+        return {
+            "type": "object",
+            "patternProperties": {pattern: value},
+            "additionalProperties": False,
+        }
 
 
 def request_schema(message: Any) -> dict[str, Any]:
     """JSON Schema for a request message `Descriptor`."""
-    scalars = _scalar_schemas()
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    for field in message.fields:
-        kind = _unsupported(field)
-        if kind is not None or field.type not in scalars:
-            raise ProtobufSchemaError(
-                f"{message.full_name}.{field.name}: {kind or 'this'} fields are not supported "
-                f"in a gRPC request yet."
-            )
-        properties[field.json_name] = dict(scalars[field.type])
-        if field.is_required:
-            required.append(field.json_name)
-
-    schema: dict[str, Any] = {
-        "type": "object",
-        "properties": properties,
-        "additionalProperties": False,
-    }
-    if required:
-        schema["required"] = required
-    return schema
+    _refuse_well_known(message.full_name, "request type")
+    return _Converter().message(message)

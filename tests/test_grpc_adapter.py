@@ -35,6 +35,7 @@ from tests.grpc_test_service import (  # noqa: E402
     LEGACY_SERVICE,
     SERVICE,
     AccountServer,
+    well_known_files,
     write_descriptor_set,
 )
 
@@ -555,6 +556,245 @@ def test_close_releases_the_channel(descriptor_set, server):
     adapter.close()
     assert adapter._channel is None
     adapter.close()  # idempotent
+
+
+# --- request shapes ---------------------------------------------------------
+
+_INT64 = {"type": "string", "pattern": "^-?[0-9]{1,19}$(?!\\n)"}
+_MONEY = {
+    "type": "object",
+    "properties": {"currency": {"type": "string"}, "units": _INT64},
+    "additionalProperties": False,
+}
+_KIND = {"type": "string", "enum": ["ACCOUNT_KIND_UNSPECIFIED", "CHECKING", "SAVINGS"]}
+
+# What `inspect` prints for bank_SearchAccounts.
+SEARCH_ACCOUNTS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "owner": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "kind": _KIND,
+        "kinds": {"type": "array", "items": _KIND},
+        "minBalance": _MONEY,
+        "limits": {"type": "array", "items": _MONEY},
+        "balancesByCurrency": {
+            "type": "object",
+            "patternProperties": {"^[\\s\\S]*$": _INT64},
+            "additionalProperties": False,
+        },
+        "moneyByBranch": {
+            "type": "object",
+            "patternProperties": {"^(?:0|-?[1-9][0-9]*)$(?!\\n)": _MONEY},
+            "additionalProperties": False,
+        },
+        "cursor": {"type": "string", "pattern": "^[0-9]{1,20}$(?!\\n)"},
+        "accountId": {"type": "string"},
+        "iban": {"type": "string"},
+        "pageSize": {"type": "integer", "minimum": -(2**31), "maximum": 2**31 - 1},
+        "branch": {"type": "string"},
+    },
+    "additionalProperties": False,
+    "allOf": [{"not": {"anyOf": [{"required": ["accountId", "iban"]}]}}],
+}
+
+# Every field set to a non-default value, so the echoed response (which
+# prints fields without presence even when they're defaults) comes back
+# exactly as sent.
+SEARCH_QUERY = {
+    "owner": "Ada",
+    "tags": ["vip", "eu"],
+    "kind": "SAVINGS",
+    "kinds": ["CHECKING", "SAVINGS"],
+    "minBalance": {"currency": "EUR", "units": "9007199254740993"},
+    "limits": [{"currency": "USD", "units": "-5"}],
+    "balancesByCurrency": {"EUR": "-9223372036854775808"},
+    "moneyByBranch": {"7": {"currency": "GBP", "units": "1"}},
+    "cursor": "18446744073709551615",
+    "iban": "DE00123",
+    "pageSize": 25,
+    "branch": "B-1",
+}
+
+
+def _shape_ops() -> list[dict[str, Any]]:
+    return [_op("SearchAccounts"), _op("GetServerTime")]
+
+
+def test_request_shapes_become_exact_tool_schemas(descriptor_set):
+    adapter = _adapter(descriptor_set, operations=_shape_ops())
+    try:
+        tools = {tool.name: tool for tool in adapter.discover_tools()}
+    finally:
+        adapter.close()
+    assert tools["bank_SearchAccounts"].input_schema == SEARCH_ACCOUNTS_SCHEMA
+    assert tools["bank_GetServerTime"].input_schema == {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"minBalance": {"currency": "EUR", "extra": 1}},
+        {"limits": [{"currency": "EUR", "units": 5}]},
+        {"moneyByBranch": {"seven": {"currency": "EUR"}}},
+        {"accountId": "A-1", "iban": "DE00"},
+        {"kind": "GOLD"},
+        {"branchCode": "B-1"},
+        {"page_size": 1},
+    ],
+)
+def test_bad_shapes_are_rejected_before_the_backend(tmp_path, descriptor_set, server, arguments):
+    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
+    try:
+        with pytest.raises(ValueError, match="schema validation"):
+            asyncio.run(app._dispatch("bank_SearchAccounts", arguments))
+    finally:
+        app.close()
+    assert server.calls == 0
+
+
+# Two spellings ParseDict reads as the same int32 key: it would silently
+# merge the two message values into one backend entry.
+@pytest.mark.parametrize(
+    "keys",
+    [("1", "01"), ("0", "-0"), ("7", "007"), ("-3", "-03"), ("0", "00")],
+)
+def test_colliding_map_keys_are_rejected_before_the_backend(tmp_path, descriptor_set, server, keys):
+    first, second = keys
+    arguments = {
+        "moneyByBranch": {
+            first: {"currency": "EUR"},
+            second: {"units": "5"},
+        }
+    }
+    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
+    try:
+        with pytest.raises(ValueError, match="schema validation"):
+            asyncio.run(app._dispatch("bank_SearchAccounts", arguments))
+        # The canonical spelling alone still goes through.
+        asyncio.run(app._dispatch("bank_SearchAccounts", {"moneyByBranch": {first: {}}}))
+    finally:
+        app.close()
+    assert server.calls == 1
+    assert list(server.last_request.money_by_branch) == [int(first)]
+
+
+def test_request_shapes_round_trip(descriptor_set, server):
+    from google.protobuf import descriptor_pool
+
+    adapter = _adapter(descriptor_set, target=server.target, operations=_shape_ops())
+    try:
+        adapter.discover_tools()
+        result = asyncio.run(adapter.invoke("bank_SearchAccounts", SEARCH_QUERY))
+    finally:
+        adapter.close()
+    assert result == SEARCH_QUERY
+
+    request = server.last_request
+    assert request.branch_code == "B-1"  # custom json_name
+    assert request.money_by_branch[7].currency == "GBP"
+    assert request.min_balance.units == 9007199254740993
+    assert request.cursor == 2**64 - 1
+    assert request.WhichOneof("lookup") == "iban"
+    assert request.HasField("page_size")
+    # The request types exist only in the adapter's own pool.
+    with pytest.raises(KeyError):
+        descriptor_pool.Default().FindMessageTypeByName("bank.AccountQuery")
+
+
+def test_unset_optional_and_oneof_fields_stay_unset(descriptor_set, server):
+    adapter = _adapter(descriptor_set, target=server.target, operations=_shape_ops())
+    try:
+        adapter.discover_tools()
+        result = asyncio.run(adapter.invoke("bank_SearchAccounts", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert result["accountId"] == "A-1"
+    assert "iban" not in result and "pageSize" not in result and "minBalance" not in result
+    assert result["kind"] == "ACCOUNT_KIND_UNSPECIFIED"
+    assert result["cursor"] == "0"
+    assert not server.last_request.HasField("page_size")
+
+
+def test_empty_request_and_timestamp_response(tmp_path, descriptor_set, server):
+    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
+    try:
+        [content] = asyncio.run(app._dispatch("bank_GetServerTime", {}))
+    finally:
+        app.close()
+    assert json.loads(content.text) == {"now": "2026-01-01T00:00:00Z"}
+    assert server.calls_by_method == {"GetServerTime": 1}
+
+
+def test_out_of_range_map_key_is_a_controlled_error(descriptor_set, server, caplog):
+    caplog.set_level(logging.DEBUG)
+    adapter = _adapter(descriptor_set, target=server.target, operations=_shape_ops())
+    try:
+        adapter.discover_tools()
+        # Matches the key pattern; only ParseDict knows int32 stops at 2**31 - 1.
+        with pytest.raises(AdapterError) as info:
+            asyncio.run(
+                adapter.invoke("bank_SearchAccounts", {"moneyByBranch": {"99999999999": {}}})
+            )
+    finally:
+        adapter.close()
+    assert str(info.value) == (
+        "bank_SearchAccounts: arguments could not be encoded as bank.AccountQuery."
+    )
+    assert info.value.__cause__ is None
+    assert "99999999999" not in caplog.text
+    assert server.calls == 0
+
+
+@pytest.mark.parametrize(
+    "tool, arguments", [("bank_SearchAccounts", {}), ("bank_GetServerTime", {})]
+)
+def test_failure_switches_apply_to_the_shape_rpcs(descriptor_set, server, tool, arguments):
+    adapter = _adapter(descriptor_set, target=server.target, operations=_shape_ops())
+    try:
+        adapter.discover_tools()
+        server.fail_with = grpc.StatusCode.INTERNAL
+        with pytest.raises(AdapterError, match="backend returned INTERNAL"):
+            asyncio.run(adapter.invoke(tool, arguments))
+        server.fail_with = None
+        server.malformed_response = b"\xff"
+        with pytest.raises(AdapterError, match="response could not be decoded"):
+            asyncio.run(adapter.invoke(tool, arguments))
+    finally:
+        adapter.close()
+    assert server.calls == 2
+
+
+def _clock_descriptor_set(tmp_path: Path) -> Path:
+    """A service whose request type is a google.protobuf.Timestamp."""
+    from google.protobuf import descriptor_pb2
+
+    clock = descriptor_pb2.FileDescriptorProto(name="clock.proto", package="clock", syntax="proto3")
+    clock.dependency.extend(["google/protobuf/empty.proto", "google/protobuf/timestamp.proto"])
+    clock.service.add(name="Clock").method.add(
+        name="GetAt", input_type=".google.protobuf.Timestamp", output_type=".google.protobuf.Empty"
+    )
+    descriptor_set = descriptor_pb2.FileDescriptorSet()
+    descriptor_set.file.extend([*well_known_files(), clock])
+    path = tmp_path / "clock.protoset"
+    path.write_bytes(descriptor_set.SerializeToString())
+    return path
+
+
+def test_unsupported_request_type_fails_startup(tmp_path):
+    adapter = _adapter(
+        _clock_descriptor_set(tmp_path), operations=[{"service": "clock.Clock", "method": "GetAt"}]
+    )
+    with pytest.raises(AdapterError) as info:
+        adapter.discover_tools()
+    assert str(info.value) == (
+        "Adapter 'bank': clock.Clock/GetAt: request type: google.protobuf.Timestamp is a "
+        "well-known type that is not supported in a gRPC request."
+    )
 
 
 # --- end to end -----------------------------------------------------------
