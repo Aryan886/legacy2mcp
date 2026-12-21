@@ -76,6 +76,7 @@ analyze = [
     "tree-sitter-elixir>=0.3,<1",
     "tree-sitter-scala>=0.23,<1",
     "tree-sitter-ruby>=0.23,<1",
+    "tree-sitter-perl>=2.1,<3",
 ]
 # DB adapter drivers -- install only the one(s) you need. Core install has
 # no DB driver dependency; the adapter imports these lazily per dialect.
