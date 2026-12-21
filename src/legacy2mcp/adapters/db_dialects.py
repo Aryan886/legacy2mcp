@@ -22,7 +22,7 @@ query construction never depends on which dialect is in play -- only
 Calling an allowlisted stored procedure is the one exception: the call
 syntax and the handling of OUT/INOUT parameters differ too much across
 drivers to share one statement shape, so each dialect builds its own
-call in `call_procedure()`. Postgres and SQL Server implement it so far.
+call in `call_procedure()`. Postgres, SQL Server and Oracle implement it so far.
 """
 
 from __future__ import annotations
@@ -166,6 +166,9 @@ class ProcedureInfo:
     # A function that returns one value rather than a table (SQL Server's
     # scalar functions); it's selected as a single column named after it.
     scalar: bool = False
+    # The catalog type of that single value. Only Oracle sets it: a
+    # function's return value is read back through a typed bind variable.
+    return_type: str = ""
 
 
 class ProcedureLookupError(Exception):
@@ -256,7 +259,7 @@ class DbDialect(ABC):
         """Catalog entry for exactly one allowlisted procedure or function,
         with each parameter's mode and whether it has a default. Raises
         ProcedureLookupError when there's no single, fully named match.
-        Not abstract: only Postgres and SQL Server implement stored-procedure
+        Not abstract: only Postgres, SQL Server and Oracle implement stored-procedure
         calling so far, and config validation stops a `procedures:` list on
         any other dialect before this is reached."""
         raise NotImplementedError(f"Stored-procedure calling is not implemented for the '{self.name}' dialect yet.")
@@ -1328,12 +1331,201 @@ class OracleDialect(DbDialect):
         rows = cur.fetchall()
         return self._group_procedure_rows(rows, kind_of=lambda t: "function" if t == "FUNCTION" else "procedure")
 
+    def describe_procedure(self, conn: Any, name: str, db_schema: str | None) -> ProcedureInfo:
+        # A standalone procedure or function: ALL_OBJECTS says which one it
+        # is, ALL_ARGUMENTS lists its parameters (DATA_LEVEL 0 leaves out the
+        # fields of a record or collection argument). A function's return
+        # value is the unnamed row at POSITION 0; a routine with no
+        # parameters has one row whose name and type are both NULL. Names
+        # are upper-cased the way Oracle resolves an unquoted identifier, and
+        # with no schema configured the lookup uses the session's current
+        # schema, which is where an unqualified call resolves too.
+        sql = (
+            "SELECT o.owner, o.object_type, a.position, a.argument_name, a.data_type, a.in_out, a.defaulted "
+            "FROM all_objects o "
+            "LEFT JOIN all_arguments a ON a.owner = o.owner AND a.object_name = o.object_name "
+            "  AND a.package_name IS NULL AND a.data_level = 0 "
+            "WHERE o.owner = NVL(:owner, SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AND o.object_name = :name "
+            "  AND o.object_type IN ('PROCEDURE', 'FUNCTION') "
+            "ORDER BY a.position"
+        )
+        cur = conn.cursor()
+        cur.execute(sql, {"owner": db_schema.upper() if db_schema else None, "name": name.upper()})
+        rows = cur.fetchall()
+        if not rows:
+            where = f"{db_schema.upper()}." if db_schema else ""
+            raise ProcedureLookupError(
+                f"'{where}{name.upper()}' was not found in the live catalog as a standalone procedure or "
+                f"function (packaged routines can't be called yet)."
+            )
+
+        owner, object_type = rows[0][0], rows[0][1]
+        qualified = f"{owner}.{name.upper()}"
+        proc = ProcedureInfo(name=name, kind="function" if object_type == "FUNCTION" else "procedure", params=[])
+        for _, _, position, arg_name, data_type, in_out, defaulted in rows:
+            if position is None or (arg_name is None and data_type is None):
+                continue  # a routine with no parameters at all
+            type_name = (data_type or "").upper()
+            if type_name in _ORACLE_UNSUPPORTED_TYPES:
+                what = "returns" if arg_name is None else f"has a parameter {arg_name} of type"
+                raise ProcedureLookupError(
+                    f"'{qualified}' {what} {type_name}; only routines whose parameters and return value "
+                    f"are single values can be called."
+                )
+            if arg_name is None:
+                if position == 0 and proc.kind == "function":
+                    # The return value comes back as one column named after the function.
+                    proc.scalar = True
+                    proc.return_type = type_name
+                    continue
+                raise ProcedureLookupError(
+                    f"'{qualified}' has an unnamed parameter at position {position}; "
+                    f"only routines whose parameters all have names can be called."
+                )
+            if not _ORACLE_PARAM_NAME.fullmatch(arg_name):
+                raise ProcedureLookupError(
+                    f"'{qualified}' has a parameter named {arg_name!r}; only parameters with plain "
+                    f"unquoted names (letters, digits and _) can be called."
+                )
+            mode = (in_out or "IN").upper()
+            proc.params.append(
+                ProcedureParamInfo(
+                    # Exposed in lower case, the way an unquoted name is usually
+                    # written; the call names it in upper case again.
+                    name=arg_name.lower(),
+                    sql_type=type_name,
+                    mode="INOUT" if mode == "IN/OUT" else mode,
+                    has_default=defaulted == "Y",
+                )
+            )
+        return proc
+
+    def call_procedure(
+        self,
+        conn: Any,
+        proc: ProcedureInfo,
+        db_schema: str | None,
+        arguments: dict[str, Any],
+        read_only: bool,
+    ) -> list[dict[str, Any]]:
+        # An anonymous PL/SQL block with named notation, so leaving out a
+        # defaulted IN parameter is safe and the order can't be mixed up:
+        #
+        #   BEGIN "SCOTT"."APPLY_DISCOUNT"(ORDER_ID => :b0, NOTE => :b1); END;
+        #   BEGIN :ret := "SCOTT"."ORDER_TOTAL"(ORDER_ID => :b0); END;
+        #
+        # Bind names are generated, the routine name is quoted, and parameter
+        # names were checked against _ORACLE_PARAM_NAME by describe_procedure().
+        # OUT and IN OUT parameters are bound to typed variables and read back
+        # after the call. A `read_only` call runs in a read-only transaction,
+        # so Oracle refuses any DML the routine attempts, and it's rolled back.
+        target = self.qualify(proc.name, db_schema)
+        cur = conn.cursor()
+        binds: dict[str, Any] = {}
+        call_args: list[str] = []
+        out_vars: dict[str, Any] = {}
+        for param in proc.params:
+            key = f"b{len(binds)}"
+            if param.returns_value:
+                var = _oracle_var(cur, param.sql_type)
+                if param.name in arguments:
+                    var.setvalue(0, arguments[param.name])
+                binds[key] = var
+                out_vars[param.name] = var
+            elif param.name in arguments:
+                binds[key] = arguments[param.name]
+            else:
+                continue
+            call_args.append(f"{param.name.upper()} => :{key}")
+
+        call = f"{target}({', '.join(call_args)})" if call_args else target
+        ret_var = None
+        if proc.kind == "function":
+            ret_var = binds["ret"] = _oracle_var(cur, proc.return_type)
+            block = f"BEGIN :ret := {call}; END;"
+        else:
+            block = f"BEGIN {call}; END;"
+
+        try:
+            if read_only:
+                cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute(block, binds)
+            row = {name: _oracle_value(var.getvalue()) for name, var in out_vars.items()}
+            if read_only:
+                conn.rollback()
+            else:
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        if ret_var is not None:
+            return [{proc.name: _oracle_value(ret_var.getvalue()), **row}]
+        return [row] if row else []
+
     def execute_named(self, conn: Any, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         cur = conn.cursor()
         cur.execute(sql, params)
         rows = self._rows_from_cursor(cur)
         conn.commit()
         return rows
+
+
+# An Oracle parameter name as the catalog stores an unquoted one. It goes
+# into the call text unquoted (named notation), so nothing but letters,
+# digits and _ is let through.
+_ORACLE_PARAM_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+
+# Argument types that aren't a single value: records, collections, objects
+# and cursors can't be passed from (or returned to) a JSON tool call.
+_ORACLE_UNSUPPORTED_TYPES = frozenset(
+    {
+        "REF CURSOR",
+        "PL/SQL RECORD",
+        "PL/SQL TABLE",
+        "PL/SQL INDEX TABLE",
+        "TABLE",
+        "VARRAY",
+        "OBJECT",
+        "REF",
+        "OPAQUE/XMLTYPE",
+        "UNDEFINED",
+    }
+)
+
+
+def _oracle_var(cursor: Any, sql_type: str) -> Any:
+    """A bind variable for an OUT or IN OUT parameter, or a function's
+    return value, typed after the catalog's DATA_TYPE."""
+    import oracledb
+
+    type_name = (sql_type or "").upper()
+    if type_name in ("NUMBER", "INTEGER", "FLOAT", "BINARY_INTEGER", "PLS_INTEGER"):
+        return cursor.var(oracledb.DB_TYPE_NUMBER)
+    if type_name in ("BINARY_FLOAT", "BINARY_DOUBLE"):
+        return cursor.var(oracledb.DB_TYPE_BINARY_DOUBLE)
+    if type_name == "DATE":
+        return cursor.var(oracledb.DB_TYPE_DATE)
+    if type_name.startswith("TIMESTAMP") and "TIME ZONE" in type_name:
+        return cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ)
+    if type_name.startswith("TIMESTAMP"):
+        return cursor.var(oracledb.DB_TYPE_TIMESTAMP)
+    if type_name in ("BOOLEAN", "PL/SQL BOOLEAN"):
+        return cursor.var(oracledb.DB_TYPE_BOOLEAN)
+    if type_name in ("CLOB", "NCLOB"):
+        return cursor.var(oracledb.DB_TYPE_CLOB)
+    if type_name == "RAW":
+        return cursor.var(oracledb.DB_TYPE_RAW, 32767)
+    if type_name in ("NVARCHAR2", "NCHAR"):
+        return cursor.var(oracledb.DB_TYPE_NVARCHAR, 32767)
+    # VARCHAR2, CHAR and anything else comes back as text.
+    return cursor.var(oracledb.DB_TYPE_VARCHAR, 32767)
+
+
+def _oracle_value(value: Any) -> Any:
+    """A LOB read into a plain str; anything else as the driver gave it."""
+    if hasattr(value, "read"):
+        return value.read()
+    return value
 
 
 class SqliteDialect(DbDialect):

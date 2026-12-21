@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
+  standalone procedures and functions. A call is an anonymous PL/SQL block with named
+  notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and
+  `IN OUT` values come back in the result through typed bind variables, and a function's
+  return value comes back as one column named after it. A `read_only` call runs in a
+  read-only transaction, so Oracle refuses any DML the routine attempts.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

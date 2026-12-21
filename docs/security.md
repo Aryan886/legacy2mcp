@@ -29,7 +29,7 @@ this.
    or `FETCH FIRST`) on every dialect except Oracle, which doesn't
    yet.
 6. **Stored procedures are allowlisted by name in config, and the LLM
-   never names one** (Postgres and SQL Server so far). Each entry under
+   never names one** (Postgres, SQL Server and Oracle so far). Each entry under
    `procedures:` is a fixed `proc_<name>` tool. Its name must be a plain
    identifier, must match exactly one routine in the live catalog (an
    overloaded name is refused), and is quoted and schema-qualified in the
@@ -38,7 +38,7 @@ this.
    procedure does, each one counts as a write and needs
    `allow_write_operations: true` unless config marks it `read_only:
    true`. A `read_only` call runs in a read-only transaction, so Postgres
-   refuses any table write the procedure attempts anyway -- though not
+   and Oracle refuse any table write the procedure attempts anyway -- though not
    every side effect (a sequence's `nextval()`, calls to other systems),
    so mark a procedure `read_only` only when you know what it does.
    SQL Server has no read-only transaction, so a `read_only` call there
@@ -46,7 +46,11 @@ this.
    `COMMIT` or reaches outside the database (linked servers, mail) can
    still make a change stick. On SQL Server a parameter name goes into
    the `EXEC` text unquoted (T-SQL can't delimit one), so only names made
-   of letters, digits and `_` are accepted.
+   of letters, digits and `_` are accepted. Oracle parameter names go into
+   the call's named notation unquoted for the same reason, with the same
+   rule. On Oracle too, a routine that issues its own `COMMIT` (which
+   ends the read-only transaction) or uses an autonomous transaction can
+   still make a change stick from a `read_only` call.
 7. **A SQLite file is opened read-only unless `allow_write_operations:
    true`.** With writes off, SQLite itself refuses any statement that
    would change the file, so a named query that writes without being

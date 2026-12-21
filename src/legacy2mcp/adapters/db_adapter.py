@@ -19,7 +19,7 @@ an LLM to arbitrary SQL, ever:
      also require `allow_write_operations: true`.
 
   3. Stored-procedure tools (`proc_<name>`), one per entry under
-     `procedures:` in config (Postgres and SQL Server so far). The procedure's
+     `procedures:` in config (Postgres, SQL Server and Oracle so far). The procedure's
      parameters and their IN/OUT/INOUT modes are read from the live
      catalog; the LLM supplies values for the IN/INOUT ones only. Every
      procedure counts as a write unless config marks it `read_only`.
@@ -254,7 +254,10 @@ class DbAdapter(BaseAdapter):
 
         tool_name = self._tool_name(f"proc_{procedure.name}")
         self._tool_index[tool_name] = ("procedure", (procedure, info))
-        qualified = f"{procedure.db_schema or self.dialect.default_schema}.{procedure.name}"
+        # Oracle has no fixed default schema: with none configured, the call
+        # resolves in the session's current schema and the name stands alone.
+        schema = procedure.db_schema or self.dialect.default_schema
+        qualified = f"{schema}.{procedure.name}" if schema else procedure.name
         return ToolDefinition(
             name=tool_name,
             description=procedure.description
