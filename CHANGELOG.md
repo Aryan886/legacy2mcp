@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **MQTT adapter** (#110): a new `type: mqtt` adapter for telemetry. Each
+  topic listed in config gets a read-only `latest_<topic>` tool, which
+  connects with a clean session, subscribes, returns the retained value or up
+  to `max_messages` messages published within `wait_seconds`, and
+  disconnects, so nothing stays subscribed between calls. A
+  `publish_<topic>` tool exists only for topics marked `direction: write` or
+  `both` when `allow_write_operations: true`; topics are read-only by
+  default. No tool takes a topic, a topic with `+` or `#` needs
+  `wildcard: true` and can only be read, and unknown config keys are errors.
+  The broker URL and TLS CA, certificate and key paths come from environment
+  variables, payloads are capped by `max_payload_bytes`, and failures are
+  `AdapterError`s that never show the password. Install with
+  `pip install "legacy2mcp[mqtt]"`.
 - **Perl analyzer** (#72): `legacy2mcp analyze` reads Perl codebases offline with
   `tree-sitter-perl`. Entry points come from CGI scripts (one route at the
   file's own path, `POST` when it reads form data), Mojolicious::Lite routes,
