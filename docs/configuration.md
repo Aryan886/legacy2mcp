@@ -672,6 +672,95 @@ the adapter prefix. See
 [security.md](security.md#queue-adapter-ibm-mq) for what a browse and a put do
 to a live queue.
 
+## Point it at a Kafka topic
+
+The same `queue` adapter reads and writes Kafka topics through
+[`confluent-kafka`](https://pypi.org/project/confluent-kafka/), with
+`broker: kafka`. Each queue `name` is a topic, and the tools are
+`peek_<topic>` and `publish_<topic>`.
+
+```bash
+pip install "legacy2mcp[kafka]"   # adds confluent-kafka; its wheels bundle librdkafka
+export ORDERS_KAFKA_BOOTSTRAP=kafka-1.internal:9093,kafka-2.internal:9093
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: orders_kafka
+    type: queue
+    config:
+      broker: kafka
+      url_env: ORDERS_KAFKA_BOOTSTRAP   # env var holding the bootstrap servers, never the value
+      security_protocol: SASL_SSL       # optional: PLAINTEXT (default), SSL, SASL_PLAINTEXT, SASL_SSL
+      sasl_mechanism: SCRAM-SHA-512     # with SASL_*: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512
+      user_env: KAFKA_USER              # with SASL_*: env var names, never values
+      password_env: KAFKA_PASSWORD
+      allow_write_operations: false
+      timeout_seconds: 5
+      max_body_bytes: 65536
+      queues:                           # same shape as discover --queue-config
+        - name: orders.events           # the topic
+          direction: both               # read -> peek, write -> publish, both -> both
+          max_messages: 10
+          peek: true                    # false: no peek tool for this topic
+          fields:
+            - { name: orderId, type: integer, required: true }
+            - { name: status, type: string }
+```
+
+Neither tool takes a topic name, so the model can only reach the topics listed
+here:
+
+- **`orders_kafka_peek_orders_events`** (read-only, for `read` and `both`
+  topics) returns the newest `max_messages` messages across all partitions,
+  oldest first:
+
+  ```text
+  orders_kafka_peek_orders_events {"max_messages": 2}
+  -> {"messages": [{"body": {"orderId": 1001, "status": "paid"},
+                    "headers": {"trace-id": "abc", "partition": "2", "offset": "41",
+                                "timestamp": "2026-12-21T10:15:30.123Z", "key": "1001"}},
+                   {"body": {"orderId": 1002}, "headers": {"...": "..."}}],
+      "count": 2, "truncated": true}
+  ```
+
+  What a peek touches: it reads each partition's watermarks, is assigned each
+  partition at `max(low, high - max_messages)`, and reads up to the high
+  watermark it started from (or until `timeout_seconds`). What it does not
+  touch: it never joins a consumer group (it uses `assign`, not `subscribe`,
+  so no group rebalances), never commits an offset (its throwaway `group.id`
+  has auto commit off), and removes nothing. Real consumer groups keep their
+  positions, and every message stays on the topic.
+
+  `headers` holds the message's own headers as text, plus its `partition`,
+  `offset`, `timestamp` (UTC, when the message has one) and `key` (when it
+  has one). Kafka's values win over a message header with the same name. A
+  body that is valid JSON comes back parsed, anything else as text, and a body
+  over `max_body_bytes` is cut short and flagged `"body_truncated": true`.
+  There is no `redelivered` field: Kafka has no such thing.
+- **`orders_kafka_publish_orders_events`** (a write, for `write` and `both`
+  topics) only exists with `allow_write_operations: true`. Its arguments are the
+  topic's `fields`, sent as one UTF-8 JSON message with `acks=all`. It waits up
+  to `timeout_seconds` for the brokers to acknowledge it, and returns
+  `<partition>:<offset>` as the message id:
+
+  ```text
+  orders_kafka_publish_orders_events {"orderId": 1001, "status": "paid"}
+  -> {"published": true, "message_id": "2:42"}
+  ```
+
+The adapter never creates a topic, even on a cluster with
+`auto.create.topics.enable`: a topic that isn't there is an error
+(`Topic 'orders.events' does not exist on the broker.`) for both tools. The
+publish sets no key and no headers, so the partitioner picks the partition.
+`legacy2mcp init --from-contract` still writes a RabbitMQ config, so a Kafka
+config is written by hand from
+[`examples/kafka/config.template.yaml`](../examples/kafka/config.template.yaml).
+For `authorization`, its tools are `peek_<topic>` and `publish_<topic>` without
+the adapter prefix. See [security.md](security.md#queue-adapter-kafka) for what
+a peek and a publish do to a live cluster.
+
 ## Point it at a Redis key space
 
 ```bash
@@ -1044,22 +1133,24 @@ to use `auth` and environment variables, independently of this media type.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika) or `ibmmq` (MQI, through pymqi). Each reads only its own connection keys below |
-| `adapters[].config.url_env` | — | RabbitMQ only, required: env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) |
+| `adapters[].config.broker` | `rabbitmq` | `rabbitmq` (AMQP, through pika), `ibmmq` (MQI, through pymqi) or `kafka` (through confluent-kafka; each queue `name` is a topic). Each reads only its own connection keys below |
+| `adapters[].config.url_env` | — | RabbitMQ and Kafka, required: env var holding the broker URL (`amqp(s)://user:pass@host/vhost`) or the Kafka bootstrap servers (`host:9092[,host2:9092]`) |
 | `adapters[].config.queue_manager` | — | IBM MQ only, required: the queue manager to connect to |
 | `adapters[].config.channel` | — | IBM MQ only, required: the server-connection channel |
 | `adapters[].config.host` | — | IBM MQ only, required: the listener host; `host` + `port` is the MQI connection name `host(port)` |
 | `adapters[].config.port` | `1414` | IBM MQ only: the listener port |
-| `adapters[].config.user_env` / `.password_env` | unset | IBM MQ only: env vars holding the MQ user and password, read at call time; both optional |
+| `adapters[].config.user_env` / `.password_env` | unset | IBM MQ and Kafka: env vars holding the user and password, read at call time. Optional on IBM MQ; on Kafka required with a `SASL_*` `security_protocol` and refused without one |
 | `adapters[].config.ssl_cipher_spec` | unset | IBM MQ only: the channel's `SSLCIPH`, set on the MQCD; without it the connection is plain TCP |
 | `adapters[].config.ssl_key_repository_env` | unset | IBM MQ only: env var naming the client key repository directory |
-| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ) or put (IBM MQ) tools |
-| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, and the longest a peek or browse runs |
+| `adapters[].config.security_protocol` | `PLAINTEXT` | Kafka only: `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL` |
+| `adapters[].config.sasl_mechanism` | unset | Kafka only, required with `SASL_*`: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512` |
+| `adapters[].config.allow_write_operations` | `false` | expose the publish (RabbitMQ, Kafka) or put (IBM MQ) tools |
+| `adapters[].config.timeout_seconds` | `5` | connect/socket timeout, the longest a peek or browse runs, and how long a Kafka publish waits for its acknowledgement |
 | `adapters[].config.max_body_bytes` | `65536` | largest body a write sends; longer read bodies are cut short |
-| `adapters[].config.queues[].name` / `.description` | — | one allowlisted queue |
+| `adapters[].config.queues[].name` / `.description` | — | one allowlisted queue (on Kafka, a topic) |
 | `adapters[].config.queues[].direction` | `both` | `read` (peek/browse tool), `write` (publish/put tool), or `both` |
 | `adapters[].config.queues[].max_messages` | `10` | most messages one peek or browse returns |
-| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse changes nothing) |
+| `adapters[].config.queues[].peek` | `true` | `false` drops this queue's read tool (on RabbitMQ a peek requeues, which sets `redelivered` and counts toward a quorum queue's `delivery-limit`; an IBM MQ browse and a Kafka peek change nothing) |
 | `adapters[].config.queues[].fields[].name` / `.type` / `.required` / `.description` | — / `string` / `false` | the publish tool's arguments; `type` is `string`, `integer`, `number`, `boolean`, `object`, or `array` |
 
 **JMS adapter config:**

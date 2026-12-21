@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
+  topic a `peek_<topic>` and, with `allow_write_operations: true`, a
+  `publish_<topic>` tool. Peek returns the newest `max_messages` messages
+  across partitions with their partition, offset, timestamp and key. It uses
+  `assign` with a throwaway group id and never commits, so no consumer group's
+  position moves. Publish waits for `acks=all` and returns `<partition>:<offset>`.
+  Neither creates a topic. Bootstrap servers and optional SASL credentials
+  come from environment variables. `confluent-kafka` is lazy and optional:
+  `pip install "legacy2mcp[kafka]"`.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

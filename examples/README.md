@@ -126,6 +126,22 @@ The adapter never creates a queue or a queue manager, so define `ORDERS.IN`
 on `QM1` first. For a local queue manager to try it against, IBM's developer
 container publishes `QM1` with the `DEV.APP.SVRCONN` channel and an `app` user.
 
+## Topics (Kafka)
+
+| File | What it shows |
+|------|---------------|
+| [`kafka/config.template.yaml`](kafka/config.template.yaml) | **Production-shaped template**: Kafka topics peeked without committing anything, publish tools kept off until `allow_write_operations: true`, and bootstrap servers and SASL credentials from environment variables |
+
+```bash
+pip install "legacy2mcp[kafka]"
+export ORDERS_KAFKA_BOOTSTRAP=localhost:9092 KAFKA_USER=svc-orders KAFKA_PASSWORD=...
+legacy2mcp inspect --config examples/kafka/config.template.yaml
+```
+
+The adapter never creates a topic, so create `orders.events` on the cluster
+first. A peek moves no consumer group, so it is safe on a topic that live
+consumers read.
+
 ## Key-value stores (Redis)
 
 | File | What it shows |

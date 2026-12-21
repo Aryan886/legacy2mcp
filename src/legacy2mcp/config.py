@@ -9,8 +9,9 @@ the app.
 
 v0.1 implements the "soap" adapter type. v0.2 adds "db" (Postgres /
 SQL Server / Oracle, table allowlist + named parameterized queries
-only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ, or IBM
-MQ through pymqi) publishes to and reads the queues listed in config.
+only -- no arbitrary SQL from the LLM, ever). "queue" (RabbitMQ, IBM MQ
+through pymqi, or Kafka through confluent-kafka) publishes to and reads the
+queues or topics listed in config.
 """
 
 from __future__ import annotations
@@ -723,12 +724,15 @@ def queue_tool_suffix(queue_name: str) -> str:
 
 
 class QueueAdapterSettings(BaseModel):
-    # `rabbitmq` speaks AMQP through pika; `ibmmq` speaks MQI through pymqi.
-    # Each broker reads its own connection keys (below); mixing them is a
-    # config error rather than a silently ignored key.
-    broker: Literal["rabbitmq", "ibmmq"] = "rabbitmq"
+    # `rabbitmq` speaks AMQP through pika; `ibmmq` speaks MQI through pymqi;
+    # `kafka` speaks the Kafka protocol through confluent-kafka, with each
+    # queue `name` being a topic. Each broker reads its own connection keys
+    # (below); mixing them is a config error rather than a silently ignored key.
+    broker: Literal["rabbitmq", "ibmmq", "kafka"] = "rabbitmq"
     # RabbitMQ: names the environment variable holding the broker URL
-    # (amqp(s)://user:pass@host/vhost) -- never the URL itself.
+    # (amqp(s)://user:pass@host/vhost). Kafka: names the environment variable
+    # holding the bootstrap servers (host:9092[,host2:9092]). Never the value
+    # itself.
     url_env: str | None = None
     # IBM MQ: the queue manager, server-connection channel and listener to
     # connect to. `host` plus `port` becomes the MQI connection name,
@@ -737,9 +741,11 @@ class QueueAdapterSettings(BaseModel):
     channel: str | None = None
     host: str | None = None
     port: int = Field(default=1414, ge=1, le=65535)
-    # IBM MQ credentials: environment variable names, never values. Both are
-    # optional -- an MQ client with no user connects unauthenticated, which a
-    # channel set to MQCSP or TLS-only authentication still accepts.
+    # IBM MQ or Kafka SASL credentials: environment variable names, never
+    # values. On IBM MQ both are optional -- an MQ client with no user connects
+    # unauthenticated, which a channel set to MQCSP or TLS-only authentication
+    # still accepts. On Kafka both are required with a SASL_* security_protocol
+    # and refused without one.
     user_env: str | None = None
     password_env: str | None = None
     # IBM MQ TLS: the channel's SSLCIPH, and the environment variable naming
@@ -747,6 +753,10 @@ class QueueAdapterSettings(BaseModel):
     # stash file). Without a cipher spec the connection is plain TCP.
     ssl_cipher_spec: str | None = None
     ssl_key_repository_env: str | None = None
+    # Kafka: how the client talks to the brokers (unset means PLAINTEXT), and
+    # with SASL_PLAINTEXT / SASL_SSL the SASL mechanism to log in with.
+    security_protocol: Literal["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"] | None = None
+    sasl_mechanism: Literal["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"] | None = None
     # Publishing (or putting) is a write: no write tool exists unless this is true.
     allow_write_operations: bool = False
     timeout_seconds: float = Field(default=5.0, gt=0)
@@ -756,24 +766,53 @@ class QueueAdapterSettings(BaseModel):
 
     @model_validator(mode="after")
     def _broker_settings(self) -> QueueAdapterSettings:
-        if self.broker == "rabbitmq":
+        def stray(keys: tuple[str, ...]) -> list[str]:
+            return [name for name in keys if getattr(self, name) not in (None, "")]
+
+        if self.broker in ("rabbitmq", "kafka"):
             if not self.url_env:
-                raise ValueError("url_env is required for broker 'rabbitmq'")
-            stray = [
-                name
-                for name in _IBMMQ_KEYS
-                if getattr(self, name) not in (None, "")
-            ]
-            if stray:
-                raise ValueError(f"{', '.join(stray)} only applies to broker 'ibmmq'")
-        else:
+                raise ValueError(f"url_env is required for broker '{self.broker}'")
+            if found := stray(_IBMMQ_KEYS):
+                raise ValueError(f"{', '.join(found)} only applies to broker 'ibmmq'")
+        if self.broker == "rabbitmq":
+            if found := stray(_CREDENTIAL_KEYS):
+                raise ValueError(f"{', '.join(found)} only applies to broker 'ibmmq' or 'kafka'")
+        if self.broker in ("rabbitmq", "ibmmq"):
+            if found := stray(_KAFKA_KEYS):
+                raise ValueError(f"{', '.join(found)} only applies to broker 'kafka'")
+        if self.broker == "ibmmq":
             missing = [name for name in ("queue_manager", "channel", "host") if not getattr(self, name)]
             if missing:
                 plural = "are" if len(missing) > 1 else "is"
                 raise ValueError(f"{', '.join(missing)} {plural} required for broker 'ibmmq'")
             if self.url_env:
-                raise ValueError("url_env only applies to broker 'rabbitmq'")
+                raise ValueError("url_env only applies to broker 'rabbitmq' or 'kafka'")
+        if self.broker == "kafka":
+            self._kafka_sasl_settings()
         return self
+
+    def _kafka_sasl_settings(self) -> None:
+        protocol = self.kafka_security_protocol()
+        if protocol.startswith("SASL_"):
+            missing = [
+                name for name in ("sasl_mechanism", *_CREDENTIAL_KEYS) if not getattr(self, name)
+            ]
+            if missing:
+                plural = "are" if len(missing) > 1 else "is"
+                raise ValueError(
+                    f"{', '.join(missing)} {plural} required when security_protocol is {protocol}"
+                )
+        else:
+            found = [
+                name
+                for name in ("sasl_mechanism", *_CREDENTIAL_KEYS)
+                if getattr(self, name) not in (None, "")
+            ]
+            if found:
+                raise ValueError(
+                    f"{', '.join(found)} only applies when security_protocol is "
+                    "SASL_PLAINTEXT or SASL_SSL"
+                )
 
     @model_validator(mode="after")
     def _distinct_tool_names(self) -> QueueAdapterSettings:
@@ -795,6 +834,29 @@ class QueueAdapterSettings(BaseModel):
                 f"Environment variable '{self.url_env}' is not set (required for the broker URL)."
             )
         return value
+
+    def kafka_security_protocol(self) -> str:
+        return self.security_protocol or "PLAINTEXT"
+
+    def resolve_kafka_bootstrap(self) -> str:
+        """The bootstrap servers from the environment variable named in
+        `url_env`. The value is never echoed in an error."""
+        value = os.environ.get(self.url_env) if self.url_env else None
+        if not value or not value.strip():
+            raise ValueError(
+                f"Environment variable '{self.url_env}' is not set (required for the Kafka "
+                "bootstrap servers)."
+            )
+        return value.strip()
+
+    def resolve_kafka_credentials(self) -> tuple[str, str] | None:
+        """The SASL user and password from the environment variables named in
+        config, or None when the security protocol has no SASL."""
+        if not self.kafka_security_protocol().startswith("SASL_"):
+            return None
+        user = self._env_value(self.user_env, "the Kafka SASL user")
+        password = self._env_value(self.password_env, "the Kafka SASL password")
+        return user or "", password or ""
 
     def ibmmq_conn_info(self) -> str:
         """The MQI connection name, `host(port)`, built from config only."""
@@ -820,16 +882,20 @@ class QueueAdapterSettings(BaseModel):
         return value
 
 
-# The IBM MQ connection keys: a `broker: rabbitmq` config may not set them.
+# The IBM MQ connection keys: a `broker: rabbitmq` or `kafka` config may not
+# set them.
 _IBMMQ_KEYS = (
     "queue_manager",
     "channel",
     "host",
-    "user_env",
-    "password_env",
     "ssl_cipher_spec",
     "ssl_key_repository_env",
 )
+# Credential env var names, read by IBM MQ and by Kafka SASL, not by RabbitMQ
+# (its URL carries the credentials).
+_CREDENTIAL_KEYS = ("user_env", "password_env")
+# The Kafka-only keys.
+_KAFKA_KEYS = ("security_protocol", "sasl_mechanism")
 
 
 class JmsFieldSettings(BaseModel):

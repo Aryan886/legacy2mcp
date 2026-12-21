@@ -146,10 +146,12 @@ returned as-is), no pagination state between calls, and no write support at all.
    messages name that variable, never the URL (which carries the
    password).
 
-What it does *not* do yet: Kafka and SQS, named exchanges, message
+What it does *not* do yet: SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
-options beyond what an `amqps://` URL gives pika by default. IBM MQ is the
-other broker the adapter speaks: see [Queue adapter (IBM MQ)](#queue-adapter-ibm-mq).
+options beyond what an `amqps://` URL gives pika by default. IBM MQ and Kafka
+are the other brokers the adapter speaks: see
+[Queue adapter (IBM MQ)](#queue-adapter-ibm-mq) and
+[Queue adapter (Kafka)](#queue-adapter-kafka).
 
 ## Queue adapter (IBM MQ)
 
@@ -195,6 +197,50 @@ libraries). The rules have the same shape as the RabbitMQ ones:
    comes back with replacement characters rather than being converted. Put JSON
    as UTF-8 (which this adapter does) and this doesn't arise. Consuming for real
    (a destructive get) is not offered.
+
+## Queue adapter (Kafka)
+
+The same `queue` adapter reads and writes Kafka topics through
+`confluent-kafka` (`broker: kafka`, `pip install "legacy2mcp[kafka]"`). Each
+queue `name` is a topic. The rules have the same shape as the RabbitMQ ones:
+
+1. **The model never names a topic.** Each topic listed under `queues:` gets
+   fixed `peek_<topic>` / `publish_<topic>` tools, and the brokers come from
+   config only, so no tool call can reach anything else. Tool inputs use
+   `additionalProperties: false`.
+2. **Publishing is a write.** A publish tool only exists when the adapter sets
+   `allow_write_operations: true`, and only for topics with `direction: write`
+   or `both`. The body is the tool's arguments as one JSON object, checked
+   against the queue's `fields` and capped at `max_body_bytes`. It is sent with
+   `acks=all` and waits at most `timeout_seconds` for the acknowledgement; a
+   delivery error or a timeout is an error, and on a timeout the unsent message
+   is purged so it doesn't go out after the call returns. The adapter checks the
+   topic exists first and sets `allow.auto.create.topics=false`, so it never
+   creates a topic.
+3. **Peek commits nothing and moves no consumer group.** The peek consumer gets
+   a fresh random `group.id` (`legacy2mcp-peek-<random>`), with auto commit and
+   offset storing off. It never calls `subscribe`, so it never joins a group and
+   no rebalance happens; it is `assign`ed each partition at
+   `max(low, high - max_messages)` and never calls `commit`. No group offsets are
+   stored, so real consumer groups keep their positions and their lag. A peek
+   removes nothing: Kafka messages stay until retention deletes them.
+4. **Every call is bounded.** It creates one client, does one operation, and
+   closes it, in a worker thread. Metadata, watermark reads and polling share
+   one `timeout_seconds` deadline, and a peek stops at the high watermarks it
+   read at the start, so a busy topic can't keep it reading.
+5. **Bootstrap servers and SASL secrets come from the environment.** `url_env`
+   names the variable holding the bootstrap servers; with a `SASL_*`
+   `security_protocol`, `user_env` and `password_env` name the variables
+   holding the user and password. The values are read when a call is made and
+   never appear in config. Error messages name the variable and the Kafka error
+   code, never the servers or the password, and librdkafka's own log lines go to
+   the `legacy2mcp.queue` logger at debug level with the bootstrap servers
+   replaced by `<bootstrap>`, not to stderr.
+
+What it does not do yet: keys or headers on a publish, a chosen partition,
+OAUTHBEARER or GSSAPI (Kerberos) login, custom CA or client certificate paths
+for `SSL` (librdkafka's defaults apply), and consuming for real (a committing
+consumer group).
 
 ## JMS adapter
 

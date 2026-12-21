@@ -94,6 +94,9 @@ jms = ["stomp.py>=9.0,<10"]
 # Queue adapter broker client (IBM MQ), imported lazily when a queue tool is
 # called. pymqi also needs IBM's MQ client libraries installed on the host.
 ibmmq = ["pymqi>=1.12,<2"]
+# Queue adapter broker client (Kafka), imported lazily when a queue tool is
+# called. The wheels bundle librdkafka.
+kafka = ["confluent-kafka>=2.3,<3"]
 # Redis adapter client, imported lazily when a Redis tool is called.
 redis = ["redis>=5.0,<9"]
 # SOAP WS-Security XML Signature. Kept optional because xmlsec may need

@@ -208,10 +208,11 @@ milestone by milestone in [v2-gap-analysis.md](v2-gap-analysis.md):
 - **Queue adapter, the rest of it** (`type: queue`): RabbitMQ publish and
   peek tools ship today (see [configuration.md](configuration.md#point-it-at-a-rabbitmq-queue)),
   IBM MQ browse and put tools ship alongside them
-  ([configuration.md](configuration.md#point-it-at-an-ibm-mq-queue)), and
+  ([configuration.md](configuration.md#point-it-at-an-ibm-mq-queue)), so do
+  Kafka peek and publish tools
+  ([configuration.md](configuration.md#point-it-at-a-kafka-topic)), and
   `init --from-contract` turns a `discover --queue-config` contract into a
-  RabbitMQ one. Still to do: Kafka peek (a throwaway consumer group with no
-  commits), SQS, named exchanges, MQ message properties and `SSLPEER` on the
+  RabbitMQ one. Still to do: SQS, named exchanges, MQ message properties and `SSLPEER` on the
   IBM MQ side, and consuming for real (ack/commit) as a write behind
   `allow_write_operations`, opted into per queue. Streaming subscriptions are out
   of scope for request/response tools.
