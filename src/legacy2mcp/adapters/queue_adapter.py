@@ -1,5 +1,6 @@
 """
-Queue adapter (RabbitMQ, and IBM MQ through pymqi).
+Queue adapter (RabbitMQ, IBM MQ through pymqi, and Kafka through
+confluent-kafka).
 
 Exposes up to two tools per queue listed in config, and nothing else -- no
 tool takes a queue name as an argument, so the LLM can't reach a queue
@@ -15,6 +16,9 @@ that isn't in config:
     with a `delivery-limit` each peek counts as a delivery, so repeated
     peeks can dead-letter it. The tool's description says so, and a queue
     can turn its peek tool off with `peek: false`.
+    On Kafka, where each queue `name` is a topic, peek reads the newest
+    messages with a throwaway consumer that is assigned partitions directly
+    and never commits, so no consumer group's position moves.
   * `publish_<queue>` (`put_<queue>` on IBM MQ; direction `write` or `both`):
     a write, so it only
     exists when `allow_write_operations: true`. The body is the tool's
@@ -27,8 +31,8 @@ background consumers and nothing outlives the call. Consuming for real
 
 The broker client sits behind the small `QueueBroker` protocol so tests can
 inject an in-memory fake, the same way `DbAdapter` takes a dialect. `pika`
-is only imported inside `RabbitMqBroker`, and `pymqi` inside `IbmMqBroker`,
-when a call is made.
+is only imported inside `RabbitMqBroker`, `pymqi` inside `IbmMqBroker`, and
+`confluent_kafka` inside `KafkaBroker`, when a call is made.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
@@ -100,6 +105,17 @@ _BROKER_WORDING = {
             "Put one JSON message on queue '{queue}' (adapter: {adapter_id}), outside a "
             "transaction (MQPMO_NO_SYNCPOINT)."
         ),
+    ),
+    "kafka": BrokerWording(
+        read_verb="peek",
+        write_verb="publish",
+        read_description=(
+            "Read the latest up to {max_messages} message(s) on topic '{queue}' (adapter: "
+            "{adapter_id}) with a throwaway consumer that commits nothing, so no consumer "
+            "group's position moves and every message stays on the topic. Each message's "
+            "partition, offset, timestamp and key come back in headers."
+        ),
+        write_description="Publish one JSON message to topic '{queue}' (adapter: {adapter_id}).",
     ),
 }
 
@@ -506,11 +522,331 @@ class IbmMqBroker:
         return None  # nothing is held between calls
 
 
+# librdkafka's own limits for the timeouts set from timeout_seconds.
+_KAFKA_SOCKET_TIMEOUT_MS = (10, 300_000)
+_KAFKA_SETUP_TIMEOUT_MS = (1_000, 2_147_483_647)
+
+
+def _clamp(value: int, bounds: tuple[int, int]) -> int:
+    return min(max(value, bounds[0]), bounds[1])
+
+
+def _kafka_error(error: Any) -> str:
+    """A Kafka error as its code name ('_TRANSPORT', 'TOPIC_AUTHORIZATION_FAILED').
+    The error's text is left out: librdkafka puts broker addresses in it."""
+    wrapped = getattr(error, "args", None)
+    if wrapped and callable(getattr(wrapped[0], "name", None)):
+        error = wrapped[0]  # a KafkaException wraps a KafkaError
+    name = getattr(error, "name", None)
+    if callable(name):
+        return str(name())
+    return type(error).__name__
+
+
+def _kafka_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+class _KafkaLog:
+    """Where librdkafka's own log lines go: the `legacy2mcp.queue` logger at
+    debug level, with every bootstrap server replaced by `<bootstrap>`.
+    Without it librdkafka writes them to stderr, broker addresses included.
+    confluent-kafka calls `log(level, "%s [%s] %s", facility, name, message)`."""
+
+    def __init__(self, bootstrap: str):
+        names = set()
+        for server in bootstrap.split(","):
+            server = server.strip()
+            if server:
+                names.add(server)
+                host = server.rsplit(":", 1)[0] if ":" in server else server
+                if host:
+                    names.add(host)
+        # Longest first, so "kafka:9092" is replaced before "kafka".
+        self._names = sorted(names, key=len, reverse=True)
+
+    def redact(self, text: str) -> str:
+        for name in self._names:
+            text = text.replace(name, "<bootstrap>")
+        return text
+
+    def log(self, level: int, msg: str, *args: Any) -> None:
+        try:
+            text = msg % args if args else msg
+        except (TypeError, ValueError):
+            text = " ".join([msg, *map(str, args)])
+        logger.debug("librdkafka: %s", self.redact(text))
+
+
+class KafkaBroker:
+    """Kafka through confluent-kafka (librdkafka), one client per call.
+
+    Each queue `name` is a topic. The bootstrap servers come from the
+    environment variable named in `url_env`, and with a SASL_* security
+    protocol the user and password from `user_env` / `password_env`, all read
+    at call time, so `inspect` and tool listing work without them.
+
+    Peek never joins a consumer group and never commits: the consumer has a
+    random `group.id` (librdkafka wants one), auto commit off, and is
+    `assign()`ed each partition at `max(low, high - max_messages)` read from
+    the watermarks, so no rebalance happens and no group offsets are stored.
+    It polls until every partition reaches the high watermark it started from
+    (or the timeout), then returns the newest `max_messages` across
+    partitions. Publish waits for the broker's acknowledgement (`acks=all`).
+    Neither call creates a topic. `confluent_kafka` is imported only when a
+    call is made (`pip install "legacy2mcp[kafka]"`).
+    """
+
+    def __init__(self, settings: QueueAdapterSettings):
+        self.settings = settings
+
+    # -- connection ---------------------------------------------------------
+
+    def _kafka(self) -> Any:
+        try:
+            import confluent_kafka
+        except ImportError as exc:
+            raise AdapterError(
+                "The Kafka queue adapter needs confluent-kafka: pip install 'legacy2mcp[kafka]'"
+            ) from exc
+        return confluent_kafka
+
+    def _client_config(self) -> tuple[dict[str, Any], _KafkaLog]:
+        settings = self.settings
+        try:
+            bootstrap = settings.resolve_kafka_bootstrap()
+            credentials = settings.resolve_kafka_credentials()
+        except ValueError as exc:
+            raise AdapterError(str(exc)) from exc
+        timeout_ms = int(settings.timeout_seconds * 1000)
+        config: dict[str, Any] = {
+            "bootstrap.servers": bootstrap,
+            "client.id": "legacy2mcp",
+            "security.protocol": settings.kafka_security_protocol(),
+            "socket.timeout.ms": _clamp(timeout_ms, _KAFKA_SOCKET_TIMEOUT_MS),
+            "socket.connection.setup.timeout.ms": _clamp(timeout_ms, _KAFKA_SETUP_TIMEOUT_MS),
+            # Never create a topic, even on a broker with auto.create.topics.enable.
+            "allow.auto.create.topics": False,
+        }
+        if credentials is not None:
+            config["sasl.mechanism"] = settings.sasl_mechanism
+            config["sasl.username"], config["sasl.password"] = credentials
+        return config, _KafkaLog(bootstrap)
+
+    def _client_error(self, what: str, exc: Exception) -> AdapterError:
+        # Name the env var, never the bootstrap servers or the password.
+        return AdapterError(
+            f"{what} the Kafka brokers in '{self.settings.url_env}' failed: {_kafka_error(exc)}"
+        )
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def _topic_partitions(self, client: Any, ck: Any, topic: str, deadline: float) -> list[int]:
+        """The topic's partition ids from cluster metadata; a topic that isn't
+        there is an error, and is never created."""
+        try:
+            metadata = client.list_topics(topic, timeout=self._remaining(deadline))
+        except ck.KafkaException as exc:
+            raise self._client_error("Reading metadata from", exc) from exc
+        found = metadata.topics.get(topic)
+        error = getattr(found, "error", None) if found is not None else None
+        if found is None or (
+            error is not None and error.code() == ck.KafkaError.UNKNOWN_TOPIC_OR_PART
+        ):
+            raise AdapterError(f"Topic '{topic}' does not exist on the broker.")
+        if error is not None:
+            raise AdapterError(f"Reading metadata for topic '{topic}' failed: {_kafka_error(error)}")
+        if not found.partitions:
+            raise AdapterError(f"Topic '{topic}' does not exist on the broker.")
+        return sorted(found.partitions)
+
+    # -- write --------------------------------------------------------------
+
+    def publish(self, queue: str, body: bytes, headers: dict[str, str]) -> str:
+        ck = self._kafka()
+        timeout = self.settings.timeout_seconds
+        deadline = time.monotonic() + timeout
+        config, log = self._client_config()
+        config.update(
+            {
+                "acks": "all",
+                # A message not acknowledged in time fails, rather than being
+                # retried in the background after this call has returned.
+                "message.timeout.ms": max(1, int(timeout * 1000)),
+                "request.timeout.ms": max(1, int(timeout * 1000)),
+            }
+        )
+        try:
+            producer = ck.Producer(config, logger=log)
+        except Exception as exc:
+            raise self._client_error("Creating a producer for", exc) from exc
+        self._topic_partitions(producer, ck, queue, deadline)
+        outcome: dict[str, Any] = {}
+
+        def on_delivery(err: Any, msg: Any) -> None:
+            outcome["error"] = err
+            outcome["message"] = msg
+
+        try:
+            producer.produce(
+                queue,
+                value=body,
+                headers=list(headers.items()) or None,
+                on_delivery=on_delivery,
+            )
+            remaining = producer.flush(self._remaining(deadline))
+        except (ck.KafkaException, BufferError) as exc:
+            raise AdapterError(f"Publishing to topic '{queue}' failed: {_kafka_error(exc)}") from exc
+        if remaining or "message" not in outcome:
+            # Drop what is still queued, so it isn't sent after this call returns.
+            _purge_quietly(producer)
+            raise AdapterError(
+                f"Publishing to topic '{queue}' was not acknowledged within {timeout:g}s; "
+                "the message may or may not have been written."
+            )
+        if outcome["error"] is not None:
+            raise AdapterError(
+                f"Publishing to topic '{queue}' failed: {_kafka_error(outcome['error'])}"
+            )
+        message = outcome["message"]
+        return f"{message.partition()}:{message.offset()}"
+
+    # -- read ---------------------------------------------------------------
+
+    def peek(self, queue: str, max_messages: int, timeout_s: float) -> list[QueueMessage]:
+        ck = self._kafka()
+        deadline = time.monotonic() + timeout_s
+        config, log = self._client_config()
+        config.update(
+            {
+                # librdkafka needs a group id even for assign(); a fresh one
+                # per call, never joined and never committed to.
+                "group.id": f"legacy2mcp-peek-{uuid.uuid4().hex}",
+                "enable.auto.commit": False,
+                "enable.auto.offset.store": False,
+                "auto.offset.reset": "earliest",
+                # Lets a partition whose last offsets are transaction markers
+                # or compacted away count as read to the end.
+                "enable.partition.eof": True,
+            }
+        )
+        try:
+            consumer = ck.Consumer(config, logger=log)
+        except Exception as exc:
+            raise self._client_error("Creating a consumer for", exc) from exc
+        try:
+            return self._read_latest(consumer, ck, queue, max_messages, deadline)
+        except ck.KafkaException as exc:
+            raise AdapterError(f"Peeking at topic '{queue}' failed: {_kafka_error(exc)}") from exc
+        finally:
+            _close_consumer_quietly(consumer)
+
+    def _read_latest(
+        self, consumer: Any, ck: Any, topic: str, max_messages: int, deadline: float
+    ) -> list[QueueMessage]:
+        high_marks: dict[int, int] = {}
+        assignment = []
+        for partition in self._topic_partitions(consumer, ck, topic, deadline):
+            try:
+                low, high = consumer.get_watermark_offsets(
+                    ck.TopicPartition(topic, partition),
+                    timeout=self._remaining(deadline),
+                    cached=False,
+                )
+            except ck.KafkaException as exc:
+                raise self._client_error("Reading offsets from", exc) from exc
+            start = max(low, high - max_messages)
+            if start < high:  # an empty partition has nothing to read
+                high_marks[partition] = high
+                assignment.append(ck.TopicPartition(topic, partition, start))
+        if not assignment:
+            return []
+        consumer.assign(assignment)
+        pending = set(high_marks)
+        found = []
+        while pending:
+            wait = self._remaining(deadline)
+            if wait <= 0:
+                break
+            msg = consumer.poll(min(wait, 1.0))
+            if msg is None:
+                continue
+            error = msg.error()
+            partition = msg.partition()
+            if error is not None:
+                if error.code() == ck.KafkaError._PARTITION_EOF:
+                    pending.discard(partition)
+                    continue
+                raise AdapterError(f"Peeking at topic '{topic}' failed: {_kafka_error(error)}")
+            high = high_marks.get(partition)
+            if high is None:
+                continue
+            offset = msg.offset()
+            if offset < high:  # later arrivals are past the snapshot: left out
+                found.append(msg)
+            if offset + 1 >= high:
+                pending.discard(partition)
+        found.sort(key=lambda m: (m.timestamp()[1], m.partition(), m.offset()))
+        return [self._message(m) for m in found[-max_messages:]]
+
+    @staticmethod
+    def _message(msg: Any) -> QueueMessage:
+        headers = {_kafka_text(k): _kafka_text(v) for k, v in (msg.headers() or [])}
+        # Kafka's own metadata wins over a message header of the same name.
+        headers["partition"] = str(msg.partition())
+        headers["offset"] = str(msg.offset())
+        timestamp_type, timestamp_ms = msg.timestamp()
+        if timestamp_type and timestamp_ms is not None and timestamp_ms >= 0:
+            headers["timestamp"] = (
+                datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+        key = msg.key()
+        if key is not None:
+            headers["key"] = _kafka_text(key)
+        return QueueMessage(
+            body=msg.value() or b"",
+            headers=headers,
+            # Kafka has no redelivery: a read moves no message and marks none.
+            redelivered=None,
+        )
+
+    def close(self) -> None:
+        return None  # nothing is held between calls
+
+
+def _purge_quietly(producer: Any) -> None:
+    try:
+        producer.purge()
+        producer.flush(0)
+    except Exception as exc:  # pragma: no cover - best effort; the error is raised anyway
+        # The code name only: librdkafka's error text names brokers.
+        logger.debug("Purging the Kafka producer failed: %s", _kafka_error(exc))
+
+
+def _close_consumer_quietly(consumer: Any) -> None:
+    # With enable.auto.commit off, close() commits nothing; the consumer never
+    # joined its group, so there is nothing to leave either.
+    try:
+        consumer.close()
+    except Exception as exc:  # pragma: no cover - best effort; nothing was committed
+        logger.debug("Closing the Kafka consumer failed: %s", _kafka_error(exc))
+
+
 def build_broker(settings: QueueAdapterSettings) -> QueueBroker:
     if settings.broker == "rabbitmq":
         return RabbitMqBroker(settings)
     if settings.broker == "ibmmq":
         return IbmMqBroker(settings)
+    if settings.broker == "kafka":
+        return KafkaBroker(settings)
     raise ValueError(f"Unsupported queue broker: '{settings.broker}'")
 
 

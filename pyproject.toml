@@ -58,7 +58,8 @@ dev = [
 ]
 # `legacy2mcp analyze` (whole-codebase analysis). Kept out of the core install
 # so the SOAP/DB/REST server path stays as light as it is today. Python is
-# parsed with the standard library; tree-sitter is for JS/TS, Java and Kotlin.
+# parsed with the standard library; tree-sitter is for JS/TS, Java, Kotlin,
+# Scala, Elixir and Ruby.
 analyze = [
     "pathspec>=0.12,<2",
     "defusedxml>=0.7.1,<1",
@@ -68,6 +69,8 @@ analyze = [
     "tree-sitter-java>=0.23,<1",
     "tree-sitter-kotlin>=1.1,<2",
     "tree-sitter-elixir>=0.3,<1",
+    "tree-sitter-scala>=0.23,<1",
+    "tree-sitter-ruby>=0.23,<1",
 ]
 # DB adapter drivers -- install only the one(s) you need. Core install has
 # no DB driver dependency; the adapter imports these lazily per dialect.
@@ -94,6 +97,9 @@ jms = ["stomp.py>=9.0,<10"]
 # Queue adapter broker client (IBM MQ), imported lazily when a queue tool is
 # called. pymqi also needs IBM's MQ client libraries installed on the host.
 ibmmq = ["pymqi>=1.12,<2"]
+# Queue adapter broker client (Kafka), imported lazily when a queue tool is
+# called. The wheels bundle librdkafka.
+kafka = ["confluent-kafka>=2.3,<3"]
 # Redis adapter client, imported lazily when a Redis tool is called.
 redis = ["redis>=5.0,<9"]
 # SOAP WS-Security XML Signature. Kept optional because xmlsec may need

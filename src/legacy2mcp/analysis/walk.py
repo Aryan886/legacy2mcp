@@ -40,7 +40,17 @@ LANGUAGE_BY_EXT = {
     ".fnc": "plsql",
     ".ex": "elixir",
     ".exs": "elixir",
+    ".scala": "scala",
+    ".sbt": "scala",
+    ".rb": "ruby",
+    ".rake": "ruby",
 }
+
+# Files with no extension that are still source: Play's route table lives at
+# `conf/routes` (and `conf/<name>.routes` for an included table).
+LANGUAGE_BY_NAME = {"routes": "play_routes"}
+ROUTE_TABLE_SUFFIX = ".routes"
+ROUTE_TABLE_DIRS = {"conf"}
 
 # Never application code, whatever the ignore files say.
 DEFAULT_EXCLUDED_DIRS = {
@@ -72,6 +82,22 @@ class WalkResult:
     files: list[SourceFile] = field(default_factory=list)
     excluded: dict[str, int] = field(default_factory=dict)
     ignore_files: list[str] = field(default_factory=list)
+
+
+def route_table_language(rel: str) -> str | None:
+    """The language of a route table with no extension, or None.
+
+    Only a file called `routes` (or `*.routes`) directly inside a `conf`
+    directory is one: that is where Play requires it, and guessing wider
+    would claim unrelated files."""
+    directory, _, name = rel.rpartition("/")
+    if not directory or directory.rsplit("/", 1)[-1] not in ROUTE_TABLE_DIRS:
+        return None
+    if name in LANGUAGE_BY_NAME:
+        return LANGUAGE_BY_NAME[name]
+    if name.endswith(ROUTE_TABLE_SUFFIX) and len(name) > len(ROUTE_TABLE_SUFFIX):
+        return "play_routes"
+    return None
 
 
 def _is_test_file(name: str) -> bool:
@@ -165,10 +191,10 @@ def walk(root: Path, exclude: list[str] | None = None, include_tests: bool = Fal
         dirnames[:] = kept_dirs  # prune in place so os.walk skips excluded trees
 
         for f in sorted(filenames):
-            language = LANGUAGE_BY_EXT.get(Path(f).suffix.lower())
+            rel = f"{rel_dir}/{f}" if rel_dir else f
+            language = LANGUAGE_BY_EXT.get(Path(f).suffix.lower()) or route_table_language(rel)
             if language is None:
                 continue  # not source code; not counted as "excluded"
-            rel = f"{rel_dir}/{f}" if rel_dir else f
             full = current / f
             reason = excluded_reason(rel, f, is_dir=False)
             if reason is None and full.is_symlink():

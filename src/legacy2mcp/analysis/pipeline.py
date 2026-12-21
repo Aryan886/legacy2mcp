@@ -221,6 +221,7 @@ def _resolve_handlers(entry_points: list[EntryPoint], resolver: Resolver) -> lis
 
 _ROUTE_DECORATORS = {"route", "get", "post", "put", "patch", "delete", "head", "options", "api_view"}
 _JS_FRAMEWORKS = {"express", "nextjs"}
+_RUBY_FRAMEWORKS = {"rails", "sinatra"}
 _JS_PLUMBING = {"req", "res", "request", "response", "next", "ctx", "context"}
 
 _PRIMITIVES = {None, "str", "int", "float", "bool", "Optional[str]", "Optional[int]", "int | None", "str | None",
@@ -262,8 +263,13 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
             params.append(p)
             continue
         elif p.location is None:
-            primitive = p.type in _PRIMITIVES
-            p = replace(p, location="query" if primitive or ep.method in {"GET", "DELETE", "HEAD"} else "body")
+            if ep.framework in _RUBY_FRAMEWORKS:
+                # Ruby's `params` merges path, query and body values, so a bare
+                # `params[:x]` has no location of its own: the verb decides.
+                p = replace(p, location="query" if ep.method in {"GET", "HEAD", "DELETE", "OPTIONS"} else "body")
+            else:
+                primitive = p.type in _PRIMITIVES
+                p = replace(p, location="query" if primitive or ep.method in {"GET", "DELETE", "HEAD"} else "body")
         params.append(p)
     known = {p.name for p in params}
     params = [Param(name=n, required=True, location="path") for n in path_names if n not in known] + params

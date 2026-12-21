@@ -345,7 +345,7 @@ async def test_the_model_cannot_name_a_procedure():
 @pytest.mark.parametrize(
     "overrides, message",
     [
-        ({"dialect": "oracle"}, "only supported for dialects 'postgres' and 'mssql'"),
+        ({"dialect": "mysql"}, "only supported for dialects 'postgres', 'mssql' and 'oracle'"),
         ({"procedures": [{"name": "drop table x; --"}]}, "String should match pattern"),
         ({"procedures": [{"name": "a"}, {"name": "a", "schema": "other"}]}, "more than once"),
     ],

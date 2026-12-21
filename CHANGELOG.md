@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
+  topic a `peek_<topic>` and, with `allow_write_operations: true`, a
+  `publish_<topic>` tool. Peek returns the newest `max_messages` messages
+  across partitions with their partition, offset, timestamp and key. It uses
+  `assign` with a throwaway group id and never commits, so no consumer group's
+  position moves. Publish waits for `acks=all` and returns `<partition>:<offset>`.
+  Neither creates a topic. Bootstrap servers and optional SASL credentials
+  come from environment variables. `confluent-kafka` is lazy and optional:
+  `pip install "legacy2mcp[kafka]"`.
+
+- **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
+  standalone procedures and functions. A call is an anonymous PL/SQL block with named
+  notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and
+  `IN OUT` values come back in the result through typed bind variables, and a function's
+  return value comes back as one column named after it. A `read_only` call runs in a
+  read-only transaction, so Oracle refuses any DML the routine attempts.
+- **Scala analyzer** (#68): `legacy2mcp analyze` reads Play, Akka HTTP and
+  Pekko HTTP applications offline, with no Scala toolchain and nothing
+  compiled or run. Play's `conf/routes` table is parsed line by line (verbs,
+  `:id`/`*file`/`$id<regex>` paths, `->  /api  api.Routes` includes, `@`
+  injected controllers, `+` modifiers), and the Akka/Pekko directive DSL is
+  read from source (`path`, `pathPrefix`, `pathEnd`, `concat`, `~`, `&`
+  conjunctions, the `get`/`post`/… verbs) with one entry point per route and
+  a handler holding only that route's body. Play action builders
+  (`SecuredAction`, `AuthenticatedAction`, …) and the Akka auth directives
+  become the route's middleware, so an unauthenticated write is flagged.
+  Side effects: Slick (`+=`, `.update`, `.delete`, `.result`), Anorm, Doobie
+  and Slick plain SQL strings, Quill, JDBC statement calls, Play WS, sttp,
+  `Http().singleRequest`, play-mailer, Stripe and Kafka producers. Calls are
+  resolved through the types the file already spells out, including through a
+  wildcard import, so a write behind a repository or service layer is not
+  reported as read-only. `.scala` and `.sbt` are walked as Scala;
+  `conf/routes` and `conf/*.routes` as a route table. Two fixture apps
+  (`play_shop`, `akka_shop`) and their golden files, 21 snippet tests, and
+  the limits written down in `docs/analyze.md`.
+- **Ruby analyzer** (#64): `legacy2mcp analyze` reads Rails and Sinatra codebases
+  offline with `tree-sitter-ruby`. Rails routes come from `config/routes.rb`
+  (`resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes,
+  nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra
+  routes from `get "/x" do … end` blocks, plus ActiveJob/Sidekiq `perform`, Rake
+  tasks and `whenever` schedules. Side effects cover ActiveRecord reads and writes,
+  raw SQL, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer,
+  queue hand-offs, file writes, ActiveStorage `attach` and Devise auth, and a refund
+  inside a service object still makes its route high-risk. `before_action` and
+  `skip_before_action` filters become the route's middleware, so the
+  "no authentication detected" note follows what the controller actually applies.
+  No Ruby toolchain is needed and nothing in the scanned repo is executed.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added
