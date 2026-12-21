@@ -15,6 +15,7 @@ from pathlib import Path
 
 from legacy2mcp.analysis import frameworks as fw_detect
 from legacy2mcp.analysis.analyzers import Analyzer, FileResult, Mount, default_analyzers
+from legacy2mcp.analysis.analyzers.base import NestJSGlobalPrefix
 from legacy2mcp.analysis.analyzers.python import join_route
 from legacy2mcp.analysis.flows import trace_flows
 from legacy2mcp.analysis.graph import Resolver, build_graph
@@ -70,9 +71,9 @@ def run_analysis(
     entry_points = _apply_nestjs_global_prefixes(
         entry_points,
         [
-            prefix
+            config
             for result in results
-            for prefix in result.nestjs_global_prefixes
+            for config in result.nestjs_global_prefixes
         ],
     )
     resolver = Resolver(modules)
@@ -195,24 +196,50 @@ def _apply_mounts(entry_points: list[EntryPoint], mounts: list[Mount], modules: 
 
 def _apply_nestjs_global_prefixes(
     entry_points: list[EntryPoint],
-    prefixes: list[str],
+    configs: list[NestJSGlobalPrefix],
 ) -> list[EntryPoint]:
-    """Apply a NestJS global prefix to routes across the project.
+    """Apply a NestJS global prefix while respecting excluded routes.
 
-    Conflicting prefixes are ignored rather than guessing which
-    application configuration should take precedence.
+    Conflicting or partially dynamic configurations are ignored rather
+    than guessing which application configuration should take precedence.
     """
-    normalized = {
-        "/" + prefix.strip("/")
-        for prefix in prefixes
-        if prefix.strip("/")
-    }
 
-    # Apply only when there is exactly one distinct configured prefix.
-    if len(normalized) != 1:
+    if not configs:
         return entry_points
 
-    prefix = next(iter(normalized))
+    # If any configuration is ambiguous, do not modify routes.
+    if any(not config.valid or config.prefix is None for config in configs):
+        return entry_points
+
+    def normalize_path(path: str) -> str:
+        normalized = "/" + path.strip("/")
+        return normalized or "/"
+
+    # Build normalized configurations so equivalent configurations
+    # discovered in different files are treated as one configuration.
+    normalized_configs = {
+        (
+            normalize_path(config.prefix),
+            tuple(
+                sorted(
+                    (
+                        normalize_path(path),
+                        method.upper() if method else None,
+                    )
+                    for path, method in config.excluded_routes
+                )
+            ),
+        )
+        for config in configs
+    }
+
+    # Multiple different configurations cannot safely be assigned
+    # to individual routes with the current cross-file analysis.
+    if len(normalized_configs) != 1:
+        return entry_points
+
+    prefix, exclusions = next(iter(normalized_configs))
+
     result: list[EntryPoint] = []
 
     for ep in entry_points:
@@ -224,12 +251,31 @@ def _apply_nestjs_global_prefixes(
             result.append(ep)
             continue
 
-        # Avoid applying the same prefix twice.
-        if ep.path == prefix or ep.path.startswith(prefix + "/"):
+        original_path = normalize_path(ep.path)
+        route_method = ep.method.upper()
+
+        # Check exclusions against the original route, before prefixing.
+        is_excluded = any(
+            original_path == excluded_path
+            and (
+                excluded_method is None
+                or excluded_method == "ALL"
+                or route_method == excluded_method
+            )
+            for excluded_path, excluded_method in exclusions
+        )
+
+        if is_excluded:
             result.append(ep)
             continue
 
-        path = prefix if ep.path == "/" else join_route(prefix, ep.path)
+        # NestJS applies the global prefix unconditionally.
+        # Do not skip routes that already contain the prefix.
+        path = (
+            prefix
+            if original_path == "/"
+            else join_route(prefix, original_path)
+        )
 
         result.append(
             replace(
