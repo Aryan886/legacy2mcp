@@ -10,6 +10,9 @@
 #     export SERVICE_CLIENT_KEY=/run/secrets/client.key
 #     export SERVICE_CA_BUNDLE=/run/secrets/service-ca.pem
 #     export SERVICE_WSSE_PASSWORD=...
+#     export SERVICE_WSSE_SIGNING_KEY=/run/secrets/wsse-client.key
+#     export SERVICE_WSSE_SIGNING_CERT=/run/secrets/wsse-client.crt
+#     export SERVICE_WSSE_SERVICE_CERT=/run/secrets/wsse-service.crt
 #     legacy2mcp inspect --config config.yaml   # dry-run: list the tools
 #     legacy2mcp run     --config config.yaml   # start the MCP server
 # ---------------------------------------------------------------------------
@@ -24,6 +27,11 @@ adapters:
     enabled: true
     config:
       wsdl_url: "https://service.example.com/LegacyService?wsdl"
+
+      # Optional endpoint override. Use this when the WSDL was generated
+      # against another host (for example a shared login server) but calls
+      # must go to your instance. The WSDL itself is left untouched.
+      # service_address: "https://service.example.com/LegacyService"
 
       auth:
         type: basic
@@ -51,6 +59,25 @@ adapters:
           username: "svc-mcp-readonly"
           password_env: "SERVICE_WSSE_PASSWORD"
           digest: false
+
+        # Optional XML Signature. Install legacy2mcp[wsse] first. The Body
+        # and Timestamp are signed with SHA-256; the UsernameToken is not.
+        # Signing authenticates content but does not encrypt it, so use TLS.
+        signature:
+          key_env: "SERVICE_WSSE_SIGNING_KEY"
+          cert_env: "SERVICE_WSSE_SIGNING_CERT"
+          # Optional, for an encrypted XML signing key. This is separate
+          # from the unencrypted private key required by Requests for mTLS.
+          # key_password_env: "SERVICE_WSSE_KEY_PASSWORD"
+          verify_response_signature: true
+          # Required while response verification is true. This is the
+          # service certificate, not our client signing certificate.
+          response_cert_env: "SERVICE_WSSE_SERVICE_CERT"
+          timestamp_ttl_seconds: 300
+          # Any service Timestamp is required to be signed and current.
+          # Set true to reject signed responses that omit a Timestamp.
+          require_response_timestamp: false
+          response_timestamp_clock_skew_seconds: 60
 
       # Safe by default: operations whose names look like writes
       # (Create*, Update*, Delete*, Cancel*, Submit*, Pay*, ...) are

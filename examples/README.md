@@ -9,7 +9,7 @@ is a terminal recording of `legacy2mcp init` against the REST demo below.
 |------|---------------|
 | [`soap/config.calculator.yaml`](soap/config.calculator.yaml) | Minimal config against the bundled demo Calculator service (localhost) |
 | [`soap/config.calculator.docker.yaml`](soap/config.calculator.docker.yaml) | Same, but wired for `docker compose` service names |
-| [`soap/config.template.yaml`](soap/config.template.yaml) | **Production-shaped template**: a legacy SOAP service with basic auth, mutual TLS, WS-Security UsernameToken, an explicit operation allowlist, and audit logging |
+| [`soap/config.template.yaml`](soap/config.template.yaml) | **Production-shaped template**: a legacy SOAP service with basic auth, mutual TLS, WS-Security UsernameToken and XML Signature, an explicit operation allowlist, and audit logging |
 | [`soap/run_mock_calculator.py`](soap/run_mock_calculator.py) | Starts the in-process demo SOAP service on `http://127.0.0.1:8123/calculator` |
 | [`soap/orders.wsdl`](soap/orders.wsdl) + [`soap/mock_orders_service.py`](soap/mock_orders_service.py) | Sample "Orders" service with read (`GetOrder`, `ListOrders`, `GetInventory`) and write (`CreateOrder`, `CancelOrder`) operations, for seeing the write-gate in action |
 | [`soap/config.orders.yaml`](soap/config.orders.yaml) | Points at the local mock Orders service above |
@@ -95,6 +95,68 @@ legacy2mcp inspect --config examples/queue/config.template.yaml
 
 The adapter never creates a queue, so declare `order-events` on the broker
 first (for example from the RabbitMQ management UI) before calling a tool.
+
+## Queues and topics (JMS)
+
+| File | What it shows |
+|------|---------------|
+| [`jms/config.template.yaml`](jms/config.template.yaml) | **Production-shaped template**: allowlisted JMS queues and topics over STOMP, read-only browse tools, send tools kept off until `allow_write_operations: true`, and audit logging |
+
+```bash
+pip install "legacy2mcp[jms]"
+export ORDERS_JMS_URL=stomp://user:***@localhost:61613
+legacy2mcp inspect --config examples/jms/config.template.yaml
+```
+
+The adapter does not create destinations; declare `order-events` and the
+others on the broker first. Topics are send-only.
+## Queues (IBM MQ)
+
+| File | What it shows |
+|------|---------------|
+| [`ibmmq/config.template.yaml`](ibmmq/config.template.yaml) | **Production-shaped template**: IBM MQ queues browsed without removing anything, put tools kept off until `allow_write_operations: true`, credentials from environment variables, and TLS through the channel's SSLCIPH |
+
+```bash
+pip install "legacy2mcp[ibmmq]"   # plus IBM's MQ client libraries
+export MQ_USER=app MQ_PASSWORD=passw0rd
+legacy2mcp inspect --config examples/ibmmq/config.template.yaml
+```
+
+The adapter never creates a queue or a queue manager, so define `ORDERS.IN`
+on `QM1` first. For a local queue manager to try it against, IBM's developer
+container publishes `QM1` with the `DEV.APP.SVRCONN` channel and an `app` user.
+
+## Topics (Kafka)
+
+| File | What it shows |
+|------|---------------|
+| [`kafka/config.template.yaml`](kafka/config.template.yaml) | **Production-shaped template**: Kafka topics peeked without committing anything, publish tools kept off until `allow_write_operations: true`, and bootstrap servers and SASL credentials from environment variables |
+
+```bash
+pip install "legacy2mcp[kafka]"
+export ORDERS_KAFKA_BOOTSTRAP=localhost:9092 KAFKA_USER=svc-orders KAFKA_PASSWORD=...
+legacy2mcp inspect --config examples/kafka/config.template.yaml
+```
+
+The adapter never creates a topic, so create `orders.events` on the cluster
+first. A peek moves no consumer group, so it is safe on a topic that live
+consumers read.
+
+## Key-value stores (Redis)
+
+| File | What it shows |
+|------|---------------|
+| [`redis/config.template.yaml`](redis/config.template.yaml) | **Production-shaped template**: allowlisted key patterns with read-only `get_`/`ttl_` tools, write tools kept off until `allow_write_operations: true` and the key's own `writes: true`, and audit logging |
+
+```bash
+pip install "legacy2mcp[redis]"
+docker run -d --rm -p 6379:6379 redis:7-alpine   # a local server to try it on
+export APP_REDIS_URL=redis://localhost:6379/0
+legacy2mcp inspect --config examples/redis/config.template.yaml
+```
+
+The adapter never scans for keys: only the patterns listed in the config are
+reachable, and the model only ever fills their `{placeholders}`.
 
 ## SAP RFC / BAPI
 

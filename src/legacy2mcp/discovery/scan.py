@@ -39,6 +39,9 @@ _DB_DRIVER_DIALECT = {
     "oracledb": "oracle",
     "cx_Oracle": "oracle",
     "sqlite3": "sqlite",
+    "pymysql": "mysql",
+    "MySQLdb": "mysql",
+    "mysql": "mysql",  # mysql.connector
 }
 
 # The backend part of a SQLAlchemy URL scheme ("postgresql" in "postgresql+psycopg2://").
@@ -48,6 +51,8 @@ _DB_URL_DIALECT = {
     "mssql": "mssql",
     "oracle": "oracle",
     "sqlite": "sqlite",
+    "mysql": "mysql",
+    "mariadb": "mysql",
 }
 _ENGINE_FACTORIES = {"create_engine", "create_async_engine"}
 

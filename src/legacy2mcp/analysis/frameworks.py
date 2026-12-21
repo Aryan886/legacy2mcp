@@ -15,6 +15,7 @@ from pathlib import Path
 PY_FRAMEWORKS = {"flask", "fastapi", "django", "celery"}
 JS_FRAMEWORKS = {"express": "express", "next": "nextjs"}
 JAVA_FRAMEWORKS = {
+    "io.ktor": "ktor",
     "spring-boot": "spring",
     "spring-web": "spring",
     "spring-webmvc": "spring",

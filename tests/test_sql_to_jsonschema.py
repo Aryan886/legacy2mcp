@@ -4,12 +4,12 @@ from legacy2mcp.schema.sql_to_jsonschema import param_type_to_jsonschema, sql_ty
 
 
 def test_integer_types_map_to_integer():
-    for t in ("integer", "bigint", "smallint", "INT", "int8"):
+    for t in ("integer", "bigint", "smallint", "INT", "int8", "mediumint"):
         assert sql_type_to_jsonschema(t) == {"type": "integer"}
 
 
 def test_numeric_types_map_to_number():
-    for t in ("numeric", "decimal", "NUMBER", "double precision"):
+    for t in ("numeric", "decimal", "NUMBER", "double precision", "double"):
         assert sql_type_to_jsonschema(t) == {"type": "number"}
 
 

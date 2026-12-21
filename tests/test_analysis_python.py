@@ -544,3 +544,128 @@ def test_rq_enqueue_and_fstring_urls():
         ("queue", ""), ("http_out", "https://api.translator.example.com/translate?to={}"),
         ("http_out", "https://api.example.org/v1?q={}"),
     ]
+
+
+def test_flask_add_url_rule_and_method_view():
+    result = _analyze("app.py", """
+        from flask import Blueprint, Flask
+        from flask.views import MethodView
+
+        app = Flask(__name__)
+        bp = Blueprint("items", __name__, url_prefix="/api")
+
+        def health():
+            return "ok"
+
+        def submit_form():
+            return "saved"
+
+        class ItemAPI(MethodView):
+            def get(self):
+                return []
+
+        class ItemDetailAPI(MethodView):
+            def get(self, item_id):
+                return {}
+
+            def delete(self, item_id):
+                return ""
+
+        app.add_url_rule("/health", view_func=health)
+        app.add_url_rule("/submit", "submit", submit_form, methods=["POST"])
+        bp.add_url_rule("/items", view_func=ItemAPI.as_view("item_api"))
+        detail_view = ItemDetailAPI.as_view("item_detail")
+        bp.add_url_rule("/items/<int:item_id>", view_func=detail_view, methods=["GET", "DELETE"])
+    """)
+    assert "flask" in result.frameworks
+    routes = [(ep.method, ep.path, ep.handler) for ep in result.entry_points]
+    assert routes == [
+        ("GET", "/health", "app.py::health"),
+        ("POST", "/submit", "app.py::submit_form"),
+        ("ANY", "/api/items", "app.py::ItemAPI"),
+        ("GET", "/api/items/{item_id}", "app.py::ItemDetailAPI"),
+        ("DELETE", "/api/items/{item_id}", "app.py::ItemDetailAPI"),
+    ]
+
+
+def test_flask_method_view_pipeline_resolution(tmp_path):
+    from legacy2mcp.analysis.pipeline import run_analysis
+
+    (tmp_path / "app.py").write_text("""from flask import Flask
+from flask.views import MethodView
+
+app = Flask(__name__)
+
+class ItemAPI(MethodView):
+    def get(self):
+        return []
+
+    def post(self, name: str):
+        return {"name": name}
+
+    def delete(self):
+        return ""
+
+class DetailAPI(MethodView):
+    def get(self, item_id: int):
+        return {"id": item_id}
+
+    def delete(self, item_id: int):
+        return ""
+
+def ping():
+    return "pong"
+
+app.add_url_rule("/items", view_func=ItemAPI.as_view("items"))
+detail = DetailAPI.as_view("detail")
+app.add_url_rule("/items/<int:item_id>", view_func=detail, methods=["GET"])
+app.add_url_rule("/ping", view_func=ping)
+""", encoding="utf-8")
+
+    analysis = run_analysis(tmp_path)
+    routes = [(ep.method, ep.path, ep.handler) for ep in analysis.entry_points]
+    assert routes == [
+        ("DELETE", "/items", "app.py::ItemAPI.delete"),
+        ("GET", "/items", "app.py::ItemAPI.get"),
+        ("POST", "/items", "app.py::ItemAPI.post"),
+        ("GET", "/items/{item_id}", "app.py::DetailAPI.get"),
+        ("GET", "/ping", "app.py::ping"),
+    ]
+
+
+def test_template_string_sql_classification():
+    result = _analyze("queries.py", """
+        def f(cursor, t, uid):
+            cursor.execute(f"DELETE FROM {t}")
+            cursor.execute(f"DELETE FROM orders WHERE user_id = {uid}")
+            cursor.execute("SELECT * FROM users WHERE id = {}".format(uid))
+    """)
+    effects = result.module.functions[0].side_effects
+    assert [(e.kind, e.op, e.detail) for e in effects] == [
+        ("db", "write", "DELETE"),
+        ("db", "write", "orders"),
+        ("db", "read", "users"),
+    ]
+
+
+def test_route_keyword_path_literal_only():
+    result = _analyze("app.py", """
+        from flask import Flask
+
+        app = Flask(__name__)
+        PATH = "/dyn"
+
+        @app.route(rule="/orders", methods=["POST"])
+        def orders():
+            return "ok"
+
+        @app.get(path="/items")
+        def items():
+            return "ok"
+
+        @app.route(rule=PATH)
+        def dyn():
+            return "ok"
+    """)
+    names = sorted(e.name for e in result.entry_points)
+    assert names == ["GET /items", "POST /orders"]

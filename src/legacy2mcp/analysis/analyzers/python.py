@@ -235,7 +235,7 @@ def classify_call(call: ast.Call, name: str, imports: _Imports) -> SideEffect | 
     if last in _MONGO_WRITE:
         return effect("db", "write", segs[-2] if len(segs) > 1 else "")
     if last in {"execute", "executemany"} and _DB_RECEIVER_HINT.search(receiver):
-        sql = _str_const(call.args[0]) if call.args else None
+        sql = _str_template(call.args[0]) if call.args else None
         parsed = sql_effect(sql) if sql else None
         if parsed:
             return effect("db", parsed[0], parsed[1], verb=parsed[2])
@@ -523,7 +523,10 @@ class PythonAnalyzer:
             if eps or mounts:
                 result.frameworks.add("django")
 
-        result.entry_points.extend(self._call_entry_points(tree, source.rel, imports))
+        call_eps = self._call_entry_points(tree, source.rel, imports, prefixes)
+        if any(ep.framework == "flask" for ep in call_eps):
+            result.frameworks.add("flask")
+        result.entry_points.extend(call_eps)
         return result
 
     # -- frameworks ---------------------------------------------------------
@@ -596,6 +599,14 @@ class PythonAnalyzer:
 
     # -- entry points ---------------------------------------------------------
 
+    @staticmethod
+    def _route_methods(keywords: list[ast.keyword], default: str) -> list[str]:
+        """Extract uppercase HTTP methods from a `methods=[...]` keyword, or `[default]`."""
+        for kw in keywords:
+            if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
+                return [m.upper() for m in (_str_const(e) for e in kw.value.elts) if m] or [default]
+        return [default]
+
     def _decorator_entry_points(self, func, qualname, rel, imports, prefixes) -> list[EntryPoint]:
         eps: list[EntryPoint] = []
         handler = f"{rel}::{qualname}"
@@ -610,15 +621,14 @@ class PythonAnalyzer:
             attr, receiver = segs[-1], raw_name.rsplit(".", 1)[0] if "." in raw_name else ""
 
             # Flask / FastAPI routes
-            if call and attr in ("route", *HTTP_METHODS) and receiver and call.args and _str_const(call.args[0]) is not None:
-                raw_path = _str_const(call.args[0]) or ""
-                if attr == "route":
-                    methods = ["GET"]
-                    for kw in call.keywords:
-                        if kw.arg == "methods" and isinstance(kw.value, (ast.List, ast.Tuple)):
-                            methods = [m.upper() for m in (_str_const(e) for e in kw.value.elts) if m] or ["GET"]
-                else:
-                    methods = [attr.upper()]
+            path_arg = None
+            if call and attr in ("route", *HTTP_METHODS) and receiver:
+                # Flask's `route(rule=...)` / FastAPI's `get(path=...)` keyword forms
+                kw_name = "rule" if attr == "route" else "path"
+                path_arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == kw_name), None)
+            if path_arg is not None and _str_const(path_arg) is not None:
+                raw_path = _str_const(path_arg) or ""
+                methods = self._route_methods(call.keywords, "GET") if attr == "route" else [attr.upper()]
                 framework = "fastapi" if any(t.startswith("fastapi") for t in imports.map.values()) else "flask"
                 path = normalize_path(join_route(prefixes.get(receiver, ""), raw_path))
                 for method in methods:
@@ -659,16 +669,70 @@ class PythonAnalyzer:
                 )
         return eps
 
-    def _call_entry_points(self, tree: ast.Module, rel: str, imports: _Imports) -> list[EntryPoint]:
+    def _call_entry_points(
+        self,
+        tree: ast.Module,
+        rel: str,
+        imports: _Imports,
+        prefixes: dict[str, str] | None = None,
+    ) -> list[EntryPoint]:
         """Entry points registered by a call rather than a decorator."""
+        as_view_vars: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                callee = dotted(node.value.func) or ""
+                if callee.endswith(".as_view"):
+                    cls_target = callee[: -len(".as_view")]
+                    if cls_target and "()" not in cls_target:
+                        for target_node in node.targets:
+                            if isinstance(target_node, ast.Name):
+                                as_view_vars[target_node.id] = cls_target
+
         eps: list[EntryPoint] = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             name = dotted(node.func) or ""
             last = name.split(".")[-1]
+            receiver = name.rsplit(".", 1)[0] if "." in name else ""
+            # Flask app.add_url_rule(rule, endpoint=None, view_func=None, ...)
+            if last == "add_url_rule" and receiver:
+                kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+                raw_path = _str_const(node.args[0] if node.args else kwargs.get("rule"))
+                view = kwargs.get("view_func") or (node.args[2] if len(node.args) >= 3 else None)
+                if raw_path is None or view is None:
+                    continue
+                if isinstance(view, ast.Call) and (dotted(view.func) or "").endswith(".as_view"):
+                    target = (dotted(view.func) or "")[: -len(".as_view")]
+                    is_as_view = True
+                else:
+                    raw_view = dotted(view)
+                    if raw_view and raw_view in as_view_vars:
+                        target = as_view_vars[raw_view]
+                        is_as_view = True
+                    else:
+                        target = raw_view
+                        is_as_view = False
+                if not target or "()" in target or "[]" in target:
+                    continue
+                local = target if "." not in target and target not in imports.map else None
+                handler = f"{rel}::{local}" if local else imports.qualify(target)
+                path = normalize_path(join_route((prefixes or {}).get(receiver, ""), raw_path))
+                for method in self._route_methods(node.keywords, "ANY" if is_as_view else "GET"):
+                    eps.append(
+                        EntryPoint(
+                            kind="http_route",
+                            framework="flask",
+                            handler=handler,
+                            file=rel,
+                            line=node.lineno,
+                            name=f"{method} {path}",
+                            method=method,
+                            path=path,
+                        )
+                    )
             # scheduler.add_job(func, "cron", ...)
-            if last == "add_job" and node.args:
+            elif last == "add_job" and node.args:
                 target = dotted(node.args[0])
                 if target and "()" not in target:
                     eps.append(EntryPoint(kind="scheduled_job", framework="apscheduler",

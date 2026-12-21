@@ -6,7 +6,7 @@ schema, not hand-maintained in config, so `jsonschema.validate()` can
 reject malformed calls before any SQL is executed.
 
 Column type names come straight from each dialect's introspection
-query (Postgres/SQL Server information_schema.columns.data_type,
+query (Postgres/SQL Server/MySQL information_schema.columns.data_type,
 Oracle ALL_TAB_COLUMNS.DATA_TYPE) and are matched case-insensitively.
 Anything unrecognized falls back to "string" -- permissive rather than
 silently dropping a column, mirroring the XSD mapper's fallback.
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
-# SQL type name (lowercased, as reported by Postgres/SQL Server
+# SQL type name (lowercased, as reported by Postgres/SQL Server/MySQL
 # information_schema or Oracle ALL_TAB_COLUMNS) -> (json_type, format).
 _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     # integers
@@ -28,6 +28,8 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "int8": ("integer", None),
     "bigint": ("integer", None),
     "tinyint": ("integer", None),
+    "mediumint": ("integer", None),
+    "recid": ("integer", None),
     # fixed/floating point
     "numeric": ("number", None),
     "decimal": ("number", None),
@@ -37,6 +39,9 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "float4": ("number", None),
     "float8": ("number", None),
     "double precision": ("number", None),
+    "double": ("number", None),
+    "binary_float": ("number", None),
+    "binary_double": ("number", None),
     "money": ("number", None),
     # text
     "character varying": ("string", None),
@@ -53,8 +58,10 @@ _SQL_TYPE_MAP: dict[str, tuple[str, str | None]] = {
     "nclob": ("string", None),
     # boolean
     "boolean": ("boolean", None),
+    "pl/sql boolean": ("boolean", None),
     "bool": ("boolean", None),
     "bit": ("boolean", None),
+    "logical": ("boolean", None),
     # dates / times
     "date": ("string", "date"),
     "time": ("string", "time"),

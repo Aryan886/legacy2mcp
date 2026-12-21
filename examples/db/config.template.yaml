@@ -1,15 +1,16 @@
 # ---------------------------------------------------------------------------
 # Production-shaped template: exposing a legacy database to an AI agent
-# as an MCP server. Dialect can be "postgres", "mssql", "oracle", or
-# "sqlite" -- the adapter and safety model are the same across all four;
-# only the driver and a couple of SQL dialect details differ under the hood.
+# as an MCP server. Dialect can be "postgres", "access", "mssql", "oracle",
+# "sqlite", "mysql" (MySQL and MariaDB), "db2" (Db2 LUW), "teradata", "firebird",
+# "sqlanywhere", "openedge", or "sybase" (SAP ASE) -- the adapter and safety model are the
+# same across all dialects; only the driver and SQL dialect details differ under the hood.
 #
 # No arbitrary SQL from the LLM, ever: it can only call select_<table> /
 # insert_<table> for tables explicitly listed below, or a query_<name>
 # tool whose SQL you write here -- the LLM only ever supplies the
 # placeholder values a query's `params` declare, never SQL text.
 #
-#     pip install "legacy2mcp[db-postgres]"   # or db-mssql / db-oracle; sqlite needs no extra
+#     pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase
 #     export ORDERS_DB_DSN=...
 #     legacy2mcp inspect --config config.yaml   # dry-run: list the tools
 #     legacy2mcp run     --config config.yaml   # start the MCP server
@@ -24,7 +25,7 @@ adapters:
     type: db
     enabled: true
     config:
-      dialect: postgres  # postgres | mssql | oracle | sqlite
+      dialect: postgres  # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase
 
       # Connection string / DSN, read from this environment variable at
       # startup -- never put it in this file.
@@ -32,6 +33,13 @@ adapters:
       #   mssql:    an ODBC connection string (pyodbc)
       #   oracle:   an oracledb-style DSN ("user/pass@host:port/service")
       #   sqlite:   the path to the database file ("/var/lib/app/legacy.db")
+      #   mysql:    "mysql://user:pass@host:3306/dbname" (add ?ssl_ca=/path/ca.pem
+      #             to verify the server's certificate)
+      #   db2:      "DATABASE=LEGACY;HOSTNAME=db;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=..."
+      #   teradata: '{"host": "td.internal", "user": "app", "password": "..."}' (teradatasql JSON)
+      #   firebird: "inet://user:pass@host:3050/path/to/database.fdb"
+      #   sqlanywhere: "UID=app;PWD=secret;Host=db.example:2638;DBN=legacy"
+      #   sybase:   an ODBC connection string for the SAP ASE ODBC driver or FreeTDS
       dsn_env: "ORDERS_DB_DSN"
 
       # Safe by default: insert_<table> and any query below marked

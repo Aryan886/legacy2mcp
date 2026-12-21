@@ -67,7 +67,7 @@ PDF, or send to a colleague.
 Python with Flask, FastAPI, Django, Celery, click and typer. JavaScript and
 TypeScript with Express and Next.js (pages and app router), BullMQ,
 node-cron and commander. legacy2mcp also wraps existing **SOAP/WSDL services,
-databases (Postgres, SQL Server, Oracle, SQLite), REST APIs and plain websites**
+databases (Postgres, SQL Server, Oracle, SQLite, MySQL/MariaDB), REST APIs and plain websites**
 directly, with the same safety model.
 
 ## Frequently asked questions

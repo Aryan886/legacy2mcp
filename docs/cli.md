@@ -10,10 +10,20 @@ pip install legacy2mcp
 ```
 
 Optional extras: `legacy2mcp[analyze]` for codebase analysis, `legacy2mcp[ai]`
-for AI enrichment, and `legacy2mcp[db-postgres]` / `[db-mssql]` / `[db-oracle]`
-for database drivers (SQLite needs none). legacy2mcp is also published to the
+for AI enrichment, and `legacy2mcp[db-postgres]` / `[db-mssql]` / `[db-oracle]` /
+`[db-mysql]` / `[db-access]` for database drivers (SQLite needs none). legacy2mcp is also published to the
 [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers?search=io.github.OWASP/legacy2mcp)
 as `io.github.OWASP/legacy2mcp`.
+
+## Getting started
+
+```bash
+legacy2mcp start    # asks what you have (codebase, WSDL, REST API, website) and runs the right command
+legacy2mcp doctor   # checks Python, extras and drivers; prints the exact fix for anything missing
+legacy2mcp doctor --config config.yaml   # also checks that a config loads and validates
+```
+
+`doctor` exits 1 only for problems that stop legacy2mcp working (old Python, missing core packages, a config that doesn't load). Missing optional extras are warnings.
 
 ## Generate a config automatically
 
@@ -51,12 +61,27 @@ documents, download and review a reduced local spec with `discover --openapi-fil
 generated endpoint list before `inspect` or `run`, rather than exposing
 thousands of tools to a client.
 
+For Swagger 2.0, both `init --rest-url` and `discover --openapi-file` read
+the properties of an `in: body` object when `consumes` includes `application/json`.
+An operation's `consumes` overrides the document-wide list. If a body property
+shares a name with a path or query parameter, only the path or query parameter
+is kept because the tool takes one argument per name.
+
 FHIR servers use a CapabilityStatement rather than OpenAPI by default. See
 [Connect a FHIR server](connecting/fhir.md) for a tested HAPI FHIR R4 example,
 the current discovery limitation, and a small read-only endpoint allowlist.
 
+For MuleSoft APIs, see [Connect a MuleSoft API](connecting/mulesoft.md) for
+the OpenAPI discovery workflow, RAML limitations, and tested-system details.
+
+Salesforce orgs describe their SOAP API in a WSDL generated per org, and publish
+no OpenAPI document at all. See
+[Connect a Salesforce org](connecting/salesforce.md) for what `init --wsdl-url`
+produces from a Salesforce WSDL, the session URL and auth handling, and a
+reviewed read-only allowlist.
+
 A live database has a flag of its own (no menu entry): `--db-dialect`
-(`postgres`, `mssql`, `oracle` or `sqlite`) with `--db-dsn-env`, the environment
+(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `teradata`, `firebird`, `sqlanywhere`, `openedge`, or `sybase`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
 [A live database](#a-live-database---db-dialect) below.
 
@@ -215,7 +240,7 @@ A few things worth knowing:
   still produces real contract entries, but `init --from-contract` skips
   them with a clear TODO rather than pretending they work: a stored
   procedure is called by listing it under a `db` adapter's `procedures:` by
-  hand (Postgres only so far, see [configuration.md](configuration.md)).
+  hand (Postgres, SQL Server and Oracle so far, see [configuration.md](configuration.md)).
   Same reason `discover`'s auto-demo (above) has nothing to launch for a
   contract made up only of those -- it says so and just exits with the
   contract already written, rather than failing the whole command.
@@ -268,8 +293,8 @@ legacy2mcp init --db-dialect postgres --db-dsn-env LEGACY_DB_DSN --db-schema sal
 ```
 
 `init --db-dialect` reads the schema's base tables and their columns from
-the database's system catalog (`information_schema.tables` on Postgres and
-SQL Server, `user_tables` / `all_tables` on Oracle, `sqlite_master` on
+the database's system catalog (`information_schema.tables` on Postgres,
+SQL Server and MySQL/MariaDB, `user_tables` / `all_tables` on Oracle, `sqlite_master` on
 SQLite) and writes a starter
 `type: db` config: every table `operations: [select]`, with
 `allow_write_operations: false`. No row of any table is selected, and
@@ -279,10 +304,15 @@ nothing is written to the database.
   DSN is read from it once and never written: the config's `dsn_env` is
   that variable's name, and a connection error names the variable, not the
   DSN. For SQLite the DSN is the path to the database file, which is opened
-  read-only.
+  read-only. For MySQL/MariaDB it is a URL,
+  `mysql://user:password@host:3306/database`, and the session is set read
+  only.
 - `--db-schema` picks the schema (Oracle: the owner); the default is
-  `public` on Postgres, `dbo` on SQL Server and your own schema on Oracle.
-  Each table in the config gets that `schema`. Leave it out for SQLite: a
+  `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle and
+  SAP ASE (the connecting user as owner), and
+  the DSN's database on MySQL/MariaDB (where a schema is a database).
+  Each table in the config gets that `schema` (Oracle: written as typed,
+  matched in upper case). Leave it out for SQLite: a
   database file has the one schema, `main`.
 - `--db-tables a,b` takes only the tables named (matched without case);
   a name that isn't a base table of the schema is an error. Views are

@@ -20,6 +20,8 @@ def test_detects_languages_and_skips_non_source(tmp_path):
     _touch(tmp_path, "web/index.ts")
     _touch(tmp_path, "web/util.mjs")
     _touch(tmp_path, "src/Main.java")
+    _touch(tmp_path, "routes/Routes.kt")
+    _touch(tmp_path, "build.gradle.kts")
     _touch(tmp_path, "README.md")
     result = walk(tmp_path)
     assert {(f.rel, f.language) for f in result.files} == {
@@ -27,6 +29,8 @@ def test_detects_languages_and_skips_non_source(tmp_path):
         ("web/index.ts", "typescript"),
         ("web/util.mjs", "javascript"),
         ("src/Main.java", "java"),
+        ("routes/Routes.kt", "kotlin"),
+        ("build.gradle.kts", "kotlin"),
     }
     assert result.excluded == {}
 

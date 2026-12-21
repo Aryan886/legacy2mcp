@@ -76,8 +76,8 @@ def test_contract_from_stored_procedures_wraps_connection_failure():
 
 
 def test_contract_from_stored_procedures_rejects_unknown_dialect():
-    with pytest.raises(ContractError):
-        contract_from_stored_procedures("mysql", "dsn")
+    with pytest.raises(ContractError, match="Unknown DB dialect"):
+        contract_from_stored_procedures("nosuchdb", "dsn")
 
 
 def _oracle_catalog() -> sqlite3.Connection:

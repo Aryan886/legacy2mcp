@@ -91,7 +91,7 @@ def _db_config(db: DbFinding) -> tuple[dict, list[str]]:
         dialect = "postgres"
         todos.append(
             "Set adapters[0].config.dialect -- an ORM model was found but no "
-            "postgres/mssql/oracle/sqlite driver import or create_engine() URL, so the "
+            "postgres/mssql/oracle/mysql/sqlite driver import or create_engine() URL, so the "
             "dialect defaulted to 'postgres'."
         )
     elif dialect == "sqlite" and db.dialect_file:

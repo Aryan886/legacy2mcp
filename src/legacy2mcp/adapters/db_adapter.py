@@ -1,9 +1,9 @@
 """
 Database adapter.
 
-Points at a Postgres / SQL Server / Oracle / SQLite database and exposes two
-kinds of tools, both explicit opt-in -- there is no path from an LLM
-to arbitrary SQL, ever:
+Points at a Postgres / SQL Server / Oracle / SQLite / MySQL database and
+exposes two kinds of tools, both explicit opt-in -- there is no path from
+an LLM to arbitrary SQL, ever:
 
   1. Table tools (`select_<table>` / `insert_<table>`), one per
      allowlisted table in config. Columns are introspected from the
@@ -19,7 +19,7 @@ to arbitrary SQL, ever:
      also require `allow_write_operations: true`.
 
   3. Stored-procedure tools (`proc_<name>`), one per entry under
-     `procedures:` in config (Postgres only so far). The procedure's
+     `procedures:` in config (Postgres, SQL Server and Oracle so far). The procedure's
      parameters and their IN/OUT/INOUT modes are read from the live
      catalog; the LLM supplies values for the IN/INOUT ones only. Every
      procedure counts as a write unless config marks it `read_only`.
@@ -31,7 +31,9 @@ convention and executed through DbDialect.execute_named(), which
 handles the per-driver translation (see db_dialects.py). Rows beyond
 a table/query's `max_rows` are silently truncated, never raised as an
 error -- consistent with this being a safety cap, not a user-facing
-pagination feature.
+pagination feature. For table selects the dialect may also write the
+limit into the SQL (DbDialect.limit_select()), so the database stops
+early; the Python cap still applies either way.
 """
 
 from __future__ import annotations
@@ -252,8 +254,10 @@ class DbAdapter(BaseAdapter):
 
         tool_name = self._tool_name(f"proc_{procedure.name}")
         self._tool_index[tool_name] = ("procedure", (procedure, info))
-        # procedures: is postgres-only (see DbAdapterSettings), so "public" is the default schema.
-        qualified = f"{procedure.db_schema or 'public'}.{procedure.name}"
+        # Oracle has no fixed default schema: with none configured, the call
+        # resolves in the session's current schema and the name stands alone.
+        schema = procedure.db_schema or self.dialect.default_schema
+        qualified = f"{schema}.{procedure.name}" if schema else procedure.name
         return ToolDefinition(
             name=tool_name,
             description=procedure.description
@@ -302,16 +306,22 @@ class DbAdapter(BaseAdapter):
     ) -> list[dict[str, Any]]:
         limit = arguments.get("limit", table.max_rows)
         filters = {k: v for k, v in arguments.items() if k != "limit"}
+        # Defense in depth: filter names are interpolated into the SQL text, so
+        # never rely on upstream schema validation alone.
+        unknown = [k for k in filters if k not in allowed_names]
+        if unknown:
+            raise AdapterError(f"Table '{table.name}': column(s) {sorted(unknown)} are not selectable.")
 
         cols_sql = ", ".join(self.dialect.quote_ident(c) for c in allowed_names)
         qualified = self.dialect.qualify(table.name, table.db_schema)
-        sql = f"SELECT {cols_sql} FROM {qualified}"
+        sql = f"SELECT {cols_sql} FROM {qualified}"  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
         if filters:
             where = " AND ".join(f"{self.dialect.quote_ident(c)} = :{c}" for c in filters)
             sql += f" WHERE {where}"
 
-        rows = self.dialect.execute_named(conn, sql, filters)
         capped = min(limit, table.max_rows)
+        sql = self.dialect.limit_select(sql, capped)
+        rows = self.dialect.execute_named(conn, sql, filters)
         return rows[:capped]
 
     def _run_insert(
@@ -321,7 +331,7 @@ class DbAdapter(BaseAdapter):
         cols_sql = ", ".join(self.dialect.quote_ident(c) for c in cols)
         placeholders = ", ".join(f":{c}" for c in cols)
         qualified = self.dialect.qualify(table.name, table.db_schema)
-        sql = f"INSERT INTO {qualified} ({cols_sql}) VALUES ({placeholders})"
+        sql = f"INSERT INTO {qualified} ({cols_sql}) VALUES ({placeholders})"  # nosec B608 - identifiers are quoted/allowlisted; values are bound parameters
 
         self.dialect.execute_named(conn, sql, {c: arguments[c] for c in cols})
         return {"inserted": True}

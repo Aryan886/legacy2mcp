@@ -27,6 +27,7 @@ from legacy2mcp.config import Legacy2McpConfig
 
 SELECTIONS_SCHEMA = "legacy2mcp-selections/1"
 _PRIMITIVE = {"string", "integer", "number", "boolean"}
+_NOT_SENT = {"header", "cookie"}  # analysis locations that RestParamSettings.location rejects
 
 
 class GenerateError(Exception):
@@ -106,6 +107,12 @@ def _endpoint(tool: ToolProposal, analysis: Analysis, todos: list[str]) -> dict:
         if location == "form":
             todos.append(f"{tool.name}: '{name}' is a form field in the app; the REST adapter sends a JSON body -- confirm the app accepts JSON")
             location = "body"
+        if location in _NOT_SENT:
+            todos.append(f"{tool.name}: '{name}' is sent as an HTTP {location} in the app; "
+                         "a generated REST endpoint takes path, query and JSON body inputs only, "
+                         "so it is left out -- confirm the endpoint works without it")
+            review = True
+            continue
         if jtype not in _PRIMITIVE:
             todos.append(f"{tool.name}: parameter '{name}' is a structured {jtype} ({schema.get('description', '').split(' (')[0] or 'unknown shape'}); "
                          "list its fields as separate body params")

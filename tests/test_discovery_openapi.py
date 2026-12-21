@@ -116,6 +116,33 @@ def test_discover_maps_params_and_skips_header_location(monkeypatch):
     assert create_order_params["tags"].needs_review is True  # array type -- not one of our scalars
 
 
+def test_swagger2_body_uses_operation_consumes(monkeypatch):
+    spec = {
+        "swagger": "2.0",
+        "consumes": ["application/xml"],
+        "parameters": {
+            "Order": {"name": "order", "in": "body", "schema": {"properties": {"quantity": {"type": "integer"}}}}
+        },
+        "paths": {
+            "/orders": {
+                "parameters": [{"$ref": "#/parameters/Order"}],
+                "post": {"consumes": ["Application/JSON; charset=utf-8"]},
+                "put": {},
+            }
+        },
+    }
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: _FakeResponse(200, spec))
+
+    routes = {r.method: r for r in openapi.discover("https://api.example.com")}
+    assert [(p.name, p.location, p.type) for p in routes["POST"].params] == [("quantity", "body", "integer")]
+    assert routes["PUT"].params == []
+
+    spec["consumes"] = ["application/json"]
+    spec["paths"]["/orders"]["put"]["consumes"] = ["application/xml"]
+    routes = {r.method: r for r in openapi.discover("https://api.example.com")}
+    assert routes["PUT"].params == []
+
+
 def test_discover_reads_swagger2_parameter_types(monkeypatch):
     spec = {
         "swagger": "2.0",
@@ -143,6 +170,39 @@ def test_discover_reads_swagger2_parameter_types(monkeypatch):
     assert params["verbose"].needs_review is False
 
 
+def test_discover_reads_openapi31_nullable_type_lists(monkeypatch):
+    spec = {
+        "openapi": "3.1.0",
+        "paths": {
+            "/orders/{order_id}": {
+                "patch": {
+                    "operationId": "update_order",
+                    "parameters": [
+                        {"name": "order_id", "in": "path", "required": True, "schema": {"type": ["integer", "null"]}},
+                        {"name": "notify", "in": "query", "schema": {"type": ["null", "boolean"]}},
+                        {"name": "ref", "in": "query", "schema": {"type": ["string", "integer"]}},
+                    ],
+                    "requestBody": {
+                        "content": {"application/json": {"schema": {"properties": {"total": {"type": ["number", "null"]}}}}}
+                    },
+                }
+            }
+        },
+    }
+    monkeypatch.setattr(
+        "requests.get", lambda url, timeout, **kwargs: _FakeResponse(200, spec) if url.endswith("/openapi.json") else _FakeResponse(404)
+    )
+
+    routes = openapi.discover("https://api.example.com")
+    params = {p.name: p for p in routes[0].params}
+
+    assert (params["order_id"].type, params["order_id"].needs_review) == ("integer", False)
+    assert (params["notify"].type, params["notify"].needs_review) == ("boolean", False)
+    assert (params["total"].type, params["total"].needs_review) == ("number", False)
+    # Two real types is still a guess, so it stays a string flagged for review.
+    assert (params["ref"].type, params["ref"].needs_review) == ("string", True)
+
+
 def test_discover_resolves_dollar_ref_request_body(monkeypatch):
     # Mirrors the real Swagger Petstore spec: requestBody.schema is a
     # $ref to #/components/schemas/Pet rather than inline properties.
@@ -157,6 +217,77 @@ def test_discover_resolves_dollar_ref_request_body(monkeypatch):
     assert params["name"].location == "body"
     assert params["name"].required is True
     assert params["status"].required is False
+
+
+def test_discover_resolves_ref_request_body(monkeypatch):
+    # The whole requestBody can be a $ref to #/components/requestBodies/...,
+    # not only its schema.
+    spec = {
+        "paths": {"/pet": {"post": {"operationId": "addPet", "requestBody": {"$ref": "#/components/requestBodies/Pet"}}}},
+        "components": {
+            "requestBodies": {
+                "Pet": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Pet"}}}}
+            },
+            "schemas": REF_SPEC["components"]["schemas"],
+        },
+    }
+    monkeypatch.setattr(
+        "requests.get", lambda url, timeout, **kwargs: _FakeResponse(200, spec) if url.endswith("/openapi.json") else _FakeResponse(404)
+    )
+
+    routes = openapi.discover("https://api.example.com")
+    params = {p.name: p for p in routes[0].params}
+
+    assert sorted(params) == ["name", "status"]
+    assert params["name"].location == "body"
+    assert params["name"].required is True
+    assert params["status"].required is False
+
+
+def test_discover_reads_json_body_with_media_type_parameters(monkeypatch):
+    # Spring's APPLICATION_JSON_UTF8_VALUE gives `application/json;charset=UTF-8`;
+    # media types are case-insensitive too. Neither is a different body format.
+    spec = {
+        "paths": {
+            "/orders": {
+                "post": {
+                    "operationId": "createOrder",
+                    "requestBody": {
+                        "content": {
+                            "application/json;charset=UTF-8": {
+                                "schema": {"type": "object", "required": ["total"], "properties": {"total": {"type": "number"}}}
+                            }
+                        }
+                    },
+                }
+            },
+            "/notes": {
+                "post": {
+                    "operationId": "addNote",
+                    "requestBody": {"content": {"Application/JSON": {"schema": {"properties": {"text": {"type": "string"}}}}}},
+                }
+            },
+            "/upload": {
+                "post": {
+                    "operationId": "upload",
+                    "requestBody": {"content": {"application/xml": {"schema": {"properties": {"doc": {"type": "string"}}}}}},
+                }
+            },
+        }
+    }
+    monkeypatch.setattr(
+        "requests.get", lambda url, timeout, **kwargs: _FakeResponse(200, spec) if url.endswith("/openapi.json") else _FakeResponse(404)
+    )
+
+    routes = {r.name: r for r in openapi.discover("https://api.example.com")}
+
+    order = {p.name: p for p in routes["createOrder"].params}
+    assert sorted(order) == ["total"]
+    assert order["total"].location == "body"
+    assert order["total"].type == "number"
+    assert order["total"].required is True
+    assert [p.name for p in routes["addNote"].params] == ["text"]
+    assert routes["upload"].params == []
 
 
 def test_discover_resolves_ref_parameters(monkeypatch):

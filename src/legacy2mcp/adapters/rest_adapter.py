@@ -18,6 +18,7 @@ import logging
 import math
 import re
 from typing import Any
+from urllib.parse import quote
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.config import BasicAuthConfig, BearerAuthConfig, RestAdapterSettings, RestEndpointSettings
@@ -76,9 +77,9 @@ class RestAdapter(BaseAdapter):
         tools: list[ToolDefinition] = []
 
         for endpoint in self.settings.endpoints:
-            if endpoint.write and not self.settings.allow_write_operations:
+            if endpoint.is_write and not self.settings.allow_write_operations:
                 logger.info(
-                    "Skipping REST endpoint '%s' on adapter '%s': marked write=true and "
+                    "Skipping REST endpoint '%s' on adapter '%s': a write (write=true or a non-GET method) and "
                     "allow_write_operations is false.",
                     endpoint.name,
                     self.adapter_id,
@@ -121,8 +122,8 @@ class RestAdapter(BaseAdapter):
                 "adapter_id": self.adapter_id,
                 "rest_method": endpoint.method,
                 "rest_path": endpoint.path,
-                "write": endpoint.write,
-                "side_effect": "write" if endpoint.write else "read",
+                "write": endpoint.is_write,
+                "side_effect": "write" if endpoint.is_write else "read",
                 "confidence": endpoint.confidence,
                 "error_codes": endpoint.error_codes,
                 "param_enums": param_enums,
@@ -155,8 +156,12 @@ class RestAdapter(BaseAdapter):
             by_location[param_locations.get(key, "query")][key] = value
 
         path = endpoint.path
+        for key, value in by_location["path"].items():
+            if str(value) in ("", ".", ".."):
+                raise AdapterError(f"Invalid path parameter '{key}' for tool '{tool_name}': value must not be empty, '.' or '..'.")
         try:
-            path = path.format(**by_location["path"])
+            # Keep each value inside its own path segment (no extra "/", "?" or "#").
+            path = path.format(**{k: quote(str(v), safe="") for k, v in by_location["path"].items()})
         except KeyError as exc:
             raise AdapterError(f"Missing path parameter {exc} for tool '{tool_name}'.") from exc
 

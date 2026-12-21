@@ -24,9 +24,12 @@ this.
    from an environment variable named in `dsn_env`.
 5. **Row counts are capped** (`max_rows` per table/query) and enforced
    in the adapter after the query runs, as a safety cap against an
-   unexpectedly huge result set -- not a pagination feature.
+   unexpectedly huge result set -- not a pagination feature. Table
+   selects also send the cap to the database (`LIMIT`, `TOP`, `FIRST`
+   or `FETCH FIRST`) on every dialect except Oracle, which doesn't
+   yet.
 6. **Stored procedures are allowlisted by name in config, and the LLM
-   never names one** (Postgres only so far). Each entry under
+   never names one** (Postgres, SQL Server and Oracle so far). Each entry under
    `procedures:` is a fixed `proc_<name>` tool. Its name must be a plain
    identifier, must match exactly one routine in the live catalog (an
    overloaded name is refused), and is quoted and schema-qualified in the
@@ -35,14 +38,43 @@ this.
    procedure does, each one counts as a write and needs
    `allow_write_operations: true` unless config marks it `read_only:
    true`. A `read_only` call runs in a read-only transaction, so Postgres
-   refuses any table write the procedure attempts anyway -- though not
+   and Oracle refuse any table write the procedure attempts anyway -- though not
    every side effect (a sequence's `nextval()`, calls to other systems),
    so mark a procedure `read_only` only when you know what it does.
+   SQL Server has no read-only transaction, so a `read_only` call there
+   is rolled back instead of committed; a procedure that issues its own
+   `COMMIT` or reaches outside the database (linked servers, mail) can
+   still make a change stick. On SQL Server a parameter name goes into
+   the `EXEC` text unquoted (T-SQL can't delimit one), so only names made
+   of letters, digits and `_` are accepted. Oracle parameter names go into
+   the call's named notation unquoted for the same reason, with the same
+   rule. On Oracle too, a routine that issues its own `COMMIT` (which
+   ends the read-only transaction) or uses an autonomous transaction can
+   still make a change stick from a `read_only` call.
 7. **A SQLite file is opened read-only unless `allow_write_operations:
    true`.** With writes off, SQLite itself refuses any statement that
    would change the file, so a named query that writes without being
    marked `write: true` fails instead of running. The file is never
    created: a path that doesn't exist is an error.
+8. **A MySQL/MariaDB session is read-only unless
+   `allow_write_operations: true`.** It is set `READ ONLY` when it
+   opens, so the server refuses writes, DDL and temporary tables alike,
+   and a named query that writes without being marked `write: true`
+   fails instead of running. That is a session setting, so SQL that
+   switches it back would get past it: the guard is against a
+   mislabelled query, and the SQL itself stays yours to review. PyMySQL
+   sends one statement per call, so a query can't chain a second one
+   with `;`. Each statement commits on its own, so a failed one never
+   holds locks on the cached connection.
+9. **Access opens in read-only mode by default.** The dialect requests
+   ODBC `SQL_MODE_READ_ONLY` and sets the Microsoft Access driver's
+   `READONLY=TRUE` option. Microsoft's Access driver documentation says
+   `SQL_MODE_READ_ONLY` alone does not prevent updates, so enforce file
+   permissions (and the driver's file read-only setting) when writes must
+   be impossible. `allow_write_operations: true` opts into a writable
+   connection. Keep DSNs and credentials in the environment variable named
+   by `dsn_env`; pyodbc and the Microsoft Access ODBC driver are optional,
+   and the Microsoft driver is primarily available on Windows.
 
 What it does *not* do yet: no column-level data masking (if a column
 is allowlisted, its values are returned as-is), no query timeout
@@ -51,6 +83,28 @@ SQL Server / Oracle dialects have less real-world testing than
 Postgres (see `src/legacy2mcp/adapters/db_dialects.py`) -- review the
 generated `inspect` output against your actual schema before trusting
 it in production.
+
+## Cassandra / ScyllaDB adapter
+
+1. **No arbitrary CQL from the LLM, ever.** One `select_<table>` tool per allowlisted
+   table. The statement text is assembled from identifiers read out of
+   `system_schema`, and it is executed as a prepared statement, so the model
+   contributes bound values only -- never CQL text, a table name or a column name.
+2. **The whole partition key is required.** A read that leaves out a partition-key
+   column would need `ALLOW FILTERING` and a cluster-wide scan, so the tool's JSON
+   Schema rejects it before the adapter runs anything. The optional range is limited to
+   the first clustering column, the one shape CQL always accepts.
+3. **Read-only.** The adapter generates no write tools. `allow_write_operations` is
+   accepted for config consistency and has no effect: nothing in this adapter can
+   change state.
+4. **The password never lives in the config file.** `username` may sit in YAML; the
+   password is read from the environment variable named in `password_env`, handed to
+   the driver's auth provider, and never logged.
+5. **Row counts are capped** by `max_rows`, as the statement's `LIMIT` and again in the
+   adapter after the rows come back.
+
+What it does not do yet: no column-level data masking (an allowlisted column is
+returned as-is), no pagination state between calls, and no write support at all.
 
 ## Queue adapter (RabbitMQ)
 
@@ -96,9 +150,156 @@ it in production.
    messages name that variable, never the URL (which carries the
    password).
 
-What it does *not* do yet: Kafka and SQS, named exchanges, message
+What it does *not* do yet: SQS, named exchanges, message
 properties beyond `content_type`, `message_id` and persistence, and TLS
-options beyond what an `amqps://` URL gives pika by default.
+options beyond what an `amqps://` URL gives pika by default. IBM MQ and Kafka
+are the other brokers the adapter speaks: see
+[Queue adapter (IBM MQ)](#queue-adapter-ibm-mq) and
+[Queue adapter (Kafka)](#queue-adapter-kafka).
+
+## Queue adapter (IBM MQ)
+
+The same `queue` adapter speaks MQI to IBM MQ through `pymqi`
+(`broker: ibmmq`, `pip install "legacy2mcp[ibmmq]"`, plus IBM's MQ client
+libraries). The rules have the same shape as the RabbitMQ ones:
+
+1. **The model never names a queue or a queue manager.** Each queue listed
+   under `queues:` gets fixed `browse_<queue>` / `put_<queue>` tools, and the
+   queue manager, channel and listener come from config only, so no tool call
+   can reach anything else. Tool inputs use `additionalProperties: false`.
+2. **Putting is a write.** A put tool only exists when the adapter sets
+   `allow_write_operations: true`, and only for queues with `direction: write`
+   or `both`. The body is the tool's arguments as one JSON object, checked
+   against the queue's `fields` and capped at `max_body_bytes`. It goes out with
+   `MQPMO_NO_SYNCPOINT` and `MQFMT_STRING` at CCSID 1208 (UTF-8), so nothing is
+   left in an uncommitted unit of work. The adapter never creates a queue or a
+   queue manager.
+3. **Browse neither consumes nor redelivers.** The read tool opens the queue
+   with `MQOO_BROWSE` and reads with `MQGMO_BROWSE_FIRST` / `MQGMO_BROWSE_NEXT`.
+   No `MQGET` removes a message, no `MQGMO_SYNCPOINT` is set so no unit of work
+   starts, and no message is marked redelivered or has its backout count
+   changed. The messages come back as a snapshot: a live consumer can still take
+   one the instant after the browse reads it.
+4. **Credentials come from the environment.** `user_env` and `password_env`
+   name the variables; the values are read when a call is made and never appear
+   in config, logs or error messages. An error names the queue manager, the
+   listener and the channel, never the password.
+5. **TLS is per channel, not a URL.** `ssl_cipher_spec` sets the channel's
+   `SSLCIPH` on the MQCD; `ssl_key_repository_env` names the environment
+   variable holding the client key repository directory. The key repository's
+   own password, if it has one, stays MQ's to hold (its stash file or
+   `mqclient.ini`), not this adapter's. Certificate subject checking (`SSLPEER`)
+   is not exposed yet: the client validates the queue manager's certificate
+   against the key repository and nothing more.
+6. **Every call is bounded and closes what it opened.** One connection, one
+   operation, then the queue is closed and the connection disconnected, in a
+   worker thread so the event loop is never blocked. The first browse of a call
+   waits at most `timeout_seconds`; the TCP connect timeout is the MQ client's
+   own (`mqclient.ini`), not this adapter's.
+7. **Bodies are decoded as UTF-8.** The adapter does not ask for
+   `MQGMO_CONVERT`, so a message another application put in a different CCSID
+   comes back with replacement characters rather than being converted. Put JSON
+   as UTF-8 (which this adapter does) and this doesn't arise. Consuming for real
+   (a destructive get) is not offered.
+
+## Queue adapter (Kafka)
+
+The same `queue` adapter reads and writes Kafka topics through
+`confluent-kafka` (`broker: kafka`, `pip install "legacy2mcp[kafka]"`). Each
+queue `name` is a topic. The rules have the same shape as the RabbitMQ ones:
+
+1. **The model never names a topic.** Each topic listed under `queues:` gets
+   fixed `peek_<topic>` / `publish_<topic>` tools, and the brokers come from
+   config only, so no tool call can reach anything else. Tool inputs use
+   `additionalProperties: false`.
+2. **Publishing is a write.** A publish tool only exists when the adapter sets
+   `allow_write_operations: true`, and only for topics with `direction: write`
+   or `both`. The body is the tool's arguments as one JSON object, checked
+   against the queue's `fields` and capped at `max_body_bytes`. It is sent with
+   `acks=all` and waits at most `timeout_seconds` for the acknowledgement; a
+   delivery error or a timeout is an error, and on a timeout the unsent message
+   is purged so it doesn't go out after the call returns. The adapter checks the
+   topic exists first and sets `allow.auto.create.topics=false`, so it never
+   creates a topic.
+3. **Peek commits nothing and moves no consumer group.** The peek consumer gets
+   a fresh random `group.id` (`legacy2mcp-peek-<random>`), with auto commit and
+   offset storing off. It never calls `subscribe`, so it never joins a group and
+   no rebalance happens; it is `assign`ed each partition at
+   `max(low, high - max_messages)` and never calls `commit`. No group offsets are
+   stored, so real consumer groups keep their positions and their lag. A peek
+   removes nothing: Kafka messages stay until retention deletes them.
+4. **Every call is bounded.** It creates one client, does one operation, and
+   closes it, in a worker thread. Metadata, watermark reads and polling share
+   one `timeout_seconds` deadline, and a peek stops at the high watermarks it
+   read at the start, so a busy topic can't keep it reading.
+5. **Bootstrap servers and SASL secrets come from the environment.** `url_env`
+   names the variable holding the bootstrap servers; with a `SASL_*`
+   `security_protocol`, `user_env` and `password_env` name the variables
+   holding the user and password. The values are read when a call is made and
+   never appear in config. Error messages name the variable and the Kafka error
+   code, never the servers or the password, and librdkafka's own log lines go to
+   the `legacy2mcp.queue` logger at debug level with the bootstrap servers
+   replaced by `<bootstrap>`, not to stderr.
+
+What it does not do yet: keys or headers on a publish, a chosen partition,
+OAUTHBEARER or GSSAPI (Kerberos) login, custom CA or client certificate paths
+for `SSL` (librdkafka's defaults apply), and consuming for real (a committing
+consumer group).
+
+## JMS adapter
+
+The `jms` adapter reaches ActiveMQ and Artemis over STOMP. The model never
+supplies a queue or topic name: each destination in config gets fixed
+`browse_<name>` / `send_<name>` tools.
+
+1. **Allowlisted destinations only.** A destination name cannot come from a
+   tool argument, and tool inputs use `additionalProperties: false`. The
+   adapter builds `/queue/<name>` or `/topic/<name>` from config.
+2. **Sending is a write.** A send tool exists only when
+   `allow_write_operations: true` and the destination has `direction: write`
+   or `both`. Bodies are one JSON object checked against the destination's
+   `fields` and capped at `max_body_bytes`.
+3. **Browsing requeues.** `browse_` subscribes with `ack: client`, collects
+   up to `max_messages`, and disconnects without acknowledging. The broker
+   requeues unacknowledged messages, which can mark them `redelivered` and
+   count toward a delivery limit. The browse tool description says this; set
+   `browse: false` to drop the tool. Browsing topics is not offered because a
+   plain topic subscription only sees messages published after subscribing.
+4. **Bounded calls.** Each call opens its own STOMP connection, performs one
+   operation, and closes it. The connect handshake, browse wait, and send
+   receipt wait are each bounded by `timeout_seconds`; there are no
+   background consumers. A send reports success only after the broker's
+   `RECEIPT`, and surfaces a broker `ERROR` as `AdapterError`.
+5. **Credentials stay in the environment.** The STOMP URL, including any
+   username and password, is read from the variable named by `url_env` at
+   call time. Error messages name the variable and host, never the URL or
+   password. `stomp.py` is imported lazily and only installed with the `jms`
+   extra.
+
+## Redis adapter
+
+The `redis` adapter turns an allowlisted set of Redis keys into MCP tools. The
+model never supplies a key name: a key's `key_pattern` placeholders are the only
+arguments its tools accept, so `user:{id}:profile` can read `user:42:profile`
+and nothing else.
+
+- **Read-only by default.** `SET` and `DEL` exist only when the adapter has
+  `allow_write_operations: true` *and* that key has `writes: true`; `set_` is
+  only offered for `string` keys, `delete_` for any write-enabled key.
+- **No escape hatches.** `KEYS`, `SCAN`, `EVAL`, `CONFIG` and `FLUSH*` are not
+  implemented. Wildcards in a key pattern are rejected when the config loads,
+  because they could only ever match a literal key name here.
+- **Bounded reads.** A list or set read returns at most `max_items` (a key's own
+  cap can only lower the adapter's), a hash read returns at most `max_items`
+  fields, and every string, hash value, or list/set element is cut at
+  `max_value_bytes` with `truncated: true`. `SMEMBERS` and `HGETALL` still read
+  the whole set or hash server-side before the output is capped, so a very large
+  set or hash costs Redis work; prefer `list` keys where that matters.
+- **Secrets.** The URL comes from the environment variable named by `url_env`,
+  never from the YAML, and connection errors never echo it.
+- **Failures** surface as `AdapterError` with the Redis exception class name, not
+  a stack trace, and every call is audit-logged by the server core like any other
+  adapter's.
 
 ## GraphQL adapter
 
@@ -352,10 +553,42 @@ load -- only what's in the page's static HTML.
    field. `digest: false` sends PasswordText inside the TLS-protected SOAP
    envelope; `digest: true` sends Zeep's digest, nonce, and timestamp. Neither
    mode signs or encrypts the SOAP body. Confidentiality comes from TLS.
-8. **XML Signature is not in this first slice.** The adapter does not yet
-   sign outgoing SOAP messages or verify a WS-Security signature on a
-   response. Only the HTTPS server certificate is verified. Signature and
-   response-signature modes are deferred to the follow-up `xmlsec` PR.
+8. **XML Signature uses separate client and service certificates.** The
+   adapter signs the outgoing Body and a fresh Timestamp with the client key
+   and RSA-SHA256/SHA-256. When response verification is enabled, the service
+   certificate in `response_cert_env` is required and is the only trust anchor
+   for the response signature. A response signed with the client key is
+   rejected. Verification requires the signature to cover the exact unique
+   SOAP Body consumed by Zeep and permits only RSA-SHA256, SHA-256 digests,
+   and exclusive canonicalization. This is direct certificate pinning, not
+   X.509 chain or revocation validation. The signing key and certificate are
+   cryptographically matched while the client is built, so a wrong key
+   password or mismatched pair fails during inspection instead of on the
+   first call. The UsernameToken is not signed in this slice.
+9. **Response verification fails closed by default.** Unsigned, changed, or
+   incorrectly signed responses raise a clean adapter error. A service that
+   never signs responses needs the explicit
+   `verify_response_signature: false` compatibility setting; those responses
+   are then not authenticated by WS-Security. Empty HTTP 201/202 responses are
+   also rejected while verification is enabled because they carry no
+   signature. An unsigned SOAP Fault is rejected but identified as
+   unauthenticated with its bounded fault reason, rather than being mistaken
+   for an authenticated service response.
+10. **Signed response Timestamps are checked for freshness when present.** A
+    Timestamp must be unique, signed, timezone-aware, and contain one
+    `Created` and one `Expires`. Responses outside that interval are rejected
+    with a 60 second clock skew allowance by default. Body-only signatures
+    remain compatible; `require_response_timestamp: true` makes Timestamp
+    presence mandatory when replay age enforcement is required for every
+    response. If a Timestamp is present, it must be signed even when presence
+    is optional; an unsigned Timestamp next to a signed Body is rejected.
+11. **Signature is not encryption.** Signing authenticates the selected XML
+    elements but does not hide the request or response. TLS still supplies
+    confidentiality and verifies the HTTPS server identity. PasswordText is
+    rejected for plain-HTTP WSDL and service URLs, including redirects that
+    would downgrade HTTPS to HTTP. Non-SOAP WSDL bindings are hidden whenever
+    WS-Security is configured because Zeep does not run WS-Security hooks for
+    its HTTP bindings.
 
 ## The HTTP transport
 
@@ -421,16 +654,19 @@ allow/deny glob patterns, for every caller or per role (see
   anything with a role's token has that role. Don't expose the server to
   untrusted callers.
 - **The write-operation filter is a name heuristic, not semantic
-  analysis.** A WSDL operation named `ProcessRecord` that actually
-  deletes data would not be caught by the `_looks_like_write()` check.
-  Review `include_operations` / `exclude_operations` explicitly for
-  any adapter pointed at a system where a wrong call has real
-  consequences -- don't rely on the heuristic alone.
+  analysis.** A WSDL operation named `archiveRecord` or `purgeRecords`
+  that deletes data does not start with a write verb, so
+  `_looks_like_write()` does not catch it. The reverse also happens: a
+  read-only `ConvertTemperature` starts with `convert` and is hidden
+  until `allow_write_operations` is turned on. Review
+  `include_operations` / `exclude_operations` explicitly for any adapter
+  pointed at a system where a wrong call has real consequences -- don't
+  rely on the heuristic alone.
 - **No rate limiting.** A misbehaving or malicious caller can call a
   tool as fast as the underlying SOAP service allows.
-- **No WS-Security XML Signature yet.** UsernameToken and mutual TLS are
-  supported, but SOAP bodies are not signed or encrypted and response XML
-  signatures are not verified. This is the planned second slice of #127.
+- **No XML encryption.** WS-Security Signature authenticates the Body and
+  Timestamp, but it does not encrypt either message. The UsernameToken itself
+  is not included in the signed references in this slice.
 - **No encryption at rest for the audit log.** It's a plain JSONL
   file; arguments (which may include business data) are logged as-is.
   Point `security.audit.path` somewhere with appropriate file
@@ -440,13 +676,13 @@ allow/deny glob patterns, for every caller or per role (see
 ## Data flow and privacy
 
 - **No telemetry.** legacy2mcp collects no usage data and phones home to nothing. Every network call it makes is one you configured it to make — verified by checking every outbound HTTP call site in the source before writing this sentence.
-- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url`, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, queue and JMS calls go to the broker in your `url_env`, and SAP calls go to the application host in the environment variable named by `ashost_env`.
+- **Adapter calls go exactly where you pointed them, nowhere else.** SOAP calls go to your `wsdl_url` for the WSDL and to the service address it declares or your configured `service_address` override, DB calls go to your `dsn_env` connection, REST calls go to your `base_url`, RabbitMQ queue calls go to the broker in your `url_env`, IBM MQ queue calls go to the queue manager, channel and listener in your config, and SAP calls go to the application host in the environment variable named by `ashost_env`.
 - **`legacy2mcp init`'s discovery calls are scoped to what you gave it.** The WSDL path only contacts the URL you passed. The REST path probes the usual OpenAPI/Swagger locations under that URL. `--webpage-url` crawls same-site pages from the URL you passed, bounded by `--max-pages` and `--max-depth`; `--html-file` reads the file you passed and makes no network call. `--db-dialect` connects to the DSN in the environment variable named by `--db-dsn-env` and reads only the system catalog (table and column names); it selects no rows, writes nothing, and records the variable's name, never the DSN. Both the REST and webpage paths follow HTTP redirects, so a server that redirects can send a request to another host. The GitHub/source-code path clones the repo you specify and parses it locally with `ast` — nothing from it is ever executed.
 - **The optional LLM-assist step sends only already-detected, ambiguous fragments — never your repo.** It only runs on the GitHub/source-code path of `legacy2mcp init`, only if you provide an API key, and only sends the specific route names/paths/params the static scan already flagged as ambiguous, not a dump of your source. Skip it entirely with `--scan-only`.
 - **`legacy2mcp discover` reads local files, except `--stored-procs` and `--webpage-url`.** Postman, OpenAPI, HAR, queue and `--html-file` sources never touch the network — they read a file you passed. `--stored-procs` connects to the DSN in the env var you named, the same way the `db` adapter does, only to read the procedure/function catalog. `--webpage-url` fetches the URL you passed and same-site pages linked from it, following HTTP redirects. No raw secret or sampled value is ever written into the resulting `contract.yaml` — see [docs/security.md](security.md).
-- **Secrets never live in `config.yaml`.** Passwords, DSNs, broker URLs and API tokens are all referenced by environment-variable name (`password_env`, `dsn_env`, `url_env`, `token_env`) and read at runtime — the YAML stays safe to commit.
+- **Secrets never live in `config.yaml`.** Passwords, DSNs, broker URLs, MQ user names and passwords, key repository paths and API tokens are all referenced by environment-variable name (`password_env`, `dsn_env`, `url_env`, `token_env`, `user_env`, `ssl_key_repository_env`) and read at runtime — the YAML stays safe to commit.
 - **The audit log stays local and is not encrypted at rest.** Every tool call is appended as one JSON line to `security.audit.path`. Arguments are logged as-is — there's no PII redaction; see [docs/security.md](security.md) for the full list of what the audit log does and doesn't do.
-
 
 ## Reporting a vulnerability
 

@@ -30,7 +30,7 @@ SIDE_EFFECT_KINDS = ("db", "http_out", "email", "payment", "queue", "file", "aut
 RISK_LEVELS = ("read_only", "low_risk_write", "high_risk")
 
 # Entry-point kinds the flow tracer (M3) starts from.
-ENTRY_POINT_KINDS = ("http_route", "cli_command", "scheduled_job", "message_handler")
+ENTRY_POINT_KINDS = ("http_route", "cli_command", "scheduled_job", "message_handler", "stored_procedure")
 
 
 @dataclass
@@ -43,13 +43,17 @@ class SideEffect:
     verb: str = ""  # the operation: SQL verb (DELETE) or method name (destroy, refunds.create -> create)
 
 
+VALID_PARAM_LOCATIONS = ("path", "query", "body", "form", "header", "cookie")
+
+
 @dataclass
 class Param:
     name: str
     type: str | None = None  # annotation as written, if any
     required: bool = True
-    # Where a caller supplies it, when known: "path" | "query" | "body" | "form".
-    # None for a plain function parameter that isn't an HTTP input.
+    # Where a caller supplies it, when known: one of VALID_PARAM_LOCATIONS
+    # ("path" | "query" | "body" | "form" | "header" | "cookie").
+    # None for a plain function parameter that isn't an HTTP input (unlocated).
     location: str | None = None
 
 
