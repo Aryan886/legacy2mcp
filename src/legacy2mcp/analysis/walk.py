@@ -42,6 +42,10 @@ LANGUAGE_BY_EXT = {
     ".exs": "elixir",
     ".scala": "scala",
     ".sbt": "scala",
+
+
+    ".rb": "ruby",
+    ".rake": "ruby",
 }
 
 # Files with no extension that are still source: Play's route table lives at

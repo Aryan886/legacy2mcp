@@ -43,6 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `conf/routes` and `conf/*.routes` as a route table. Two fixture apps
   (`play_shop`, `akka_shop`) and their golden files, 21 snippet tests, and
   the limits written down in `docs/analyze.md`.
+- **Ruby analyzer** (#64): `legacy2mcp analyze` reads Rails and Sinatra codebases
+  offline with `tree-sitter-ruby`. Rails routes come from `config/routes.rb`
+  (`resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes,
+  nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra
+  routes from `get "/x" do … end` blocks, plus ActiveJob/Sidekiq `perform`, Rake
+  tasks and `whenever` schedules. Side effects cover ActiveRecord reads and writes,
+  raw SQL, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer,
+  queue hand-offs, file writes, ActiveStorage `attach` and Devise auth, and a refund
+  inside a service object still makes its route high-risk. `before_action` and
+  `skip_before_action` filters become the route's middleware, so the
+  "no authentication detected" note follows what the controller actually applies.
+  No Ruby toolchain is needed and nothing in the scanned repo is executed.
 
 ## [0.9.0] - 2026-12-20
 

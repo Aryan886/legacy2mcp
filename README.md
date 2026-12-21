@@ -202,6 +202,14 @@ See a [sample report from a real open-source app](docs/sample-report/).
   `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries;
   dynamic job lists and callback closures are not inferred.
 
+- **Ruby:** Rails `config/routes.rb` (`resources`/`resource` with
+  `only:`/`except:`, `namespace`/`scope`, nested resources, `member`/
+  `collection`), Sinatra routes, ActiveJob/Sidekiq `perform`, Rake tasks and
+  `whenever` schedules; ActiveRecord, raw SQL, `Net::HTTP`/Faraday/HTTParty/
+  RestClient, Stripe/Braintree, ActionMailer, `perform_later`/`perform_async`,
+  `File` writes and Devise auth. Install the optional parser with
+  `pip install "legacy2mcp[analyze]"`.
+
 - **Oracle PL/SQL:** Package procedures and functions, ORDS REST
   handlers, Oracle Scheduler and legacy `DBMS_JOB` jobs.
 
