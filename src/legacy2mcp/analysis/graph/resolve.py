@@ -99,7 +99,12 @@ class Resolver:
         """Resolve a call name to `<file>::<qualname>`, or None."""
         if "::" in name:
             # An exact registered key: its file or function name may hold `()` or `[]`.
-            return name if name in self.functions else None
+            if name in self.functions:
+                return name
+            if "/" in name or "." not in name:
+                return None
+            # A Ruby constant path (`Admin::OrdersController.index`) carries no
+            # file part, so it falls through to the normal resolution below.
         if "()" in name or "[]" in name:
             return None
         if name.startswith("plsql:"):
