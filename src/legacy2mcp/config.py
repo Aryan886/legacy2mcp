@@ -1658,6 +1658,8 @@ class GrpcAdapterSettings(BaseModel):
     # host:port, no URL scheme.
     target: str
     # A FileDescriptorSet built with `protoc --descriptor_set_out --include_imports`.
+    # load_config resolves a relative path against the config file's folder;
+    # a settings object built directly resolves it against the working directory.
     descriptor_set: str = Field(min_length=1)
     # Plaintext needs this explicit opt-in; TLS is the default.
     insecure: bool = False
@@ -1679,6 +1681,14 @@ class GrpcAdapterSettings(BaseModel):
                 f"target {value!r} must be host:port with no URL scheme, e.g. "
                 f"'banking.example.com:443'"
             )
+        return value
+
+    @field_validator("descriptor_set")
+    @classmethod
+    def _descriptor_set_has_no_nul(cls, value: str) -> str:
+        # No filesystem accepts one, and pathlib raises ValueError, not OSError.
+        if "\x00" in value:
+            raise ValueError("descriptor_set must not contain a NUL character")
         return value
 
     @field_validator("timeout_seconds")
@@ -2022,6 +2032,17 @@ def load_config(path: str) -> Legacy2McpConfig:
                     f_val = auth_cfg.get("file")
                     if f_val and not Path(f_val).is_absolute():
                         auth_cfg["file"] = str((config_dir / f_val).resolve())
+            if adapter.type == "grpc":
+                d_val = adapter.config.get("descriptor_set")
+                # A NUL is left for GrpcAdapterSettings to refuse: resolve()
+                # would raise a bare ValueError on it here.
+                if (
+                    isinstance(d_val, str)
+                    and d_val
+                    and "\x00" not in d_val
+                    and not Path(d_val).is_absolute()
+                ):
+                    adapter.config["descriptor_set"] = str((config_dir / d_val).resolve())
         return cfg
     except ValidationError as exc:
         problems = "; ".join(

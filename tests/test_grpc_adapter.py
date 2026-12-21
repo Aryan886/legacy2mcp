@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -20,6 +22,7 @@ from legacy2mcp.config import (
     Legacy2McpConfig,
     SecurityConfig,
     ServerConfig,
+    load_config,
 )
 
 # The grpc extra is optional: without it this module is skipped and the
@@ -27,6 +30,7 @@ from legacy2mcp.config import (
 pytest.importorskip("grpc")
 
 import grpc  # noqa: E402
+from google.protobuf.descriptor_pb2 import FieldDescriptorProto as _FIELD  # noqa: E402
 
 from legacy2mcp.adapters.grpc_adapter import GrpcAdapter, is_read_method  # noqa: E402
 from legacy2mcp.capabilities import summarize_capabilities  # noqa: E402
@@ -35,6 +39,7 @@ from tests.grpc_test_service import (  # noqa: E402
     LEGACY_SERVICE,
     SERVICE,
     AccountServer,
+    file_descriptor,
     well_known_files,
     write_descriptor_set,
 )
@@ -386,8 +391,11 @@ def test_streaming_methods_fail_startup(descriptor_set, method, flags):
 
 def test_hidden_write_must_still_exist(descriptor_set):
     adapter = _adapter(descriptor_set, operations=[_op("DeleteEverything")])
-    with pytest.raises(AdapterError, match=f"{SERVICE}/DeleteEverything"):
+    with pytest.raises(AdapterError) as info:
         adapter.discover_tools()
+    assert str(info.value) == (
+        f"Adapter 'bank': service '{SERVICE}' has no method 'DeleteEverything'."
+    )
 
 
 def test_describe_capabilities_shows_side_effect_only(descriptor_set):
@@ -440,14 +448,742 @@ def test_hidden_write_is_rejected_by_invoke(descriptor_set, server, tool):
 
 def test_missing_method_fails_startup(descriptor_set):
     adapter = _adapter(descriptor_set, operations=[{"service": SERVICE, "method": "GetNothing"}])
-    with pytest.raises(AdapterError, match=f"{SERVICE}/GetNothing"):
+    with pytest.raises(AdapterError) as info:
         adapter.discover_tools()
+    assert str(info.value) == f"Adapter 'bank': service '{SERVICE}' has no method 'GetNothing'."
+    assert info.value.__cause__ is None
+
+
+@pytest.mark.parametrize("service", ["bank.MissingService", "bank.Account", "other.AccountService"])
+def test_missing_service_fails_startup(descriptor_set, service):
+    # bank.Account exists, but as a message, not a service.
+    adapter = _adapter(descriptor_set, operations=[{"service": service, "method": "GetAccount"}])
+    with pytest.raises(AdapterError) as info:
+        adapter.discover_tools()
+    assert str(info.value) == f"Adapter 'bank': service '{service}' is not in descriptor_set."
+    assert info.value.__cause__ is None
 
 
 def test_unreadable_descriptor_set_is_a_clear_error(tmp_path):
     adapter = _adapter(tmp_path / "missing.protoset")
     with pytest.raises(AdapterError, match="descriptor_set"):
         adapter.discover_tools()
+
+
+# --- descriptor sets --------------------------------------------------------
+
+
+def _write_set(path: Path, files: list[Any]) -> Path:
+    from google.protobuf import descriptor_pb2
+
+    path.write_bytes(descriptor_pb2.FileDescriptorSet(file=files).SerializeToString())
+    return path
+
+
+def _bank_files() -> dict[str, Any]:
+    """bank.proto and its imports, by name: empty, timestamp, bank."""
+    return {
+        "empty": well_known_files()[0],
+        "timestamp": well_known_files()[1],
+        "bank": file_descriptor(),
+    }
+
+
+def _altered_bank() -> Any:
+    """A different file that is also named bank/bank.proto."""
+    altered = file_descriptor()
+    altered.message_type.add(name="Extra")
+    return altered
+
+
+def _load_error(path: Path) -> AdapterError:
+    adapter = _adapter(path)
+    with pytest.raises(AdapterError) as info:
+        adapter.discover_tools()
+    assert info.value.__cause__ is None
+    assert adapter._channel is None
+    return info.value
+
+
+def test_descriptor_set_loads_without_a_server(descriptor_set):
+    # Nothing listens on the target, and reflection is never asked:
+    # discovery comes from the file alone.
+    assert [tool.name for tool in _adapter(descriptor_set).discover_tools()] == ["bank_GetAccount"]
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(["empty", "timestamp", "bank"])))
+def test_files_load_in_any_order(tmp_path, server, order):
+    files = _bank_files()
+    path = _write_set(tmp_path / "shuffled.protoset", [files[name] for name in order])
+    adapter = _adapter(
+        path, target=server.target, operations=[_op("GetAccount"), _op("GetServerTime")]
+    )
+    try:
+        assert [t.name for t in adapter.discover_tools()] == [
+            "bank_GetAccount",
+            "bank_GetServerTime",
+        ]
+        result = asyncio.run(adapter.invoke("bank_GetServerTime", {}))
+    finally:
+        adapter.close()
+    assert result == {"now": "2026-01-01T00:00:00Z"}
+
+
+def test_a_dependency_chain_loads_in_reverse_order(tmp_path):
+    from google.protobuf import descriptor_pb2
+
+    def chain_file(name: str, *deps: str) -> Any:
+        proto = descriptor_pb2.FileDescriptorProto(
+            name=f"{name}.proto", package=name, syntax="proto3"
+        )
+        proto.dependency.extend(f"{dep}.proto" for dep in deps)
+        proto.message_type.add(name="M")
+        return proto
+
+    top = chain_file("top", "mid", "base")
+    top.message_type[0].field.add(
+        name="mid",
+        number=1,
+        type=_FIELD.TYPE_MESSAGE,
+        label=_FIELD.LABEL_OPTIONAL,
+        type_name=".mid.M",
+    )
+    top.service.add(name="S").method.add(name="GetM", input_type=".top.M", output_type=".base.M")
+    path = _write_set(
+        tmp_path / "chain.protoset", [top, chain_file("mid", "base"), chain_file("base")]
+    )
+    adapter = _adapter(path, operations=[{"service": "top.S", "method": "GetM"}])
+    assert [t.name for t in adapter.discover_tools()] == ["bank_GetM"]
+
+
+@pytest.mark.parametrize(
+    ("dropped", "missing"),
+    [("timestamp", "google/protobuf/timestamp.proto"), ("empty", "google/protobuf/empty.proto")],
+)
+def test_a_missing_import_is_named(tmp_path, dropped, missing):
+    files = _bank_files()
+    del files[dropped]
+    path = _write_set(tmp_path / "partial.protoset", list(files.values()))
+    assert str(_load_error(path)) == (
+        f"Adapter 'bank': descriptor_set '{path}' is missing '{missing}', which "
+        f"'bank/bank.proto' imports. Rebuild it with protoc --include_imports."
+    )
+
+
+def test_an_import_cycle_is_reported(tmp_path):
+    from google.protobuf import descriptor_pb2
+
+    a = descriptor_pb2.FileDescriptorProto(name="a.proto", dependency=["b.proto"])
+    b = descriptor_pb2.FileDescriptorProto(name="b.proto", dependency=["a.proto"])
+    path = _write_set(tmp_path / "cycle.protoset", [*well_known_files(), file_descriptor(), a, b])
+    assert str(_load_error(path)) == (
+        f"Adapter 'bank': descriptor_set '{path}' has an import cycle among these files: "
+        f"'a.proto', 'b.proto'. protoc refuses import cycles, so this set was not built by "
+        f"protoc. Rebuild it with protoc --include_imports."
+    )
+
+
+def test_a_file_with_an_unknown_type_is_a_clear_error(tmp_path):
+    # Every import is present, but the file names a type none of them declares.
+    files = _bank_files()
+    files["bank"].message_type[0].field.add(
+        name="ghost",
+        number=99,
+        type=_FIELD.TYPE_MESSAGE,
+        label=_FIELD.LABEL_OPTIONAL,
+        type_name=".bank.Ghost",
+    )
+    path = _write_set(tmp_path / "broken.protoset", list(files.values()))
+    assert str(_load_error(path)) == (
+        f"Adapter 'bank': descriptor_set '{path}' could not be loaded (file 'bank/bank.proto'). "
+        f"Rebuild it with protoc --include_imports."
+    )
+
+
+def test_bytes_that_are_not_a_descriptor_set_are_a_clear_error(tmp_path):
+    path = tmp_path / "garbage.protoset"
+    path.write_bytes(b"\xff\xff\xff")
+    assert str(_load_error(path)) == (
+        f"Adapter 'bank': descriptor_set '{path}' is not a FileDescriptorSet."
+    )
+
+
+def test_an_identical_duplicate_file_is_used_once(tmp_path):
+    files = _bank_files()
+    path = _write_set(
+        tmp_path / "dup.protoset",
+        [files["bank"], files["empty"], files["timestamp"], file_descriptor(), files["empty"]],
+    )
+    assert [t.name for t in _adapter(path).discover_tools()] == ["bank_GetAccount"]
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        # Both copies would load on their own; the second must not be dropped silently.
+        ["empty", "timestamp", "bank", "altered"],
+        ["altered", "empty", "timestamp", "bank"],
+        # An import is missing too: the duplicate is reported first.
+        ["altered", "bank", "empty"],
+    ],
+)
+def test_two_different_files_with_one_name_are_refused(tmp_path, layout):
+    files = {**_bank_files(), "altered": _altered_bank()}
+    path = _write_set(tmp_path / "conflict.protoset", [files[name] for name in layout])
+    assert str(_load_error(path)) == (
+        f"Adapter 'bank': descriptor_set '{path}' has two different files named "
+        f"'bank/bank.proto'. Rebuild it with protoc --include_imports."
+    )
+
+
+# The duplicate checks again under each protobuf runtime: the runtime is
+# fixed at import time, so each one gets a fresh interpreter.
+_DUPLICATES_SCRIPT = """
+import sys
+from pathlib import Path
+
+from google.protobuf.internal import api_implementation
+
+from legacy2mcp.adapters.base import AdapterError
+from legacy2mcp.adapters.grpc_adapter import GrpcAdapter
+from legacy2mcp.config import GrpcAdapterSettings
+from tests.test_grpc_adapter import _altered_bank, _bank_files, _config, _write_set
+
+assert api_implementation.Type() == sys.argv[1], api_implementation.Type()
+tmp = Path(sys.argv[2])
+files = _bank_files()
+
+def discover(name, layout):
+    path = _write_set(tmp / name, layout)
+    adapter = GrpcAdapter("bank", GrpcAdapterSettings.model_validate(_config(path)))
+    return path, [tool.name for tool in adapter.discover_tools()]
+
+_, tools = discover("same.protoset", [files["bank"], *files.values()])
+assert tools == ["bank_GetAccount"], tools
+
+for layout in (
+    [*files.values(), _altered_bank()],
+    [_altered_bank(), files["bank"], files["empty"]],
+):
+    try:
+        path, tools = discover("conflict.protoset", layout)
+    except AdapterError as exc:
+        expected = (
+            f"Adapter 'bank': descriptor_set '{tmp / 'conflict.protoset'}' has two different "
+            f"files named 'bank/bank.proto'. Rebuild it with protoc --include_imports."
+        )
+        assert str(exc) == expected, str(exc)
+        assert exc.__cause__ is None
+    else:
+        raise AssertionError(f"conflicting duplicate loaded: {tools}")
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("runtime", ["upb", "python"])
+def test_duplicate_files_under_each_protobuf_runtime(tmp_path, runtime):
+    env = {**os.environ, "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": runtime}
+    result = subprocess.run(
+        [sys.executable, "-c", _DUPLICATES_SCRIPT, runtime, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+# Malformed descriptor sets. upb refuses most of these when a file is
+# added; the pure-Python runtime accepts some silently, raises IndexError
+# or KeyError on others, and loops forever on a negative field number. The
+# adapter checks first, so both give the same controlled error. Each case
+# is (build the set's bytes, expected text after "descriptor_set '<path>' ");
+# None means the set loads.
+
+_REBUILD = "Rebuild it with protoc --include_imports."
+_NUMBER_RULE = "field numbers are 1 to 536870911, excluding 19000 to 19999."
+_BANK_FILE = "has an invalid file 'bank/bank.proto'"
+_NOT_UTF8 = f"has a string that is not valid UTF-8. {_REBUILD}"
+
+
+def _bank_set(change: Any = None) -> bytes:
+    """The bank set, with `change(bank_file)` applied to bank.proto first."""
+    from google.protobuf import descriptor_pb2
+
+    bank = file_descriptor()
+    if change is not None:
+        change(bank)
+    return descriptor_pb2.FileDescriptorSet(file=[*well_known_files(), bank]).SerializeToString()
+
+
+def _message(bank: Any, name: str) -> Any:
+    return next(m for m in bank.message_type if m.name == name)
+
+
+def _set_number(number: int) -> Any:
+    def change(bank: Any) -> None:
+        _message(bank, "GetAccountRequest").field[0].number = number
+
+    return change
+
+
+def _number_error(number: int) -> str:
+    return (
+        f"{_BANK_FILE}: field 'account_id' in 'bank.GetAccountRequest' has invalid number "
+        f"{number}; {_NUMBER_RULE} {_REBUILD}"
+    )
+
+
+def _rename_bank(name: str) -> Any:
+    def change(bank: Any) -> None:
+        bank.name = name
+
+    return change
+
+
+def _add_import(name: str) -> Any:
+    def change(bank: Any) -> None:
+        bank.dependency.append(name)
+
+    return change
+
+
+def _index(kind: str, index: int) -> Any:
+    def change(bank: Any) -> None:
+        getattr(bank, kind).append(index)
+
+    return change
+
+
+def _oneof_index(index: int) -> Any:
+    def change(bank: Any) -> None:
+        # AccountQuery declares two oneofs (indexes 0 and 1).
+        [iban] = [f for f in _message(bank, "AccountQuery").field if f.name == "iban"]
+        iban.oneof_index = index
+
+    return change
+
+
+def _nested_field_zero(bank: Any) -> None:
+    inner = _message(bank, "GetAccountRequest").nested_type.add(name="Inner")
+    inner.field.add(name="z", number=0, type=_FIELD.TYPE_INT32, label=_FIELD.LABEL_OPTIONAL)
+
+
+def _file_extension_zero(bank: Any) -> None:
+    bank.extension.add(
+        name="ext",
+        number=0,
+        type=_FIELD.TYPE_INT32,
+        label=_FIELD.LABEL_OPTIONAL,
+        extendee=".bank.Account",
+    )
+
+
+def _nested_extension_zero(bank: Any) -> None:
+    _message(bank, "Account").extension.add(
+        name="inner_ext",
+        number=0,
+        type=_FIELD.TYPE_INT32,
+        label=_FIELD.LABEL_OPTIONAL,
+        extendee=".bank.Account",
+    )
+
+
+def _duplicate_number(bank: Any) -> None:
+    _message(bank, "GetAccountRequest").field.add(
+        name="other", number=1, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
+    )
+
+
+def _duplicate_name(bank: Any) -> None:
+    _message(bank, "GetAccountRequest").field.add(
+        name="account_id", number=9, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
+    )
+
+
+def _hostile_field_name(bank: Any) -> None:
+    field = _message(bank, "GetAccountRequest").field[0]
+    field.name = "a\nFORGED b"
+    field.number = 0
+
+
+def _replace_once(data: bytes, old: bytes, new: bytes) -> bytes:
+    """Swap one string for another of the same length, so the wire format
+    (every length prefix) stays intact and only the UTF-8 is wrong."""
+    assert data.count(old) == 1 and len(old) == len(new)
+    return data.replace(old, new)
+
+
+def _invalid_utf8_file_name() -> bytes:
+    return _replace_once(_bank_set(), b"bank/bank.proto", b"bank/ban\xff.proto")
+
+
+def _invalid_utf8_import() -> bytes:
+    data = _bank_set(_add_import("extra/dep.proto"))
+    return _replace_once(data, b"extra/dep.proto", b"extra/de\xff.proto")
+
+
+def _corrupt_wire() -> bytes:
+    # Cut short inside the last file: a broken wire format with nothing to
+    # do with UTF-8, so both runtimes report it as DecodeError.
+    return _bank_set()[:-3]
+
+
+def _unicode_names(bank: Any) -> None:
+    # A non-ASCII file name, and an import of one: empty.proto is renamed to
+    # match in _unicode_set.
+    bank.name = "bank/caf\u00e9.proto"
+    bank.dependency[0] = "google/protobuf/\u00e9mpty.proto"
+
+
+def _unicode_set() -> bytes:
+    from google.protobuf import descriptor_pb2
+
+    empty, timestamp = well_known_files()
+    empty.name = "google/protobuf/\u00e9mpty.proto"
+    bank = file_descriptor()
+    assert bank.dependency[0] == "google/protobuf/empty.proto"
+    _unicode_names(bank)
+    return descriptor_pb2.FileDescriptorSet(file=[bank, timestamp, empty]).SerializeToString()
+
+
+def _unicode_set_with_bad_number() -> bytes:
+    from google.protobuf import descriptor_pb2
+
+    files = descriptor_pb2.FileDescriptorSet.FromString(_unicode_set())
+    bank = files.file[0]
+    _message(bank, "GetAccountRequest").field[0].number = 0
+    return files.SerializeToString()
+
+
+def _empty_set() -> bytes:
+    return b""
+
+
+def _unnamed_set() -> bytes:
+    return _bank_set(_rename_bank(""))
+
+
+MALFORMED_CASES: dict[str, tuple[Any, str | None]] = {
+    "empty set": (
+        _empty_set,
+        "has no files. Build it with protoc --descriptor_set_out --include_imports.",
+    ),
+    "unnamed file": (_unnamed_set, f"has a file with no name (file 3). {_REBUILD}"),
+    "newline in file name": (
+        lambda: _bank_set(_rename_bank("bank/bank\n.proto")),
+        f"has a file name with a control character (file 3). {_REBUILD}",
+    ),
+    "NUL in file name": (
+        lambda: _bank_set(_rename_bank("bank/bank\x00.proto")),
+        f"has a file name with a control character (file 3). {_REBUILD}",
+    ),
+    "corrupt wire format": (_corrupt_wire, "is not a FileDescriptorSet."),
+    "invalid UTF-8 in a file name": (_invalid_utf8_file_name, _NOT_UTF8),
+    "invalid UTF-8 in an import": (_invalid_utf8_import, _NOT_UTF8),
+    "non-ASCII file and import names are valid": (_unicode_set, None),
+    "non-ASCII file name in an error": (
+        _unicode_set_with_bad_number,
+        "has an invalid file 'bank/caf\u00e9.proto': field 'account_id' in "
+        f"'bank.GetAccountRequest' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
+    ),
+    "empty import name": (
+        lambda: _bank_set(_add_import("")),
+        f"{_BANK_FILE}: an import has no name or a control character. {_REBUILD}",
+    ),
+    "control character in import": (
+        lambda: _bank_set(_add_import("evil\n.proto")),
+        f"{_BANK_FILE}: an import has no name or a control character. {_REBUILD}",
+    ),
+    "public_dependency past the end": (
+        lambda: _bank_set(_index("public_dependency", 2)),
+        f"{_BANK_FILE}: public_dependency index 2 is out of range. {_REBUILD}",
+    ),
+    "public_dependency negative": (
+        lambda: _bank_set(_index("public_dependency", -1)),
+        f"{_BANK_FILE}: public_dependency index -1 is out of range. {_REBUILD}",
+    ),
+    "weak_dependency past the end": (
+        lambda: _bank_set(_index("weak_dependency", 7)),
+        f"{_BANK_FILE}: weak_dependency index 7 is out of range. {_REBUILD}",
+    ),
+    "oneof_index past the end": (
+        lambda: _bank_set(_oneof_index(2)),
+        f"{_BANK_FILE}: field 'iban' in 'bank.AccountQuery' has oneof_index 2, which is out "
+        f"of range. {_REBUILD}",
+    ),
+    "oneof_index negative": (
+        lambda: _bank_set(_oneof_index(-1)),
+        f"{_BANK_FILE}: field 'iban' in 'bank.AccountQuery' has oneof_index -1, which is out "
+        f"of range. {_REBUILD}",
+    ),
+    **{
+        f"field number {number}": (
+            lambda number=number: _bank_set(_set_number(number)),
+            _number_error(number),
+        )
+        for number in (0, -1, -(2**31), 2**29, 19000, 19999)
+    },
+    **{
+        f"field number {number} is valid": (
+            lambda number=number: _bank_set(_set_number(number)),
+            None,
+        )
+        for number in (1, 18999, 20000, 2**29 - 1)
+    },
+    "nested message field number 0": (
+        lambda: _bank_set(_nested_field_zero),
+        f"{_BANK_FILE}: field 'z' in 'bank.GetAccountRequest.Inner' has invalid number 0; "
+        f"{_NUMBER_RULE} {_REBUILD}",
+    ),
+    "file extension number 0": (
+        lambda: _bank_set(_file_extension_zero),
+        f"{_BANK_FILE}: extension 'ext' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
+    ),
+    "message extension number 0": (
+        lambda: _bank_set(_nested_extension_zero),
+        f"{_BANK_FILE}: extension 'inner_ext' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
+    ),
+    "duplicate field number": (
+        lambda: _bank_set(_duplicate_number),
+        f"{_BANK_FILE}: 'bank.GetAccountRequest' has two fields numbered 1. {_REBUILD}",
+    ),
+    "duplicate field name": (
+        lambda: _bank_set(_duplicate_name),
+        f"{_BANK_FILE}: 'bank.GetAccountRequest' has two fields named 'account_id'. {_REBUILD}",
+    ),
+    "name from inside a file is escaped": (
+        lambda: _bank_set(_hostile_field_name),
+        f"{_BANK_FILE}: field 'a\\nFORGED b' in 'bank.GetAccountRequest' has invalid number 0; "
+        f"{_NUMBER_RULE} {_REBUILD}",
+    ),
+}
+
+
+def check_malformed_case(tmp_dir: Path, case: str) -> None:
+    """Load one MALFORMED_CASES set; assert its error, or that it loads."""
+    build, expected = MALFORMED_CASES[case]
+    path = tmp_dir / f"case-{sorted(MALFORMED_CASES).index(case)}.protoset"
+    path.write_bytes(build())
+    if expected is None:
+        # GetServerTime also needs empty.proto and timestamp.proto resolved.
+        operations = [_op("GetAccount"), _op("GetServerTime")]
+        adapter = GrpcAdapter(
+            "bank", GrpcAdapterSettings.model_validate(_config(path, operations=operations))
+        )
+        tools = [t.name for t in adapter.discover_tools()]
+        assert tools == ["bank_GetAccount", "bank_GetServerTime"], case
+        return
+    adapter = GrpcAdapter("bank", GrpcAdapterSettings.model_validate(_config(path)))
+    try:
+        adapter.discover_tools()
+    except AdapterError as exc:
+        message = str(exc)
+        assert message == f"Adapter 'bank': descriptor_set '{path}' {expected}", (case, message)
+        assert "\n" not in message and "\x00" not in message, case
+        assert exc.__cause__ is None, case
+        assert adapter._channel is None, case
+    else:
+        raise AssertionError(f"{case}: loaded")
+
+
+def check_load_backstop(tmp_dir: Path) -> None:
+    """Any other exception from the pool becomes the controlled message."""
+    from google.protobuf import descriptor_pool
+
+    class RefusingPool:
+        def Add(self, file_proto: Any) -> None:
+            raise RuntimeError("SECRET-RUNTIME-TEXT")
+
+    path = write_descriptor_set(tmp_dir / "backstop.protoset")
+    original = descriptor_pool.DescriptorPool
+    descriptor_pool.DescriptorPool = RefusingPool
+    try:
+        GrpcAdapter("bank", GrpcAdapterSettings.model_validate(_config(path))).discover_tools()
+    except AdapterError as exc:
+        # The first file in the set is google/protobuf/empty.proto.
+        assert str(exc) == (
+            f"Adapter 'bank': descriptor_set '{path}' could not be loaded (file "
+            f"'google/protobuf/empty.proto'). {_REBUILD}"
+        ), str(exc)
+        assert exc.__cause__ is None
+    else:
+        raise AssertionError("backstop: loaded")
+    finally:
+        descriptor_pool.DescriptorPool = original
+
+
+@pytest.mark.parametrize("case", list(MALFORMED_CASES))
+def test_malformed_descriptor_sets(tmp_path, case):
+    check_malformed_case(tmp_path, case)
+
+
+def test_unexpected_pool_errors_are_controlled(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    check_load_backstop(tmp_path)
+    assert "SECRET-RUNTIME-TEXT" not in caplog.text
+
+
+_MALFORMED_SCRIPT = """
+import sys
+from pathlib import Path
+
+from google.protobuf.internal import api_implementation
+
+from tests.test_grpc_adapter import MALFORMED_CASES, check_load_backstop, check_malformed_case
+
+assert api_implementation.Type() == sys.argv[1], api_implementation.Type()
+tmp = Path(sys.argv[2])
+for case in MALFORMED_CASES:
+    check_malformed_case(tmp, case)
+check_load_backstop(tmp)
+print(len(MALFORMED_CASES))
+"""
+
+
+@pytest.mark.parametrize("runtime", ["upb", "python"])
+def test_malformed_descriptor_sets_under_each_protobuf_runtime(tmp_path, runtime):
+    # A timeout, so a regression of the pure-Python hang on a negative field
+    # number fails the test instead of stalling the suite.
+    env = {**os.environ, "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": runtime}
+    result = subprocess.run(
+        [sys.executable, "-c", _MALFORMED_SCRIPT, runtime, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(len(MALFORMED_CASES))
+
+
+def test_non_ascii_file_names_load_and_serve_calls(tmp_path, server):
+    # upb's FindFileByName can't find a non-ASCII name; the loader must not
+    # depend on it.
+    path = tmp_path / "unicode.protoset"
+    path.write_bytes(_unicode_set())
+    adapter = _adapter(
+        path, target=server.target, operations=[_op("GetAccount"), _op("GetServerTime")]
+    )
+    try:
+        adapter.discover_tools()
+        assert asyncio.run(adapter.invoke("bank_GetServerTime", {})) == {
+            "now": "2026-01-01T00:00:00Z"
+        }
+        assert (
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-5"}))["accountId"]
+            == "A-5"
+        )
+    finally:
+        adapter.close()
+
+
+@pytest.mark.parametrize("value", ["bank\x00.protoset", "\x00", "protos/\x00/bank.protoset"])
+def test_nul_in_descriptor_set_is_refused_by_settings(value):
+    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
+        GrpcAdapterSettings.model_validate(_config(Path(value)))
+
+
+def test_nul_in_descriptor_set_from_yaml_is_refused(tmp_path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "server: {name: test}\n"
+        "adapters:\n"
+        "  - id: bank\n"
+        "    type: grpc\n"
+        "    config:\n"
+        "      target: '127.0.0.1:50051'\n"
+        '      descriptor_set: "protos/bank\\0.protoset"\n',
+        encoding="utf-8",
+    )
+    # load_config leaves the value alone instead of failing in resolve()...
+    [adapter_config] = load_config(str(config_path)).adapters
+    assert adapter_config.config["descriptor_set"] == "protos/bank\x00.protoset"
+    # ...and the settings refuse it, the way every adapter's settings errors surface.
+    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
+        adapter_config.grpc_settings()
+    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
+        Legacy2McpApp(load_config(str(config_path)))
+
+
+def test_nul_in_unvalidated_settings_is_still_a_clean_error():
+    # model_copy(update=...) skips validation, like a settings object built
+    # without it.
+    settings = GrpcAdapterSettings.model_validate(_config(Path("x.protoset"))).model_copy(
+        update={"descriptor_set": "bank\x00.protoset"}
+    )
+    with pytest.raises(AdapterError) as info:
+        GrpcAdapter("bank", settings).discover_tools()
+    assert (
+        str(info.value) == "Adapter 'bank': descriptor_set 'bank\x00.protoset' could not be read."
+    )
+    assert info.value.__cause__ is None
+
+
+def test_relative_descriptor_set_resolves_next_to_the_config_file(tmp_path, monkeypatch, server):
+    config_dir = tmp_path / "conf"
+    (config_dir / "protos").mkdir(parents=True)
+    write_descriptor_set(config_dir / "protos" / "bank.protoset")
+    config_path = config_dir / "config.yaml"
+    config_path.write_text(
+        "server:\n"
+        "  name: test\n"
+        "adapters:\n"
+        "  - id: bank\n"
+        "    type: grpc\n"
+        "    config:\n"
+        f"      target: '{server.target}'\n"
+        "      insecure: true\n"
+        "      descriptor_set: protos/bank.protoset\n"
+        "      operations:\n"
+        f"        - {{service: {SERVICE}, method: GetAccount}}\n",
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    [adapter_config] = load_config(str(config_path)).adapters
+    settings = adapter_config.grpc_settings()
+    assert settings.descriptor_set == str((config_dir / "protos" / "bank.protoset").resolve())
+    adapter = GrpcAdapter(adapter_config.id, settings)
+    try:
+        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
+        assert (
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-3"}))["accountId"]
+            == "A-3"
+        )
+    finally:
+        adapter.close()
+
+
+def test_absolute_descriptor_set_is_kept_by_load_config(tmp_path, descriptor_set):
+    config_path = tmp_path / "sub" / "config.yaml"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        "server: {name: test}\n"
+        "adapters:\n"
+        "  - id: bank\n"
+        "    type: grpc\n"
+        "    config:\n"
+        "      target: '127.0.0.1:50051'\n"
+        f"      descriptor_set: '{descriptor_set.resolve()}'\n",
+        encoding="utf-8",
+    )
+    [adapter_config] = load_config(str(config_path)).adapters
+    assert adapter_config.grpc_settings().descriptor_set == str(descriptor_set.resolve())
+
+
+def test_relative_descriptor_set_without_a_config_file_uses_the_working_directory(
+    tmp_path, monkeypatch
+):
+    write_descriptor_set(tmp_path / "bank.protoset")
+    monkeypatch.chdir(tmp_path)
+    adapter = _adapter(Path("bank.protoset"))
+    assert adapter.settings.descriptor_set == "bank.protoset"
+    assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
 
 
 # --- invocation -----------------------------------------------------------

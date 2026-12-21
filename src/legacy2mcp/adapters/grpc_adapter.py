@@ -8,7 +8,7 @@ operation says `read_only: true`; everything else, and anything marked
 Hidden tools are never put in the tool index, so `invoke()` rejects them
 too. Streaming RPCs fail startup. Message types
 come from a precompiled FileDescriptorSet (`protoc --descriptor_set_out
---include_imports`), loaded into a DescriptorPool of this adapter's own --
+--include_imports`, files in any order), loaded into a DescriptorPool of this adapter's own --
 never the process-wide default pool -- so request and response types
 resolve only against what this backend declared. Each tool's input schema
 is the request message's protobuf JSON mapping (see
@@ -71,6 +71,159 @@ def _classify(op: GrpcOperationSettings) -> tuple[bool, str]:
     return not is_read_method(op.method), "verb"
 
 
+class _DescriptorSetProblem(Exception):
+    """Why a set of FileDescriptorProtos can't be ordered for a pool."""
+
+
+_REBUILD = "Rebuild it with protoc --include_imports."
+_MAX_FIELD_NUMBER = 2**29 - 1
+# Reserved for the protobuf implementation; protoc refuses them.
+_RESERVED_FIELD_NUMBERS = range(19000, 20000)
+
+
+_NOT_UTF8 = f"has a string that is not valid UTF-8. {_REBUILD}"
+
+
+def _valid_file_name(name: str) -> bool:
+    """Non-empty and free of control characters. File names are only keys
+    in the pool, never opened, but they are echoed in error messages and
+    the audit log, so they must not be able to break a line. Any other
+    Unicode, such as a non-ASCII letter, is fine."""
+    return bool(name) and all(ch.isprintable() for ch in name)
+
+
+def _check_utf8_names(file_proto: Any) -> None:
+    """upb parses a file name or import that isn't valid UTF-8 and hands it
+    back as `bytes`; the pure-Python runtime refuses it while parsing. Both
+    end in the same message."""
+    if not isinstance(file_proto.name, str) or not all(
+        isinstance(dep, str) for dep in file_proto.dependency
+    ):
+        raise _DescriptorSetProblem(_NOT_UTF8)
+
+
+def _check_field_number(where: str, number: int) -> None:
+    if not 1 <= number <= _MAX_FIELD_NUMBER or number in _RESERVED_FIELD_NUMBERS:
+        raise _DescriptorSetProblem(
+            f"{where} has invalid number {number}; field numbers are 1 to "
+            f"{_MAX_FIELD_NUMBER}, excluding 19000 to 19999. {_REBUILD}"
+        )
+
+
+def _check_message(file_label: str, message: Any, scope: str) -> None:
+    full_name = f"{scope}.{message.name}" if scope else message.name
+    numbers: set[int] = set()
+    names: set[str] = set()
+    for field in message.field:
+        where = f"{file_label}: field {field.name!a} in {full_name!a}"
+        _check_field_number(where, field.number)
+        if field.number in numbers:
+            raise _DescriptorSetProblem(
+                f"{file_label}: {full_name!a} has two fields numbered {field.number}. {_REBUILD}"
+            )
+        if field.name in names:
+            raise _DescriptorSetProblem(
+                f"{file_label}: {full_name!a} has two fields named {field.name!a}. {_REBUILD}"
+            )
+        numbers.add(field.number)
+        names.add(field.name)
+        if field.HasField("oneof_index") and not 0 <= field.oneof_index < len(message.oneof_decl):
+            raise _DescriptorSetProblem(
+                f"{where} has oneof_index {field.oneof_index}, which is out of range. {_REBUILD}"
+            )
+    for extension in message.extension:
+        _check_field_number(f"{file_label}: extension {extension.name!a}", extension.number)
+    for nested in message.nested_type:
+        _check_message(file_label, nested, full_name)
+
+
+def _check_structure(files: Any) -> None:
+    """Refuse what the two protobuf runtimes treat differently.
+
+    upb rejects these files when they're added; the pure-Python runtime
+    accepts some of them silently (zero, out-of-range or duplicate field
+    numbers), raises IndexError or KeyError on others (out-of-range
+    dependency and oneof indexes, empty import names), and loops forever
+    building a class for a negative field number. Checking first gives one
+    behaviour and one message under both. Names from inside a file are
+    shown escaped (`!a`), so none can break a log line."""
+    if not files:
+        raise _DescriptorSetProblem(
+            "has no files. Build it with protoc --descriptor_set_out --include_imports."
+        )
+    for position, file_proto in enumerate(files, start=1):
+        _check_utf8_names(file_proto)
+        if not file_proto.name:
+            raise _DescriptorSetProblem(f"has a file with no name (file {position}). {_REBUILD}")
+        if not _valid_file_name(file_proto.name):
+            raise _DescriptorSetProblem(
+                f"has a file name with a control character (file {position}). {_REBUILD}"
+            )
+        file_label = f"has an invalid file '{file_proto.name}'"
+        for dep in file_proto.dependency:
+            if not _valid_file_name(dep):
+                raise _DescriptorSetProblem(
+                    f"{file_label}: an import has no name or a control character. {_REBUILD}"
+                )
+        for kind in ("public_dependency", "weak_dependency"):
+            for index in getattr(file_proto, kind):
+                if not 0 <= index < len(file_proto.dependency):
+                    raise _DescriptorSetProblem(
+                        f"{file_label}: {kind} index {index} is out of range. {_REBUILD}"
+                    )
+        for extension in file_proto.extension:
+            _check_field_number(f"{file_label}: extension {extension.name!a}", extension.number)
+        for message in file_proto.message_type:
+            _check_message(file_label, message, file_proto.package)
+
+
+def _dependency_order(files: Any) -> list[Any]:
+    """The files in an order `DescriptorPool.Add` accepts: each after
+    every file it imports.
+
+    A FileDescriptorSet isn't guaranteed to list imports first, and `Add`
+    refuses a file whose imports aren't in the pool yet. Duplicates are
+    settled before any ordering: a file repeated identically is used once,
+    while two different files with one name are refused, since which one
+    wins would otherwise depend on their order in the set. Each file's
+    structure is checked first (`_check_structure`)."""
+    _check_structure(files)
+    by_name: dict[str, Any] = {}
+    for file_proto in files:
+        seen = by_name.get(file_proto.name)
+        if seen is None:
+            by_name[file_proto.name] = file_proto
+        elif seen != file_proto:
+            raise _DescriptorSetProblem(
+                f"has two different files named '{file_proto.name}'. "
+                f"Rebuild it with protoc --include_imports."
+            )
+
+    ordered: list[Any] = []
+    added: set[str] = set()
+    pending = list(by_name.values())
+    while pending:
+        ready = [f for f in pending if all(dep in added for dep in f.dependency)]
+        if not ready:
+            for file_proto in pending:
+                for dep in file_proto.dependency:
+                    if dep not in by_name:
+                        raise _DescriptorSetProblem(
+                            f"is missing '{dep}', which '{file_proto.name}' imports. "
+                            f"Rebuild it with protoc --include_imports."
+                        )
+            names = ", ".join(f"'{f.name}'" for f in pending)
+            raise _DescriptorSetProblem(
+                f"has an import cycle among these files: {names}. protoc refuses import "
+                f"cycles, so this set was not built by protoc. {_REBUILD}"
+            )
+        for file_proto in ready:
+            ordered.append(file_proto)
+            added.add(file_proto.name)
+        pending = [f for f in pending if f.name not in added]
+    return ordered
+
+
 @dataclass
 class _Rpc:
     path: str
@@ -113,7 +266,9 @@ class GrpcAdapter(BaseAdapter):
         path = Path(self.settings.descriptor_set)
         try:
             data = path.read_bytes()
-        except OSError:
+        except (OSError, ValueError):
+            # ValueError: a NUL in the path. Settings validation refuses
+            # one; this covers a settings object built without validation.
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': descriptor_set '{path}' could not be read."
             ) from None
@@ -123,26 +278,53 @@ class GrpcAdapter(BaseAdapter):
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': descriptor_set '{path}' is not a FileDescriptorSet."
             ) from None
+        except UnicodeDecodeError:
+            # The pure-Python runtime checks UTF-8 while parsing; upb leaves
+            # it to _check_utf8_names.
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': descriptor_set '{path}' {_NOT_UTF8}"
+            ) from None
+
+        prefix = f"Adapter '{self.adapter_id}': descriptor_set '{path}'"
+        try:
+            ordered = _dependency_order(descriptor_set.file)
+        except _DescriptorSetProblem as problem:
+            raise AdapterError(f"{prefix} {problem}") from None
 
         pool = descriptor_pool.DescriptorPool()
-        for file_proto in descriptor_set.file:
+        for file_proto in ordered:
             try:
-                pool.Add(file_proto)
-            except (TypeError, ValueError):
+                # upb builds the file in Add and returns it. The pure-Python
+                # runtime only stores it and returns None, building on first
+                # lookup, so look it up now: a broken file then fails here
+                # under either runtime, not later as a missing service.
+                # (upb's FindFileByName can't find a file with a non-ASCII
+                # name, so it is only used when Add returned None.)
+                if pool.Add(file_proto) is None:
+                    pool.FindFileByName(file_proto.name)
+            except Exception:
+                # _check_structure covers every known runtime difference;
+                # anything else either runtime refuses ends up here, as one
+                # controlled message.
                 raise AdapterError(
-                    f"Adapter '{self.adapter_id}': descriptor_set '{path}' could not be loaded "
-                    f"(file '{file_proto.name}'). Rebuild it with protoc --include_imports."
+                    f"{prefix} could not be loaded (file '{file_proto.name}'). "
+                    f"Rebuild it with protoc --include_imports."
                 ) from None
         return pool
 
     def _resolve(self, pool: Any, op: GrpcOperationSettings) -> Any:
         label = f"{op.service}/{op.method}"
         try:
-            method = pool.FindServiceByName(op.service).methods_by_name[op.method]
+            service = pool.FindServiceByName(op.service)
         except KeyError:
             raise AdapterError(
-                f"Adapter '{self.adapter_id}': {label} is not in descriptor_set."
+                f"Adapter '{self.adapter_id}': service '{op.service}' is not in descriptor_set."
             ) from None
+        method = service.methods_by_name.get(op.method)
+        if method is None:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': service '{op.service}' has no method '{op.method}'."
+            )
         if method.client_streaming or method.server_streaming:
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': {label} is a streaming RPC; only unary RPCs "
