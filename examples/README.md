@@ -142,6 +142,23 @@ The adapter never creates a topic, so create `orders.events` on the cluster
 first. A peek moves no consumer group, so it is safe on a topic that live
 consumers read.
 
+## Queues (Amazon SQS)
+
+| File | What it shows |
+|------|---------------|
+| [`sqs/config.template.yaml`](sqs/config.template.yaml) | **Production-shaped template**: allowlisted SQS queue URLs with read-only `depth_`/`peek_` tools, publish tools kept off until `allow_write_operations: true`, a redrive-policy guard, and credentials from the AWS chain or named environment variables |
+
+```bash
+pip install "legacy2mcp[queue-sqs]"
+export AWS_REGION=us-east-1
+legacy2mcp inspect --config examples/sqs/config.template.yaml
+```
+
+The adapter never lists or creates queues: every queue needs its own `url` in
+the config. A peek uses `VisibilityTimeout=0` and never deletes, but SQS still
+counts the receive toward a redrive policy's `maxReceiveCount`, so a queue
+with a redrive policy refuses peeks unless `allow_redrive_peek: true` is set.
+
 ## Key-value stores (Redis)
 
 | File | What it shows |

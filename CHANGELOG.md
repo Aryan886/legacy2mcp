@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **IBM Informix database dialect** (#89): `dialect: informix` reads user
+  tables, columns (with `coltype` decoded to type names) and primary keys from
+  the Informix system catalog over optional `pyodbc`
+  (`pip install "legacy2mcp[db-informix]"`), translates `:name` parameters to
+  ordered `?` placeholders, caps table selects with `SELECT FIRST n`, and
+  double-quotes identifiers with `DELIMIDENT=y` set on the connection. The IBM
+  Informix ODBC driver must be installed separately; SPL routines aren't read yet.
+- **Amazon SQS queues in the queue adapter** (#277): `broker: sqs` gives each
+  configured queue its own allowlisted `url` (`https://`, or `http://` only for
+  localhost; `ListQueues` is never called) and a read-only `depth_<queue>` tool
+  with approximate visible, in-flight and delayed counts from
+  `GetQueueAttributes`. `peek_<queue>` calls `ReceiveMessage` with
+  `VisibilityTimeout=0`, never `DeleteMessage`, and refuses queues with a
+  redrive policy unless `allow_redrive_peek: true` (SQS counts the receive
+  toward `maxReceiveCount`); `max_messages` is capped at 10. `publish_<queue>`
+  keeps the existing `allow_write_operations` opt-in. Region and optional
+  credential env var names come from config, otherwise the standard AWS chain
+  is used; `boto3` is imported lazily from the new `queue-sqs` extra.
 - **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
   topic a `peek_<topic>` and, with `allow_write_operations: true`, a
   `publish_<topic>` tool. Peek returns the newest `max_messages` messages
@@ -18,6 +36,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   come from environment variables. `confluent-kafka` is lazy and optional:
   `pip install "legacy2mcp[kafka]"`.
 
+- **MongoDB adapter, read-only** (#97): a new `type: mongodb` adapter. Each
+  collection listed in config becomes one `find_<collection>` tool whose
+  arguments are the fields marked `filter: equality` (one scalar each) or
+  `filter: range` (`<name>_gte` / `<name>_lte`), plus a `limit` capped at
+  `max_rows`. The adapter builds the filter itself, so no query document,
+  `$where`, pipeline or other operator ever comes from the model; dict/list
+  values and `$` keys are refused. The projection is always the field
+  allowlist, queries carry `max_time_ms`, `ObjectId`/`datetime` arguments are
+  converted, and BSON values come back JSON-safe. The connection string comes
+  from `dsn_env` and never appears in errors. `pymongo` is an optional extra
+  (`legacy2mcp[mongodb]`). Writes and drafting fields from sampled documents
+  at `init` are a follow-up.
+- **NestJS global route prefixes** (#235): the JavaScript/TypeScript
+  analyzer now detects static prefixes configured using
+  `app.setGlobalPrefix()` and applies them to NestJS controller routes
+  across files. Global prefixes and controller paths are combined,
+  with leading and trailing slashes normalized. Prefixes are applied
+  unconditionally, including when a controller path already contains
+  the same prefix. Static excluded routes are respected; dynamic or
+  unsupported prefix/exclusion configurations are skipped.
 - **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
   standalone procedures and functions. A call is an anonymous PL/SQL block with named
   notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and

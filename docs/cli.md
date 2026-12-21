@@ -81,7 +81,7 @@ produces from a Salesforce WSDL, the session URL and auth handling, and a
 reviewed read-only allowlist.
 
 A live database has a flag of its own (no menu entry): `--db-dialect`
-(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `teradata`, `firebird`, `sqlanywhere`, `openedge`, or `sybase`) with `--db-dsn-env`, the environment
+(`postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql`, `db2`, `teradata`, `firebird`, `sqlanywhere`, `openedge`, `sybase`, or `informix`) with `--db-dsn-env`, the environment
 variable that holds the DSN -- see
 [A live database](#a-live-database---db-dialect) below.
 
@@ -295,7 +295,7 @@ legacy2mcp init --db-dialect postgres --db-dsn-env LEGACY_DB_DSN --db-schema sal
 `init --db-dialect` reads the schema's base tables and their columns from
 the database's system catalog (`information_schema.tables` on Postgres,
 SQL Server and MySQL/MariaDB, `user_tables` / `all_tables` on Oracle, `sqlite_master` on
-SQLite) and writes a starter
+SQLite, `systables` on Informix) and writes a starter
 `type: db` config: every table `operations: [select]`, with
 `allow_write_operations: false`. No row of any table is selected, and
 nothing is written to the database.
@@ -308,8 +308,8 @@ nothing is written to the database.
   `mysql://user:password@host:3306/database`, and the session is set read
   only.
 - `--db-schema` picks the schema (Oracle: the owner); the default is
-  `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle and
-  SAP ASE (the connecting user as owner), and
+  `public` on Postgres, `dbo` on SQL Server, your own schema on Oracle,
+  SAP ASE and Informix (the connecting user as owner), and
   the DSN's database on MySQL/MariaDB (where a schema is a database).
   Each table in the config gets that `schema` (Oracle: written as typed,
   matched in upper case). Leave it out for SQLite: a
