@@ -55,6 +55,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   keeps the existing `allow_write_operations` opt-in. Region and optional
   credential env var names come from config, otherwise the standard AWS chain
   is used; `boto3` is imported lazily from the new `queue-sqs` extra.
+- **ColdFusion (CFML) analyzer** (#73): `legacy2mcp analyze` reads `.cfm` pages and
+  `.cfc` components offline, with a built-in tag scanner and a separate scanner for
+  the script dialect, so there is no parser to install and nothing is compiled or
+  run. Entry points: every page at its own path (`index.cfm` is its directory,
+  `Application.cfm` is not a URL), `<cffunction access="remote">` at
+  `/path/File.cfc?method=name`, ColdBox handler actions at `/{handler}/{action}`
+  under the framework's default route, and FW/1 controller actions at
+  `/index.cfm?action={section}.{item}`. Side effects: `<cfquery>` and
+  `queryExecute()` with the SQL verb and table read from the literal text of the
+  statement, so a `#variables#` hole does not hide the read, and an
+  unparameterized hole is reported as the injection risk it is;
+  `<cfstoredproc>`, `<cfhttp>`, `<cfmail>`, `<cffile>`/`<cfdirectory>` and the
+  `file*()` functions, including their CFScript forms and `new http(...).send()`;
+  and `<cflogin>`/`<cfloginuser>`/`<cflogout>`/`getAuthUser()`. Inputs come from
+  `url.`/`form.` reads, `<cfparam>`, `<cfargument>`, ColdBox's `event.getValue()`
+  and FW/1's `rc`. `createObject`, `new`, `getInstance()`, `<cfobject>`,
+  `<cfinvoke>`, `<cfinclude>`, `<cfmodule>` and custom tags are followed, so a
+  refund behind a service object or a write in an included template or custom tag
+  still makes its page high-risk. A login check in the closest
+  `Application.cfc`'s `onRequestStart` counts as auth for the pages it covers,
+  and a file saved as Windows-1252 is decoded as such. A fixture app
+  (`cf_registrations`) and its golden file, 48 snippet tests, and the limits
+  written down in `docs/analyze.md`.
 - **Kafka topics in the queue adapter** (#9): `broker: kafka` gives each listed
   topic a `peek_<topic>` and, with `allow_write_operations: true`, a
   `publish_<topic>` tool. Peek returns the newest `max_messages` messages
