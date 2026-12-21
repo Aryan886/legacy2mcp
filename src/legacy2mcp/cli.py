@@ -1164,6 +1164,7 @@ def main() -> None:
             "sqlanywhere",
             "openedge",
             "sybase",
+            "informix",
         ],
         help=(
             "A live database: read its tables and columns from the system catalog and write a "
@@ -1191,7 +1192,7 @@ def main() -> None:
         "--db-schema",
         help=(
             "Schema/owner to read (--db-dialect only; default: public / dbo / your own / "
-            "main / the DSN's database / CURRENT SCHEMA / PUB / the session's DATABASE; Firebird has no schemas)."
+            "main / the DSN's database / CURRENT SCHEMA / PUB / the session's DATABASE / the table owner USER for Informix; Firebird has no schemas)."
         ),
     )
     init_parser.add_argument(

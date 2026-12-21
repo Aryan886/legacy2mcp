@@ -142,7 +142,7 @@ through the exact SOAP service and port recorded during tool discovery.
 ## Point it at your own database
 
 ```bash
-pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase; sqlite needs no extra
+pip install "legacy2mcp[db-postgres]"   # or db-access / db-mssql / db-oracle / db-mysql / db-db2 / db-teradata / db-firebird / db-sqlanywhere / db-openedge / db-sybase / db-informix; sqlite needs no extra
 ```
 
 ```yaml
@@ -151,7 +151,7 @@ adapters:
   - id: orders
     type: db
     config:
-      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase
+      dialect: postgres             # postgres | access | mssql | oracle | sqlite | mysql | db2 | teradata | firebird | sqlanywhere | openedge | sybase | informix
       dsn_env: "ORDERS_DB_DSN"      # connection string, read from the environment
       allow_write_operations: false # insert_<table> / write: true queries stay hidden
       tables:
@@ -300,6 +300,32 @@ columns come from `sysindexes` and `index_col()`, because ASE only fills the
 legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
 supports ASE procedures, while exposing configured `procedures:` for calls
 remains Postgres-only. Table selects send their row cap as `SELECT TOP n`.
+
+`dialect: informix` connects to IBM Informix over ODBC via `pyodbc`
+(`pip install "legacy2mcp[db-informix]"`). The **IBM Informix ODBC driver**
+(part of IBM's Informix Client SDK) must be installed separately on the host.
+Set `dsn_env` to an ODBC connection string, for example
+`Driver={IBM INFORMIX ODBC DRIVER};Host=db.example;Service=9088;Server=ol_informix;Protocol=onsoctcp;Database=stores;UID=app;PWD=secret`,
+or to the name of a configured data source. legacy2mcp always adds
+`DELIMIDENT=y` to the connection (replacing any value already there), because
+Informix only treats `"name"` as a quoted identifier when DELIMIDENT is on, and
+every table and column name is double-quoted. That also means **string literals
+in a named query's SQL must use single quotes** (`WHERE status = 'open'`); with
+DELIMIDENT on, `"open"` refers to a column. The connection runs in autocommit
+mode, so databases created without transaction logging work too. A table's
+`schema` is its owner (`systables.owner`) and defaults to the connecting user
+(`USER`); pass `--db-schema informix` (or set `schema:`) for tables owned by
+`informix`. Only user tables are read (`tabid >= 100`, `tabtype = 'T'`).
+Column types are decoded from `syscolumns.coltype` into names such as `CHAR`,
+`INTEGER`, `DECIMAL`, `SERIAL` or `DATETIME` (opaque types like `LVARCHAR` and
+`BLOB` are named from `sysxtdtypes`); `SERIAL`, `SERIAL8` and `BIGSERIAL`
+columns count as having a default. Primary-key columns come from the `P`
+constraint in `sysconstraints` and its index's `part1`..`part16` in `sysindexes`.
+Table selects send their row cap as `SELECT FIRST n`. `discover --stored-procs`
+and `procedures:` aren't supported for Informix yet (SPL routines are planned as
+a follow-up). So far this dialect has only been tested offline, against fake
+connections: neither a real Informix server nor the Informix ODBC driver was
+involved yet.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -809,8 +835,8 @@ against a live SAP system. Start from
 
 | Key | Default | Meaning |
 |---|---|---|
-| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, `openedge` (Progress OpenEdge), or `sybase` (SAP ASE) |
-| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string; for `sybase`, an ODBC connection string for the SAP ASE ODBC driver or FreeTDS) |
+| `adapters[].config.dialect` | — | `postgres`, `access`, `mssql`, `oracle`, `sqlite`, `mysql` (MySQL and MariaDB), `db2` (Db2 LUW), `teradata`, `firebird`, `sqlanywhere`, `openedge` (Progress OpenEdge), `sybase` (SAP ASE), or `informix` (IBM Informix) |
+| `adapters[].config.dsn_env` | — | env var holding the connection string/DSN (for `sqlite`, the database file path; for `access`, an Access ODBC DSN or connection string; for `mysql`, a `mysql://` URL; for `db2`, an `ibm_db` connection string; for `teradata`, a `teradatasql` JSON connection string; for `firebird`, an `inet://` DSN; for `sqlanywhere`, a data-source name or SQL Anywhere connection string; for `openedge`, an ODBC connection string; for `sybase`, an ODBC connection string for the SAP ASE ODBC driver or FreeTDS; for `informix`, an ODBC connection string for the IBM Informix ODBC driver or a data-source name) |
 | `adapters[].config.allow_write_operations` | `false` | expose `insert_<table>` and `write: true` queries |
 | `adapters[].config.timeout_seconds` | `15` | connection timeout |
 | `adapters[].config.tables[].name` / `.schema` | — | table (and optional schema/owner) to allowlist |

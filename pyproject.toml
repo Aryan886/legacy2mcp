@@ -14,7 +14,7 @@ keywords = [
     "mcp", "model-context-protocol", "soap", "wsdl", "ai-agents", "llm",
     "legacy-modernization", "enterprise-integration", "zeep", "claude",
     "database", "postgres", "sql-server", "oracle", "mysql", "mariadb",
-    "sql-anywhere", "openedge", "sybase", "sap-ase", "access",
+    "sql-anywhere", "openedge", "sybase", "sap-ase", "informix", "access",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -78,6 +78,7 @@ db-firebird = ["firebird-driver>=2.0,<3"]
 db-sqlanywhere = ["sqlanydb>=1.0.14,<2"]
 db-openedge = ["pyodbc>=5.0,<6"]
 db-sybase = ["pyodbc>=5.0,<6"]
+db-informix = ["pyodbc>=5.0,<6"]
 db-teradata = ["teradatasql>=20.0,<21"]
 # Cassandra / ScyllaDB adapter client, imported lazily when an adapter of
 # type `cassandra` connects.

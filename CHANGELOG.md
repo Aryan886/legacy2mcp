@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **IBM Informix database dialect** (#89): `dialect: informix` reads user
+  tables, columns (with `coltype` decoded to type names) and primary keys from
+  the Informix system catalog over optional `pyodbc`
+  (`pip install "legacy2mcp[db-informix]"`), translates `:name` parameters to
+  ordered `?` placeholders, caps table selects with `SELECT FIRST n`, and
+  double-quotes identifiers with `DELIMIDENT=y` set on the connection. The IBM
+  Informix ODBC driver must be installed separately; SPL routines aren't read yet.
 - **SOAP service address override** (#240): `service_address` on a SOAP adapter
   replaces the endpoint address declared in the WSDL without editing the WSDL.
   The override follows the PasswordText HTTPS rule, and `legacy2mcp inspect`
