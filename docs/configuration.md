@@ -946,6 +946,56 @@ string value, each hash value, and each list or set element is cut at
 most `max_items` fields (alphabetically first) and reports the total in
 `count`; `HGETALL` still pulls the whole hash server-side before that slice.
 
+## Point it at a MongoDB database
+
+```bash
+pip install "legacy2mcp[mongodb]"   # adds pymongo
+```
+
+```yaml
+# config.yaml
+adapters:
+  - id: shop
+    type: mongodb
+    config:
+      dsn_env: SHOP_MONGO_DSN       # mongodb(+srv)://user:pass@host/..., never in the YAML
+      database: shop
+      allow_write_operations: false
+      timeout_seconds: 15
+      collections:
+        - name: orders
+          description: Customer orders.
+          max_rows: 50
+          fields:                   # the only fields ever filtered on or returned
+            - { name: _id, type: objectid, filter: equality }
+            - { name: status, type: string, filter: equality }
+            - { name: total, type: number, filter: range }
+            - { name: created_at, type: datetime, filter: range }
+            - { name: customer_name, type: string }
+```
+
+Each collection gets one read-only tool, **`shop_find_orders`**. Its arguments are fixed by
+config: a field with `filter: equality` becomes one argument (`status`), a field with
+`filter: range` becomes two (`total_gte` / `total_lte`), plus an optional `limit` capped at
+`max_rows`. The model never sends a query document or an operator:
+
+```text
+shop_find_orders {"status": "pending", "created_at_gte": "2024-02-01T00:00:00Z", "limit": 2}
+-> {"documents": [{"status": "pending", "total": 99.5, "created_at": "2024-02-01T00:00:00",
+                   "customer_name": "Ada"}],
+    "count": 1, "truncated": false}
+```
+
+Only the listed fields come back (`_id` too only when it's listed). `ObjectId`, `Decimal128`
+and other BSON values are returned as strings, datetimes as ISO 8601 strings, and binary data
+as base64. `objectid` arguments take the 24-character hex form; `datetime` arguments take
+ISO 8601. `truncated` is true when more documents matched than the limit returned.
+
+This first release is read-only: there are no insert or update tools yet, and
+`allow_write_operations` has no effect beyond keeping the safe default explicit. A template
+lives at [`examples/mongodb/config.template.yaml`](../examples/mongodb/config.template.yaml);
+see [security.md](security.md#mongodb-adapter) for how queries are bounded.
+
 ## Point it at a GraphQL API
 
 ```bash
@@ -1156,9 +1206,7 @@ against a live SAP system. Start from
 | `server.path` | `/mcp` | `http` only: the MCP endpoint's path |
 | `server.token_env` | — | `http` only: the environment variable holding the bearer token callers must send |
 | `adapters[].id` | — | prefix for this adapter's tool names |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `jms`, `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `graphql`, `sap_rfc`, `cassandra`, or `elasticsearch` |
-| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `graphql`, `sap_rfc`, `cassandra`, `elasticsearch`, or `edi` |
+| `adapters[].type` | — | `soap`, `db`, `rest`, `queue` (RabbitMQ, IBM MQ, Kafka or SQS), `jms`, `graphql`, `sap_rfc`, `elasticsearch`, `redis`, `cassandra`, `edi`, or `mongodb` |
 | `adapters[].authorization` | unset | allow/deny tool patterns and per-role patterns (see [Authorization](#authorization)) |
 | `authorization` | unset | caller roles (see [Authorization](#authorization)) |
 
@@ -1327,6 +1375,21 @@ to use `auth` and environment variables, independently of this media type.
 | `adapters[].config.functions[].name` | — | one explicitly allowlisted RFC-enabled function module or BAPI |
 | `adapters[].config.functions[].description` | empty | tool description shown to MCP clients |
 | `adapters[].config.functions[].write` | required | explicit safety classification; `true` entries are hidden in this read-only release |
+
+**MongoDB adapter config:**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `adapters[].config.dsn_env` | — | env var holding the connection string (`mongodb(+srv)://user:pass@host/...`) |
+| `adapters[].config.database` | — | database the allowlisted collections live in |
+| `adapters[].config.allow_write_operations` | `false` | reserved; no write tools exist yet |
+| `adapters[].config.timeout_seconds` | `15` | connect/server-selection timeout and each query's `max_time_ms` |
+| `adapters[].config.collections[].name` / `.description` | — | one allowlisted collection (no `$`, no `system.*`) |
+| `adapters[].config.collections[].max_rows` | `50` | most documents one find returns (1–1000) |
+| `adapters[].config.collections[].fields[].name` | — | a top-level field to project; letters, digits and `_` only |
+| `adapters[].config.collections[].fields[].type` | `string` | `string`, `integer`, `number`, `boolean`, `objectid`, or `datetime` |
+| `adapters[].config.collections[].fields[].filter` | `none` | `none`, `equality` (one argument), or `range` (`<name>_gte` / `<name>_lte`; `integer`, `number` and `datetime` only) |
+| `adapters[].config.collections[].fields[].description` | empty | shown on the filter arguments |
 
 **EDI adapter config:**
 

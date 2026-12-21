@@ -378,6 +378,41 @@ and nothing else.
 What it does *not* do yet: input-object and enum variables, OAuth2,
 `init --graphql-url` (drafting operations from introspection), and
 subscriptions.
+
+## MongoDB adapter
+
+1. **The LLM never sends a query document.** Each collection under
+   `collections:` becomes one fixed `find_<collection>` tool. Its arguments
+   are the fields marked `filter: equality` (one scalar each) and
+   `filter: range` (`<name>_gte` / `<name>_lte`), plus `limit`, with
+   `additionalProperties: false`. The adapter builds the filter itself and
+   picks the operator (`$eq` by value, `$gte`, `$lte`); there is no way to
+   pass `$where`, `$expr`, `$function`, an aggregation pipeline or any
+   other operator.
+2. **Operator injection is refused twice.** The schema only admits scalar
+   types, and the adapter checks again before querying: a dict or list
+   value (such as `{"$ne": null}`) or a `$`-prefixed key is an error, never
+   part of a query. Field names in config are plain top-level identifiers
+   (no `$`, no dotted paths), and unknown config keys are an error.
+3. **Only allowlisted fields come back.** The projection is always the
+   field allowlist (`_id` is excluded unless listed), and each returned
+   document is filtered against it again, so a field missing from config
+   is never returned, even if the server ignored the projection.
+4. **Every query is bounded.** `limit` is capped at the collection's
+   `max_rows` in the adapter as well as in the schema, and each query
+   carries `max_time_ms` from `timeout_seconds`, which also bounds
+   connect and server selection.
+5. **Read-only.** There are no insert, update or delete tools in this
+   release; `allow_write_operations` is reserved for a later,
+   allowlisted write path. `system.*` collections can't be listed.
+6. **The connection string never lives in the config file.** It's read
+   from the environment variable named in `dsn_env` on the first call.
+   Error messages name that variable and the driver's error type, never
+   the URI or the driver's message, which can carry credentials.
+
+What it does *not* do yet: writes, nested (dotted) fields, `$in` / list
+filters, sorting, and drafting the field list from sampled documents at
+`init`.
 ## SAP RFC / BAPI adapter
 
 1. **Only explicitly named function modules are reachable.** Every tool is
