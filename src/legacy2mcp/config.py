@@ -1611,13 +1611,20 @@ def _valid_grpc_host(host: str) -> bool:
 
 
 class GrpcOperationSettings(BaseModel):
-    """One explicitly allowlisted unary RPC."""
+    """One explicitly allowlisted unary RPC.
+
+    A method is a read when its name starts with a read verb (`Get`, `List`,
+    ...); anything else is a write. `read_only: true` is an operator's
+    assertion that an oddly named method is a read, and so bypasses the
+    write gate; `write: true` forces a read-named method to be a write."""
 
     model_config = {"extra": "forbid"}
 
     # Fully qualified protobuf service name, e.g. `banking.AccountService`.
     service: str
     method: str
+    read_only: bool = False
+    write: bool = False
 
     @field_validator("service")
     @classmethod
@@ -1635,6 +1642,14 @@ class GrpcOperationSettings(BaseModel):
         if not _GRPC_METHOD_NAME.fullmatch(value):
             raise ValueError(f"method {value!r} must be a protobuf identifier such as 'GetAccount'")
         return value
+
+    @model_validator(mode="after")
+    def _one_override(self) -> GrpcOperationSettings:
+        if self.read_only and self.write:
+            raise ValueError(
+                f"{self.service}/{self.method}: read_only and write can't both be true."
+            )
+        return self
 
 
 class GrpcAdapterSettings(BaseModel):
@@ -1672,6 +1687,20 @@ class GrpcAdapterSettings(BaseModel):
         if not math.isfinite(value):
             raise ValueError("timeout_seconds must be finite")
         return value
+
+    @model_validator(mode="after")
+    def _distinct_tool_names(self) -> GrpcAdapterSettings:
+        # Tools are named `<adapter_id>_<method>`, so the service isn't part of it.
+        seen: dict[str, str] = {}
+        for op in self.operations:
+            label = f"{op.service}/{op.method}"
+            if op.method in seen:
+                raise ValueError(
+                    f"operations: '{seen[op.method]}' and '{label}' would get the same "
+                    f"tool name ('{op.method}')."
+                )
+            seen[op.method] = label
+        return self
 
 
 class AdapterAuthorizationConfig(BaseModel):

@@ -1,7 +1,12 @@
 """
 gRPC adapter.
 
-Exposes one MCP tool per unary RPC allowlisted in config. Message types
+Exposes one MCP tool per unary RPC allowlisted in config. A method is a
+read when its name starts with a read verb (see `is_read_method`) or its
+operation says `read_only: true`; everything else, and anything marked
+`write: true`, is a write, hidden unless `allow_write_operations: true`.
+Hidden tools are never put in the tool index, so `invoke()` rejects them
+too. Streaming RPCs fail startup. Message types
 come from a precompiled FileDescriptorSet (`protoc --descriptor_set_out
 --include_imports`), loaded into a DescriptorPool of this adapter's own --
 never the process-wide default pool -- so request and response types
@@ -25,21 +30,45 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import re
+import string
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.config import GrpcAdapterSettings, GrpcOperationSettings
+from legacy2mcp.discovery.heuristics import looks_like_write
 from legacy2mcp.schema.protobuf_to_jsonschema import ProtobufSchemaError, request_schema
 
 logger = logging.getLogger("legacy2mcp.grpc")
 
-# Until the full read/write classifier lands, only methods named like
-# `Get`, `GetAccount` or `get_account` are exposed; anything else fails
-# startup rather than being exposed as a read.
-_GET_METHOD = re.compile(r"^[Gg][Ee][Tt](?:$|[A-Z0-9_])")
+_READ_VERBS = ("get", "list", "read", "fetch", "find", "search", "describe")
+# What may follow a read verb: the start of the next word, or nothing.
+_WORD_START = frozenset(string.ascii_uppercase + string.digits + "_")
+
+
+def is_read_method(name: str) -> bool:
+    """True when `name` starts with a read verb as a whole word.
+
+    Only the verb is compared case-insensitively; the character after it
+    must be an uppercase ASCII letter, a digit or `_`, or the name must end
+    there. So `GetAccount`, `getAccount`, `get_account` and `Get` are reads,
+    while `Getaway`, `Listen` and `Fetcher` are not."""
+    for verb in _READ_VERBS:
+        if name[: len(verb)].lower() == verb:
+            rest = name[len(verb) :]
+            if not rest or rest[0] in _WORD_START:
+                return True
+    return False
+
+
+def _classify(op: GrpcOperationSettings) -> tuple[bool, str]:
+    """(is_write, classification_source) for one listed unary operation."""
+    if op.write:
+        return True, "write_override"
+    if op.read_only:
+        return False, "read_only_override"
+    return not is_read_method(op.method), "verb"
 
 
 @dataclass
@@ -119,11 +148,6 @@ class GrpcAdapter(BaseAdapter):
                 f"Adapter '{self.adapter_id}': {label} is a streaming RPC; only unary RPCs "
                 f"can be exposed."
             )
-        if not _GET_METHOD.match(op.method):
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': {label} is not a Get method; only Get methods "
-                f"can be exposed yet."
-            )
         return method
 
     def discover_tools(self) -> list[ToolDefinition]:
@@ -134,13 +158,30 @@ class GrpcAdapter(BaseAdapter):
         tools: list[ToolDefinition] = []
         index: dict[str, _Rpc] = {}
         for op in self.settings.operations:
+            # Every listed method must exist and be unary, exposed or not.
             method = self._resolve(pool, op)
+            is_write, source = _classify(op)
+            label = f"{op.service}/{op.method}"
+            if is_write and not self.settings.allow_write_operations:
+                logger.info(
+                    "Skipping gRPC method %s on adapter '%s': it is a write (%s) and "
+                    "allow_write_operations is false.",
+                    label,
+                    self.adapter_id,
+                    source,
+                )
+                continue
+            if op.read_only and looks_like_write(op.method):
+                logger.warning(
+                    "gRPC method %s on adapter '%s' is marked read_only but its name looks "
+                    "like a write; it is exposed as a read.",
+                    label,
+                    self.adapter_id,
+                )
             try:
                 schema = request_schema(method.input_type)
             except ProtobufSchemaError as exc:
-                raise AdapterError(
-                    f"Adapter '{self.adapter_id}': {op.service}/{op.method}: {exc}"
-                ) from None
+                raise AdapterError(f"Adapter '{self.adapter_id}': {label}: {exc}") from None
             tool_name = self._tool_name(op.method)
             index[tool_name] = _Rpc(
                 path=f"/{op.service}/{op.method}",
@@ -152,15 +193,16 @@ class GrpcAdapter(BaseAdapter):
             tools.append(
                 ToolDefinition(
                     name=tool_name,
-                    description=f"gRPC {op.service}/{op.method} (adapter: {self.adapter_id}).",
+                    description=f"gRPC {label} (adapter: {self.adapter_id}).",
                     input_schema=copy.deepcopy(schema),
                     metadata={
                         "adapter_type": "grpc",
                         "adapter_id": self.adapter_id,
                         "grpc_service": op.service,
                         "grpc_method": op.method,
-                        "write": False,
-                        "side_effect": "read",
+                        "write": is_write,
+                        "side_effect": "write" if is_write else "read",
+                        "classification_source": source,
                     },
                 )
             )

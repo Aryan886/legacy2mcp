@@ -19,6 +19,18 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 PACKAGE = "bank"
 SERVICE = "bank.AccountService"
+LEGACY_SERVICE = "bank.LegacyAccountService"
+
+# Every unary method takes a GetAccountRequest and returns an Account:
+# a read verb, a known write, a write behind a read verb (for `write: true`),
+# and two names with no read verb (one for `read_only: true`).
+UNARY_METHODS = ("GetAccount", "TransferFunds", "GetAndResetBalance", "AccountSummary", "Process")
+# (name, client_streaming, server_streaming)
+STREAMING_METHODS = (
+    ("GetAccountStream", False, True),
+    ("UploadAccounts", True, False),
+    ("SyncAccounts", True, True),
+)
 
 _F = descriptor_pb2.FieldDescriptorProto
 
@@ -28,7 +40,7 @@ def _field(message: Any, name: str, number: int, field_type: int, **extra: Any) 
 
 
 def file_descriptor() -> descriptor_pb2.FileDescriptorProto:
-    """bank.proto: scalar-only messages and one service."""
+    """bank.proto: scalar-only messages and two services."""
     f = descriptor_pb2.FileDescriptorProto(name="bank/bank.proto", package=PACKAGE, syntax="proto3")
 
     request = f.message_type.add(name="GetAccountRequest")
@@ -44,17 +56,23 @@ def file_descriptor() -> descriptor_pb2.FileDescriptorProto:
     _field(account, "tag", 6, _F.TYPE_BYTES)
 
     service = f.service.add(name="AccountService")
-    service.method.add(
+    for name in UNARY_METHODS:
+        service.method.add(
+            name=name, input_type=".bank.GetAccountRequest", output_type=".bank.Account"
+        )
+    for name, client_streaming, server_streaming in STREAMING_METHODS:
+        service.method.add(
+            name=name,
+            input_type=".bank.GetAccountRequest",
+            output_type=".bank.Account",
+            client_streaming=client_streaming,
+            server_streaming=server_streaming,
+        )
+
+    # A second service reusing a method name, for tool-name collisions.
+    legacy = f.service.add(name="LegacyAccountService")
+    legacy.method.add(
         name="GetAccount", input_type=".bank.GetAccountRequest", output_type=".bank.Account"
-    )
-    service.method.add(
-        name="TransferFunds", input_type=".bank.GetAccountRequest", output_type=".bank.Account"
-    )
-    service.method.add(
-        name="GetAccountStream",
-        input_type=".bank.GetAccountRequest",
-        output_type=".bank.Account",
-        server_streaming=True,
     )
     return f
 
@@ -69,9 +87,11 @@ def write_descriptor_set(path: Path) -> Path:
 class AccountServer:
     """An in-process `grpc.server` on an ephemeral loopback port.
 
-    `calls` counts backend invocations; set `fail_with` to a status code to
-    make GetAccount abort with it (and `fail_details` as its details), or
-    `malformed_response` to bytes the server sends instead of an Account.
+    Every unary method in `UNARY_METHODS` is served. `calls` counts backend
+    invocations across all of them and `calls_by_method` per method; set
+    `fail_with` to a status code to make each call abort with it (and
+    `fail_details` as its details), or `malformed_response` to bytes the
+    server sends instead of an Account.
     """
 
     def __init__(self) -> None:
@@ -84,6 +104,7 @@ class AccountServer:
             pool.FindMessageTypeByName("bank.Account")
         )
         self.calls = 0
+        self.calls_by_method: dict[str, int] = {}
         self.last_request: Any = None
         self.fail_with: grpc.StatusCode | None = None
         self.fail_details = ""
@@ -93,11 +114,12 @@ class AccountServer:
         handler = grpc.method_handlers_generic_handler(
             SERVICE,
             {
-                "GetAccount": grpc.unary_unary_rpc_method_handler(
-                    self._get_account,
+                name: grpc.unary_unary_rpc_method_handler(
+                    self._handler(name),
                     request_deserializer=self._request_cls.FromString,
                     response_serializer=self._serialize_account,
                 )
+                for name in UNARY_METHODS
             },
         )
         self._server.add_generic_rpc_handlers((handler,))
@@ -109,10 +131,17 @@ class AccountServer:
             return self.malformed_response
         return account.SerializeToString()
 
-    def _get_account(self, request: Any, context: grpc.ServicerContext) -> Any:
-        with self._lock:
-            self.calls += 1
-            self.last_request = request
+    def _handler(self, method: str) -> Any:
+        def handle(request: Any, context: grpc.ServicerContext) -> Any:
+            with self._lock:
+                self.calls += 1
+                self.calls_by_method[method] = self.calls_by_method.get(method, 0) + 1
+                self.last_request = request
+            return self._account(request, context)
+
+        return handle
+
+    def _account(self, request: Any, context: grpc.ServicerContext) -> Any:
         if self.fail_with is not None:
             context.abort(self.fail_with, self.fail_details)
         return self._account_cls(

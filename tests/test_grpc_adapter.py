@@ -28,9 +28,15 @@ pytest.importorskip("grpc")
 
 import grpc  # noqa: E402
 
-from legacy2mcp.adapters.grpc_adapter import GrpcAdapter  # noqa: E402
+from legacy2mcp.adapters.grpc_adapter import GrpcAdapter, is_read_method  # noqa: E402
+from legacy2mcp.capabilities import summarize_capabilities  # noqa: E402
 from legacy2mcp.server import Legacy2McpApp  # noqa: E402
-from tests.grpc_test_service import SERVICE, AccountServer, write_descriptor_set  # noqa: E402
+from tests.grpc_test_service import (  # noqa: E402
+    LEGACY_SERVICE,
+    SERVICE,
+    AccountServer,
+    write_descriptor_set,
+)
 
 
 def _config(
@@ -189,6 +195,38 @@ def test_adapter_config_accepts_grpc_type(descriptor_set):
     assert adapter_config.grpc_settings().operations[0].method == "GetAccount"
 
 
+def test_overrides_default_to_off(descriptor_set):
+    [op] = GrpcAdapterSettings.model_validate(_config(descriptor_set)).operations
+    assert op.read_only is False
+    assert op.write is False
+
+
+def test_both_overrides_on_one_operation_is_an_error(descriptor_set):
+    operation = {"service": SERVICE, "method": "AccountSummary", "read_only": True, "write": True}
+    with pytest.raises(PydanticValidationError, match="read_only.*write"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=[operation]))
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [
+        # the same method name in two services
+        [
+            {"service": SERVICE, "method": "GetAccount"},
+            {"service": LEGACY_SERVICE, "method": "GetAccount"},
+        ],
+        # the same operation listed twice
+        [
+            {"service": SERVICE, "method": "GetAccount"},
+            {"service": SERVICE, "method": "GetAccount", "read_only": True},
+        ],
+    ],
+)
+def test_duplicate_tool_names_are_an_error(descriptor_set, operations):
+    with pytest.raises(PydanticValidationError, match="same tool name.*GetAccount"):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=operations))
+
+
 # --- tools ----------------------------------------------------------------
 
 
@@ -211,6 +249,7 @@ def test_get_rpc_becomes_a_tool(descriptor_set):
         "grpc_method": "GetAccount",
         "write": False,
         "side_effect": "read",
+        "classification_source": "verb",
     }
 
 
@@ -218,11 +257,184 @@ def test_empty_operations_expose_no_tools(descriptor_set):
     assert _adapter(descriptor_set, operations=[]).discover_tools() == []
 
 
-@pytest.mark.parametrize("method", ["TransferFunds", "GetAccountStream"])
-def test_non_get_and_streaming_methods_fail_closed(descriptor_set, method):
-    adapter = _adapter(descriptor_set, operations=[{"service": SERVICE, "method": method}])
-    with pytest.raises(AdapterError, match=f"{SERVICE}/{method}"):
+# --- exposure and policy --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GetAccount",
+        "getAccount",
+        "get_account",
+        "GET_ACCOUNT",
+        "Get",
+        "Get2",
+        "ListAccounts",
+        "list_accounts",
+        "ReadLedger",
+        "FetchRates",
+        "FindCustomer",
+        "SearchAccounts",
+        "DescribeAccount",
+        "describe",
+    ],
+)
+def test_read_verbs(name):
+    assert is_read_method(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Getaway",
+        "getaway",
+        "Listen",
+        "listen",
+        "Fetcher",
+        "Readme",
+        "Finder",
+        "Searchlight",
+        "Describer",
+        "TransferFunds",
+        "Process",
+        "AccountSummary",
+        "Forget",
+        "_GetAccount",
+        "",
+    ],
+)
+def test_names_without_a_read_verb_are_writes(name):
+    assert not is_read_method(name)
+
+
+def _op(method: str, service: str = SERVICE, **flags: bool) -> dict[str, Any]:
+    return {"service": service, "method": method, **flags}
+
+
+def _discover(descriptor_set: Path, *operations: dict[str, Any], **overrides: Any) -> dict:
+    adapter = _adapter(descriptor_set, operations=list(operations), **overrides)
+    try:
+        return {tool.name: tool.metadata for tool in adapter.discover_tools()}
+    finally:
+        adapter.close()
+
+
+# One row per line of the exposure table (listed, unary rows).
+@pytest.mark.parametrize(
+    ("operation", "write", "source"),
+    [
+        (_op("GetAndResetBalance", write=True), True, "write_override"),
+        (_op("TransferFunds", write=True), True, "write_override"),
+        (_op("AccountSummary", read_only=True), False, "read_only_override"),
+        (_op("GetAccount", read_only=True), False, "read_only_override"),
+        (_op("GetAccount"), False, "verb"),
+        (_op("TransferFunds"), True, "verb"),
+        (_op("AccountSummary"), True, "verb"),
+    ],
+)
+def test_exposure_table(descriptor_set, operation, write, source):
+    tool_name = f"bank_{operation['method']}"
+    exposed = _discover(descriptor_set, operation, allow_write_operations=True)
+    assert exposed[tool_name]["write"] is write
+    assert exposed[tool_name]["side_effect"] == ("write" if write else "read")
+    assert exposed[tool_name]["classification_source"] == source
+
+    gated = _discover(descriptor_set, operation)
+    assert (tool_name in gated) is not write
+
+
+def test_unlisted_methods_are_hidden(descriptor_set):
+    exposed = _discover(descriptor_set, _op("GetAccount"), allow_write_operations=True)
+    assert list(exposed) == ["bank_GetAccount"]
+
+
+def test_writes_are_skipped_with_an_info_log(descriptor_set, caplog):
+    caplog.set_level(logging.INFO, logger="legacy2mcp.grpc")
+    exposed = _discover(descriptor_set, _op("GetAccount"), _op("TransferFunds"))
+    assert list(exposed) == ["bank_GetAccount"]
+    assert any(
+        "TransferFunds" in r.getMessage() and "allow_write_operations" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_read_only_on_a_write_looking_name_warns(descriptor_set, caplog):
+    caplog.set_level(logging.WARNING, logger="legacy2mcp.grpc")
+    exposed = _discover(descriptor_set, _op("Process", read_only=True))
+    assert exposed["bank_Process"]["write"] is False
+    [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert f"{SERVICE}/Process" in record.getMessage()
+    assert "read_only" in record.getMessage()
+
+
+def test_read_only_on_a_plain_name_does_not_warn(descriptor_set, caplog):
+    caplog.set_level(logging.WARNING, logger="legacy2mcp.grpc")
+    _discover(descriptor_set, _op("AccountSummary", read_only=True))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("method", ["GetAccountStream", "UploadAccounts", "SyncAccounts"])
+@pytest.mark.parametrize("flags", [{}, {"read_only": True}, {"write": True}])
+def test_streaming_methods_fail_startup(descriptor_set, method, flags):
+    adapter = _adapter(
+        descriptor_set, operations=[_op(method, **flags)], allow_write_operations=True
+    )
+    with pytest.raises(AdapterError, match=f"{SERVICE}/{method} is a streaming RPC"):
         adapter.discover_tools()
+
+
+def test_hidden_write_must_still_exist(descriptor_set):
+    adapter = _adapter(descriptor_set, operations=[_op("DeleteEverything")])
+    with pytest.raises(AdapterError, match=f"{SERVICE}/DeleteEverything"):
+        adapter.discover_tools()
+
+
+def test_describe_capabilities_shows_side_effect_only(descriptor_set):
+    adapter = _adapter(
+        descriptor_set,
+        operations=[_op("GetAccount"), _op("TransferFunds")],
+        allow_write_operations=True,
+    )
+    try:
+        tools = {tool.name: (adapter, tool) for tool in adapter.discover_tools()}
+    finally:
+        adapter.close()
+    summary = {op["name"]: op for op in summarize_capabilities(tools)["tools"]}
+    assert summary["bank_GetAccount"]["side_effect"] == "read"
+    assert summary["bank_TransferFunds"]["side_effect"] == "write"
+    assert all("classification_source" not in op for op in summary.values())
+
+
+def test_exposed_write_is_callable(descriptor_set, server):
+    adapter = _adapter(
+        descriptor_set,
+        target=server.target,
+        operations=[_op("TransferFunds")],
+        allow_write_operations=True,
+    )
+    try:
+        adapter.discover_tools()
+        result = asyncio.run(adapter.invoke("bank_TransferFunds", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert result["accountId"] == "A-1"
+    assert server.calls_by_method == {"TransferFunds": 1}
+
+
+@pytest.mark.parametrize("tool", ["bank_TransferFunds", "bank_GetAndResetBalance"])
+def test_hidden_write_is_rejected_by_invoke(descriptor_set, server, tool):
+    adapter = _adapter(
+        descriptor_set,
+        target=server.target,
+        operations=[_op("GetAccount"), _op("TransferFunds"), _op("GetAndResetBalance", write=True)],
+    )
+    try:
+        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
+        with pytest.raises(AdapterError, match="Unknown tool"):
+            asyncio.run(adapter.invoke(tool, {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert server.calls == 0
 
 
 def test_missing_method_fails_startup(descriptor_set):
@@ -348,11 +560,15 @@ def test_close_releases_the_channel(descriptor_set, server):
 # --- end to end -----------------------------------------------------------
 
 
-def _app(tmp_path: Path, descriptor_set: Path, target: str) -> Legacy2McpApp:
+def _app(tmp_path: Path, descriptor_set: Path, target: str, **overrides: Any) -> Legacy2McpApp:
     config = Legacy2McpConfig(
         server=ServerConfig(name="test"),
         adapters=[
-            AdapterConfig(id="bank", type="grpc", config=_config(descriptor_set, target=target))
+            AdapterConfig(
+                id="bank",
+                type="grpc",
+                config=_config(descriptor_set, target=target, **overrides),
+            )
         ],
         security=SecurityConfig(audit=AuditConfig(enabled=True, path=str(tmp_path / "audit.log"))),
     )
@@ -388,6 +604,22 @@ def test_end_to_end_call_is_audit_logged(tmp_path, descriptor_set, server):
     ]
     assert "SECRET-DETAIL-123" not in log
     assert server.calls == 2
+
+
+def test_hidden_write_is_rejected_by_dispatch(tmp_path, descriptor_set, server):
+    app = _app(
+        tmp_path,
+        descriptor_set,
+        server.target,
+        operations=[_op("GetAccount"), _op("TransferFunds"), _op("GetAndResetBalance", write=True)],
+    )
+    try:
+        for tool in ("bank_TransferFunds", "bank_GetAndResetBalance"):
+            with pytest.raises(ValueError, match="Unknown tool"):
+                asyncio.run(app._dispatch(tool, {"accountId": "A-1"}))
+    finally:
+        app.close()
+    assert server.calls == 0
 
 
 # --- optional dependency --------------------------------------------------
