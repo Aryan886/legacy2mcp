@@ -40,6 +40,8 @@ LANGUAGE_BY_EXT = {
     ".fnc": "plsql",
     ".ex": "elixir",
     ".exs": "elixir",
+    ".rb": "ruby",
+    ".rake": "ruby",
 }
 
 # Never application code, whatever the ignore files say.
