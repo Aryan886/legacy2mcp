@@ -561,3 +561,47 @@ def test_argparse_params_survive_handler_resolution(tmp_path):
     (tmp_path / "commands.py").write_text("def export(args): ...\n")
     (ep,) = run_analysis(tmp_path).entry_points
     assert (ep.handler, [p.name for p in ep.params]) == ("commands.py::export", ["path"])
+
+
+def _nest_project(tmp_path, exclude: str):
+    _write(tmp_path, {
+        "src/main.ts": f"""
+            import {{ NestFactory }} from "@nestjs/core";
+            import {{ RequestMethod }} from "@nestjs/common";
+
+            async function bootstrap() {{
+                const app = await NestFactory.create(AppModule);
+                app.setGlobalPrefix("api", {{ exclude: [{exclude}] }});
+            }}
+        """,
+        "src/app.module.ts": "export class AppModule {}\n",
+        "src/users.controller.ts": """
+            import { Controller, Get } from "@nestjs/common";
+
+            @Controller("users")
+            export class UsersController {
+                @Get(":id")
+                getUser() {
+                    return {};
+                }
+
+                @Get()
+                listUsers() {
+                    return [];
+                }
+            }
+        """,
+    })
+    return sorted(ep.name for ep in run_analysis(tmp_path).entry_points)
+
+
+def test_nestjs_global_prefix_exclusion_matches_a_route_param(tmp_path):
+    # NestJS writes the excluded route as `users/:id`; the entry point is `/users/{id}`.
+    paths = _nest_project(tmp_path, '{ path: "users/:id", method: RequestMethod.GET }')
+    assert paths == ["GET /api/users", "GET /users/{id}"]
+
+
+def test_nestjs_global_prefix_with_a_wildcard_exclusion_is_left_unapplied(tmp_path):
+    # Wildcard and regex excludes aren't matched, so no route is prefixed rather than guessed.
+    paths = _nest_project(tmp_path, '"users/(.*)"')
+    assert paths == ["GET /users", "GET /users/{id}"]

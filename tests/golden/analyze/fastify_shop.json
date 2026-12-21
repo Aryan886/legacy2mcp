@@ -284,20 +284,7 @@
       "name": "POST /api/orders",
       "method": "POST",
       "path": "/api/orders",
-      "params": [
-        {
-          "name": "request",
-          "type": null,
-          "required": true,
-          "location": "query"
-        },
-        {
-          "name": "reply",
-          "type": null,
-          "required": true,
-          "location": "query"
-        }
-      ],
+      "params": [],
       "middleware": []
     },
     {
@@ -310,18 +297,6 @@
       "method": "GET",
       "path": "/api/orders/{id}",
       "params": [
-        {
-          "name": "request",
-          "type": null,
-          "required": true,
-          "location": "query"
-        },
-        {
-          "name": "reply",
-          "type": null,
-          "required": true,
-          "location": "query"
-        },
         {
           "name": "id",
           "type": null,
@@ -598,21 +573,8 @@
       "path": "/api/orders",
       "input_schema": {
         "type": "object",
-        "properties": {
-          "request": {
-            "type": "string",
-            "description": "query-string parameter"
-          },
-          "reply": {
-            "type": "string",
-            "description": "query-string parameter"
-          }
-        },
-        "additionalProperties": false,
-        "required": [
-          "request",
-          "reply"
-        ]
+        "properties": {},
+        "additionalProperties": false
       },
       "notes": [
         "no authentication detected on this write"
@@ -632,14 +594,6 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "request": {
-            "type": "string",
-            "description": "query-string parameter"
-          },
-          "reply": {
-            "type": "string",
-            "description": "query-string parameter"
-          },
           "id": {
             "type": "string",
             "description": "URL path parameter"
@@ -647,8 +601,6 @@
         },
         "additionalProperties": false,
         "required": [
-          "request",
-          "reply",
           "id"
         ]
       },

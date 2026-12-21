@@ -223,7 +223,8 @@ def _apply_nestjs_global_prefixes(
             tuple(
                 sorted(
                     (
-                        normalize_path(path),
+                        # NestJS writes route params as `:id`; entry points carry `{id}`.
+                        normalize_path(re.sub(r":(\w+)", r"{\1}", path)),
                         method.upper() if method else None,
                     )
                     for path, method in config.excluded_routes
@@ -323,7 +324,7 @@ def _resolve_handlers(entry_points: list[EntryPoint], resolver: Resolver) -> lis
 
 
 _ROUTE_DECORATORS = {"route", "get", "post", "put", "patch", "delete", "head", "options", "api_view"}
-_JS_FRAMEWORKS = {"express", "nextjs"}
+_JS_FRAMEWORKS = {"express", "nextjs", "fastify"}
 _RUBY_FRAMEWORKS = {"rails", "sinatra"}
 _JS_PLUMBING = {"req", "res", "request", "response", "next", "ctx", "context"}
 

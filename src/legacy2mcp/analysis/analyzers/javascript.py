@@ -631,6 +631,12 @@ def use_server_directive(root) -> bool:
     return False
 
 
+# A NestJS exclude path with a wildcard or regex group (`users/(.*)`, `*`):
+# matching those is not attempted, so the global prefix is left unapplied
+# rather than guessed.
+_NEST_EXCLUDE_PATTERN = re.compile(r"[*()?+]")
+
+
 class JavaScriptAnalyzer:
     languages = ("javascript", "typescript")
 
@@ -1016,7 +1022,7 @@ class JavaScriptAnalyzer:
                     if item.type == "string":
                         path = static_string(item)
 
-                        if path is None:
+                        if path is None or _NEST_EXCLUDE_PATTERN.search(path):
                             return None
 
                         excluded.append((path, None))
@@ -1067,7 +1073,7 @@ class JavaScriptAnalyzer:
                             if method not in http_methods:
                                 return None
 
-                    if not seen_path or path is None:
+                    if not seen_path or path is None or _NEST_EXCLUDE_PATTERN.search(path):
                         return None
 
                     excluded.append((path, method))
