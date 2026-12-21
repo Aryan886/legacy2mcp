@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Scala analyzer** (#68): `legacy2mcp analyze` reads Play, Akka HTTP and
+  Pekko HTTP applications offline, with no Scala toolchain and nothing
+  compiled or run. Play's `conf/routes` table is parsed line by line (verbs,
+  `:id`/`*file`/`$id<regex>` paths, `->  /api  api.Routes` includes, `@`
+  injected controllers, `+` modifiers), and the Akka/Pekko directive DSL is
+  read from source (`path`, `pathPrefix`, `pathEnd`, `concat`, `~`, `&`
+  conjunctions, the `get`/`post`/… verbs) with one entry point per route and
+  a handler holding only that route's body. Play action builders
+  (`SecuredAction`, `AuthenticatedAction`, …) and the Akka auth directives
+  become the route's middleware, so an unauthenticated write is flagged.
+  Side effects: Slick (`+=`, `.update`, `.delete`, `.result`), Anorm, Doobie
+  and Slick plain SQL strings, Quill, JDBC statement calls, Play WS, sttp,
+  `Http().singleRequest`, play-mailer, Stripe and Kafka producers. Calls are
+  resolved through the types the file already spells out, including through a
+  wildcard import, so a write behind a repository or service layer is not
+  reported as read-only. `.scala` and `.sbt` are walked as Scala;
+  `conf/routes` and `conf/*.routes` as a route table. Two fixture apps
+  (`play_shop`, `akka_shop`) and their golden files, 21 snippet tests, and
+  the limits written down in `docs/analyze.md`.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added
