@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **FHIR CapabilityStatement discovery** (#174): `legacy2mcp discover` now
+  accepts a live `--fhir-url` or offline `--fhir-metadata-file`, validates a
+  REST server CapabilityStatement, and emits only advertised resource reads
+  and searches. Simple search parameters and `_count` become typed inputs;
+  unsupported FHIR shapes are omitted and flagged for review. Writes, custom
+  operations, history, vread, referenced definitions, and Bundle link
+  traversal are never emitted. Live discovery fetches only `/metadata`, and
+  generated REST configs use `application/fhir+json` while keeping writes off.
 - **Perl analyzer** (#72): `legacy2mcp analyze` reads Perl codebases offline with
   `tree-sitter-perl`. Entry points come from CGI scripts (one route at the
   file's own path, `POST` when it reads form data), Mojolicious::Lite routes,
