@@ -48,6 +48,8 @@ dev = [
     "tree-sitter-java>=0.23,<1",
     "anthropic>=2.13,<3",
     "graphql-core>=3.2,<4",
+    "pymongo>=4.6,<5",
+    "mongomock>=4.1,<5",
     "ruff==0.17.6",
 ]
 # `legacy2mcp analyze` (whole-codebase analysis). Kept out of the core install
@@ -72,6 +74,8 @@ queue = ["pika>=1.3,<2"]
 # query from a mutation and build its input schema. HTTP goes through
 # `requests` (already core).
 graphql = ["graphql-core>=3.2,<4"]
+# MongoDB adapter driver, imported lazily when a find tool is first called.
+mongodb = ["pymongo>=4.6,<5"]
 # `legacy2mcp init`'s AI assist and `analyze --provider openai` are plain
 # HTTP calls via `requests` (already core). `analyze --provider anthropic`
 # uses the official Anthropic SDK, installed only with this extra.
