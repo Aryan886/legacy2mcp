@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from `dsn_env` and never appears in errors. `pymongo` is an optional extra
   (`legacy2mcp[mongodb]`). Writes and drafting fields from sampled documents
   at `init` are a follow-up.
+- **NestJS global route prefixes** (#235): the JavaScript/TypeScript
+  analyzer now detects static prefixes configured using
+  `app.setGlobalPrefix()` and applies them to NestJS controller routes
+  across files. Global prefixes and controller paths are combined,
+  with leading and trailing slashes normalized. Prefixes are applied
+  unconditionally, including when a controller path already contains
+  the same prefix. Static excluded routes are respected; dynamic or
+  unsupported prefix/exclusion configurations are skipped.
 - **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
   standalone procedures and functions. A call is an anonymous PL/SQL block with named
   notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and

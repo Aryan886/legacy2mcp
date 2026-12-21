@@ -30,7 +30,11 @@ from __future__ import annotations
 import posixpath
 import re
 
-from legacy2mcp.analysis.analyzers.base import FileResult, Mount
+from legacy2mcp.analysis.analyzers.base import (
+    FileResult,
+    Mount,
+    NestJSGlobalPrefix,
+)
 from legacy2mcp.analysis.analyzers.common import sql_effect
 from legacy2mcp.analysis.model import Class, EntryPoint, Function, MethodBranch, Module, Param, SideEffect
 from legacy2mcp.analysis.walk import SourceFile
@@ -662,6 +666,9 @@ class JavaScriptAnalyzer:
         fastify_apps: set[str] = set()  # identifiers holding a fastify instance
         self._collect_imports(root, imports)
         module.imports = dict(sorted(imports.map.items()))
+        result.nestjs_global_prefixes.extend(
+            self._nestjs_global_prefixes(root, imports)
+        )
         # Variables bound to a constructed client (`const stripe = new Stripe(key)`,
         # `const mailer = nodemailer.createTransport()`) resolve like their source
         # for side-effect classification, but aren't imports.
@@ -921,6 +928,249 @@ class JavaScriptAnalyzer:
             call_sites=dict(sorted(scanner.call_sites.items())),
             method_branches=sorted(scanner.branches, key=lambda b: (b.start, b.method)),
         )
+
+    def _nestjs_global_prefixes(
+        self, root, imports: _Imports
+    ) -> list[NestJSGlobalPrefix]:
+        """Detect static NestJS global prefixes and excluded routes."""
+
+        app_instances = set()
+        configs = []
+
+        http_methods = {
+            "GET",
+            "POST",
+            "PUT",
+            "DELETE",
+            "PATCH",
+            "OPTIONS",
+            "HEAD",
+            "ALL",
+        }
+
+        def static_string(node):
+            if node is None:
+                return None
+
+            if node.type == "string":
+                return _string_value(node)
+
+            if node.type == "template_string":
+                if any(
+                    child.type == "template_substitution"
+                    for child in node.named_children
+                ):
+                    return None
+
+                return _string_value(node)
+
+            return None
+
+        def property_name(pair):
+            key = pair.child_by_field_name("key")
+
+            if key is None or key.type == "computed_property_name":
+                return None
+
+            if key.type == "string":
+                return _string_value(key)
+
+            if key.type in {"property_identifier", "identifier"}:
+                return _text(key)
+
+            return None
+
+        def parse_exclusions(options):
+            excluded = []
+            seen_exclude = False
+
+            for child in options.named_children:
+                if child.type == "comment":
+                    continue
+
+                if child.type != "pair":
+                    return None
+
+                name = property_name(child)
+
+                if name is None:
+                    return None
+
+                if name != "exclude":
+                    continue
+
+                if seen_exclude:
+                    return None
+
+                seen_exclude = True
+                value = child.child_by_field_name("value")
+
+                if value is None or value.type != "array":
+                    return None
+
+                for item in value.named_children:
+                    if item.type == "comment":
+                        continue
+
+                    # String exclusion: applies to every HTTP method.
+                    if item.type == "string":
+                        path = static_string(item)
+
+                        if path is None:
+                            return None
+
+                        excluded.append((path, None))
+                        continue
+
+                    # Object exclusion: path plus optional method.
+                    if item.type != "object":
+                        return None
+
+                    path = None
+                    method = None
+                    seen_path = False
+                    seen_method = False
+
+                    for prop in item.named_children:
+                        if prop.type == "comment":
+                            continue
+
+                        if prop.type != "pair":
+                            return None
+
+                        prop_name = property_name(prop)
+                        prop_value = prop.child_by_field_name("value")
+
+                        if prop_name == "path":
+                            if seen_path:
+                                return None
+
+                            seen_path = True
+                            path = static_string(prop_value)
+
+                        elif prop_name == "method":
+                            if seen_method:
+                                return None
+
+                            seen_method = True
+
+                            method = static_string(prop_value)
+
+                            if method is not None:
+                                method = method.upper()
+                            else:
+                                qualified = imports.qualify(
+                                    _dotted(prop_value) or ""
+                                )
+                                method = qualified.rsplit(".", 1)[-1]
+
+                            if method not in http_methods:
+                                return None
+
+                    if not seen_path or path is None:
+                        return None
+
+                    excluded.append((path, method))
+
+            return excluded
+
+        # Find variables initialized with NestFactory.create().
+        for node in self._walk(root):
+            if node.type != "variable_declarator":
+                continue
+
+            name_node = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+
+            if (
+                name_node is None
+                or name_node.type != "identifier"
+                or value is None
+            ):
+                continue
+
+            if value.type == "await_expression" and value.named_children:
+                value = value.named_children[0]
+
+            if value.type != "call_expression":
+                continue
+
+            function = value.child_by_field_name("function")
+            qualified = imports.qualify(_dotted(function) or "")
+
+            if qualified == "@nestjs/core.NestFactory.create":
+                app_instances.add(_text(name_node))
+
+        # Find setGlobalPrefix() calls on those application instances.
+        for node in self._walk(root):
+            if node.type != "call_expression":
+                continue
+
+            function = node.child_by_field_name("function")
+            name = _dotted(function)
+
+            if not name or "." not in name:
+                continue
+
+            receiver, method = name.rsplit(".", 1)
+
+            if receiver not in app_instances or method != "setGlobalPrefix":
+                continue
+
+            args = _args(node)
+
+            if not args:
+                configs.append(
+                    NestJSGlobalPrefix(prefix=None, valid=False)
+                )
+                continue
+
+            # The prefix must be statically known.
+            prefix = static_string(args[0])
+
+            if prefix is None:
+                configs.append(
+                    NestJSGlobalPrefix(prefix=None, valid=False)
+                )
+                continue
+
+            # Only the prefix and options arguments are supported.
+            if len(args) > 2:
+                configs.append(
+                    NestJSGlobalPrefix(prefix=prefix, valid=False)
+                )
+                continue
+
+            excluded = []
+
+            if len(args) == 2:
+                options = args[1]
+
+                if options.type != "object":
+                    configs.append(
+                        NestJSGlobalPrefix(prefix=prefix, valid=False)
+                    )
+                    continue
+
+                excluded = parse_exclusions(options)
+
+                # Do not guess when exclusions are dynamic or unsupported.
+                if excluded is None:
+                    configs.append(
+                        NestJSGlobalPrefix(prefix=prefix, valid=False)
+                    )
+                    continue
+
+            configs.append(
+                NestJSGlobalPrefix(
+                    prefix=prefix,
+                    excluded_routes=excluded,
+                    valid=True,
+                )
+            )
+
+        return configs
+
 
     def _nestjs_entry_points(self, root, rel: str, imports: _Imports) -> list[EntryPoint]:
         """Detect NestJS controller methods decorated with HTTP route decorators."""
