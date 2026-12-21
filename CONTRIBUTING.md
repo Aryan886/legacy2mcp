@@ -70,7 +70,7 @@ one package per stage, each producing a section of one typed `Analysis`
 | You want to... | Edit | Test with |
 |---|---|---|
 | Detect a new framework's routes / jobs / handlers | `analyzers/python.py` (`_decorator_entry_points`, `_call_entry_points`) or `analyzers/javascript.py` (`_call_entry_points`) | a snippet test in `tests/test_analysis_python.py` / `test_analysis_javascript.py` |
-| Recognise a new side effect (an SDK call) | `classify_call` (Python) / `classify_js_call` (JS) | same files, `test_side_effects` |
+| Recognise a new side effect (an SDK call) | `classify_call` (Python) / `classify_js_call` (JS) / `classify_ruby_call` (Ruby) | same files, `test_side_effects` |
 | Change a risk rule | `risk/rules.py` | `tests/test_analysis_flows.py` |
 | Add a language | a new `analyzers/<lang>.py` implementing the `Analyzer` protocol in `analyzers/base.py`, registered in `analyzers/__init__.py` | a fixture app under `tests/fixtures/analyze/` + golden file |
 | Change the report | `report/assets/report.js` / `report.css` (plain JS, no build step) | `tests/test_analysis_report.py`, and `pytest tests/smoke` with Playwright installed |
