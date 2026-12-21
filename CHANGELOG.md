@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Perl analyzer** (#72): `legacy2mcp analyze` reads Perl codebases offline with
+  `tree-sitter-perl`. Entry points come from CGI scripts (one route at the
+  file's own path, `POST` when it reads form data), Mojolicious::Lite routes,
+  Mojolicious route tables including `$r->under('/admin')` bridges whose prefix
+  and auth check the routes under them inherit, Dancer/Dancer2 routes with
+  `prefix`, and Catalyst `:Path`/`:Local`/`:Global`/`:Chained` actions whose
+  chained path is built from their ancestors and whose captures are named after
+  the parameters they fill. Side effects cover DBI `do`/`prepare`/`execute` with
+  the table and verb taken from the SQL string (heredocs included), DBIx::Class
+  `create`/`update`/`delete` against the result class named in
+  `->model('DB::Order')`, LWP::UserAgent/HTTP::Tiny/Mojo::UserAgent/WWW::Mechanize,
+  Net::SMTP/Email::Sender/MIME::Lite and `open` pipes to `sendmail`, `open`
+  writes, `unlink`/`rename`, File::Path, File::Slurp, Path::Tiny, and
+  `authenticate`/`login`/password changes. A bridge counts as authentication
+  only when its target action is an auth check, and `:Action` alone is a
+  callable rather than a route. Nothing in the scanned repo is executed and no
+  Perl toolchain is needed.
+
 ## [0.10.0] - 2026-12-21
 
 ### Added

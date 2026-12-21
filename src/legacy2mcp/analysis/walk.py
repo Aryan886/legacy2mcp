@@ -44,6 +44,9 @@ LANGUAGE_BY_EXT = {
     ".sbt": "scala",
     ".rb": "ruby",
     ".rake": "ruby",
+    ".pl": "perl",
+    ".pm": "perl",
+    ".cgi": "perl",
 }
 
 # Files with no extension that are still source: Play's route table lives at

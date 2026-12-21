@@ -326,6 +326,9 @@ def _resolve_handlers(entry_points: list[EntryPoint], resolver: Resolver) -> lis
 _ROUTE_DECORATORS = {"route", "get", "post", "put", "patch", "delete", "head", "options", "api_view"}
 _JS_FRAMEWORKS = {"express", "nextjs", "fastify"}
 _RUBY_FRAMEWORKS = {"rails", "sinatra"}
+# Perl's `param` merges query and body values the same way, so its frameworks
+# take the same rule.
+_PERL_FRAMEWORKS = {"cgi", "mojolicious", "dancer", "catalyst"}
 _JS_PLUMBING = {"req", "res", "request", "response", "next", "ctx", "context"}
 
 _PRIMITIVES = {None, "str", "int", "float", "bool", "Optional[str]", "Optional[int]", "int | None", "str | None",
@@ -367,7 +370,7 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
             params.append(p)
             continue
         elif p.location is None:
-            if ep.framework in _RUBY_FRAMEWORKS:
+            if ep.framework in _RUBY_FRAMEWORKS or ep.framework in _PERL_FRAMEWORKS:
                 # Ruby's `params` merges path, query and body values, so a bare
                 # `params[:x]` has no location of its own: the verb decides.
                 p = replace(p, location="query" if ep.method in {"GET", "HEAD", "DELETE", "OPTIONS"} else "body")

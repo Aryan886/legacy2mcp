@@ -210,6 +210,15 @@ See a [sample report from a real open-source app](docs/sample-report/).
   `File` writes and Devise auth. Install the optional parser with
   `pip install "legacy2mcp[analyze]"`.
 
+- **Perl:** CGI scripts (one route at the file's own path), Mojolicious::Lite
+  routes and Mojolicious route tables (`$r->get('/x')->to('orders#create')`,
+  `$r->under('/admin')` bridges), Dancer/Dancer2 routes with `prefix`, and
+  Catalyst `:Path`/`:Local`/`:Global`/`:Chained` actions with `:Args` and
+  `:CaptureArgs`; DBI `do`/`prepare`/`execute` with the table and verb from the
+  SQL, DBIx::Class, LWP/HTTP::Tiny/Mojo::UserAgent, Net::SMTP/Email::Sender and
+  `sendmail` pipes, file writes and auth calls. Install the optional parser with
+  `pip install "legacy2mcp[analyze]"`.
+
 - **Oracle PL/SQL:** Package procedures and functions, ORDS REST
   handlers, Oracle Scheduler and legacy `DBMS_JOB` jobs.
 
