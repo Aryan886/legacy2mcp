@@ -11,7 +11,7 @@
 # OWASP legacy2mcp
 
 **Understand any codebase, then turn the flows you approve into a safe MCP server.**<br/>
-Python, JavaScript/TypeScript, Java, Kotlin, Scala and Elixir. Offline, no API key, nothing executed or uploaded.
+Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir and Ruby. Offline, no API key, nothing executed or uploaded.
 
 <p>
   <a href="https://owasp.org/projects/legacy2mcp"><img src="https://img.shields.io/badge/level-incubator-2f80ed?style=for-the-badge" alt="Level: Incubator" /></a>
@@ -53,13 +53,13 @@ Python, JavaScript/TypeScript, Java, Kotlin, Scala and Elixir. Offline, no API k
 
 **Make your existing app AI-ready in seconds. No rewrite, no risk.**
 
-legacy2mcp is an OWASP Incubator Project that gives AI agents safe access to the applications you already have. Point it at a Python, JavaScript/TypeScript, Java, Kotlin, Scala or Elixir codebase and it generates an MCP server, with guardrails built in, for just the parts you approve.
+legacy2mcp is an OWASP Incubator Project that gives AI agents safe access to the applications you already have. Point it at a Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir or Ruby codebase and it generates an MCP server, with guardrails built in, for just the parts you approve.
 
 ### How it works
 
 ```mermaid
 flowchart LR
-  A["Your codebase<br/>Python · JS/TS · Java · Kotlin · Scala · Elixir"] --> B["analyze<br/>entry points, flows,<br/>side effects"]
+  A["Your codebase<br/>Python · JS/TS · Java · Kotlin · Scala · Elixir · Ruby"] --> B["analyze<br/>entry points, flows,<br/>side effects"]
   B --> C{"Risk per flow"}
   C -->|read-only| D["report.html<br/>you tick the tools"]
   C -->|low-risk write| D
@@ -88,7 +88,7 @@ flowchart LR
 
 | You have | Run |
 |---|---|
-| A codebase on your computer (Python, JS/TS, Java, Kotlin, Scala, Elixir, PL/SQL) | `legacy2mcp analyze ./my-app` |
+| A codebase on your computer (Python, JS/TS, Java, Kotlin, Scala, Elixir, Ruby, PL/SQL) | `legacy2mcp analyze ./my-app` |
 | A SOAP service (WSDL URL) | `legacy2mcp init --wsdl-url <url>` |
 | A REST API | `legacy2mcp init --rest-url <url>` |
 | A website or web app | `legacy2mcp init --webpage-url <url>` |
@@ -97,7 +97,7 @@ flowchart LR
 
 No install? `uvx legacy2mcp start` runs it without installing anything.
 
-You need Python 3.10+ and a local Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir or Oracle PL/SQL project.
+You need Python 3.10+ and a local Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir, Ruby or Oracle PL/SQL project.
 No API key. Nothing in your project is run or uploaded.
 
 **1. Install**
@@ -259,7 +259,7 @@ See the [security model](docs/security.md).
   good starting points are labeled [`good first issue`](https://github.com/OWASP/legacy2mcp/labels/good%20first%20issue)
 - **Add a legacy technology:** help legacy2mcp reach more systems with a new
   [adapter](docs/adding-an-adapter.md) (mainframe, IBM i, LDAP, MQ, …) or a new
-  [language analyzer](docs/adding-an-analyzer.md) (C#, PHP, Ruby, …). See the
+  [language analyzer](docs/adding-an-analyzer.md) (C#, PHP, …). See the
   [`legacy-tech`](https://github.com/OWASP/legacy2mcp/labels/legacy-tech) issues.
 - **Contributing:** see [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code of Conduct](CODE_OF_CONDUCT.md)
 - **Security issues:** report privately per the [security policy](SECURITY.md)

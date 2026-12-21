@@ -42,8 +42,6 @@ LANGUAGE_BY_EXT = {
     ".exs": "elixir",
     ".scala": "scala",
     ".sbt": "scala",
-
-
     ".rb": "ruby",
     ".rake": "ruby",
 }
