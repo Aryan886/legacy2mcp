@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
 ### Added
+- **Fastify routes in `legacy2mcp analyze`** (#293): `fastify.get(...)` and the
+  other verbs on an instance made by `fastify()` / `Fastify()` (including
+  `require("fastify")()`), `fastify.route({ method, url, handler })`, and
+  `fastify.register(plugin, { prefix })` as a mount. A route's
+  `(request, reply)` handler arguments are not tool inputs.
+- **"How risk is decided" table in `docs/analyze.md`** (#289): one row per
+  side-effect kind and op, checked against `analysis/risk/rules.py` by a test
+  so the docs can't drift from the rules.
 - **IBM Informix database dialect** (#89): `dialect: informix` reads user
   tables, columns (with `coltype` decoded to type names) and primary keys from
   the Informix system catalog over optional `pyodbc`
@@ -54,8 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   across files. Global prefixes and controller paths are combined,
   with leading and trailing slashes normalized. Prefixes are applied
   unconditionally, including when a controller path already contains
-  the same prefix. Static excluded routes are respected; dynamic or
-  unsupported prefix/exclusion configurations are skipped.
+  the same prefix. Static excluded routes are respected, including ones
+  written with route params (`users/:id`); dynamic, wildcard or regex
+  prefix/exclusion configurations leave the prefix unapplied rather than
+  guessed.
 - **Oracle stored procedures** (#10): `procedures:` now works on `dialect: oracle` for
   standalone procedures and functions. A call is an anonymous PL/SQL block with named
   notation and every value bound, so a defaulted `IN` parameter can be left out; `OUT` and
