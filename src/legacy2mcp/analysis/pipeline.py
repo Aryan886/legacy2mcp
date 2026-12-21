@@ -365,8 +365,9 @@ def _locate_params(ep: EntryPoint) -> EntryPoint:
             continue  # read by another method's branch of the same view
         if p.name in path_names:
             p = replace(p, location="path", required=True)
-        elif ep.framework == "phoenix":
-            # `params` combines path/query/body values without proving a location.
+        elif ep.framework in {"phoenix", "cfml", "coldbox", "fw1"}:
+            # `params` (and ColdBox's `event.getValue()`, FW/1's `rc`) combine
+            # path/query/body values without proving a location.
             params.append(p)
             continue
         elif p.location is None:

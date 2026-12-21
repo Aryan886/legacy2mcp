@@ -1,6 +1,6 @@
 # `legacy2mcp analyze`, `report` and `generate`
 
-Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir, Ruby, Perl or Oracle PL/SQL codebase and it
+Point legacy2mcp at a local Python, JavaScript/TypeScript, Java, Kotlin, Scala, Elixir, Ruby, Perl, ColdFusion or Oracle PL/SQL codebase and it
 tells you what the code does, which business flows exist, how risky each one
 is, which MCP tools to build and in what order. It can then generate the MCP
 server for the flows you approve.
@@ -19,12 +19,12 @@ A sample report generated from a public open-source app is in
 
 ## What it finds
 
-|  | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) | Scala (tree-sitter) | Elixir (tree-sitter) | Ruby (tree-sitter) | Perl (tree-sitter) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Fastify (`fastify.get`, `fastify.route({…})`, `fastify.register(…, { prefix })` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) | Phoenix router `scope`, `pipe_through`, `get`/`post`/`put`/`patch`/`delete` and `resources` | Rails `config/routes.rb` (`get`/`post`/…, `match`, `root`, `resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes, nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra `get "/x" do … end` at the top level or in a `Sinatra::Base` subclass | CGI scripts (one route at the file's own path, `POST` when it reads form data), Mojolicious::Lite `get '/x' => sub {}`, Mojolicious route tables (`$r->get('/x')->to('orders#create')`, `$r->under('/admin')` bridges, `->route(...)->via(...)`), Dancer/Dancer2 routes with `prefix`, Catalyst `:Path`/`:Local`/`:Global`/`:Chained` with `:Args`/`:CaptureArgs` |
-| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs | None yet: routes are the only entry points a Scala file contributes | Oban worker `perform/1`; Broadway `handle_message/3` and `handle_batch/4`; literal Quantum `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries. Dynamic job lists and callback closures are skipped. | ActiveJob and Sidekiq `perform`, Rake `task` blocks, `whenever` `every … do runner "Class.method" end` schedules | — no job or CLI convention is detected: a cron-driven script is analyzed for its side effects only |
-| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) | Ecto `Repo.all`/`get`/`one` and writes/transactions, raw SQL queries, HTTPoison/Req/Tesla, Swoosh/Bamboo, Stripe, `File` mutations, Oban inserts | ActiveRecord (`create`/`save`/`update`/`destroy`/`delete_all`/`update_all` vs `find`/`where`/`pluck`), raw SQL through `execute`/`find_by_sql`, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer `deliver_now`/`deliver_later`, `perform_later`/`perform_async`/Bunny `publish`, `File`/`FileUtils` writes, ActiveStorage `attach`, Devise `sign_in` and password changes | DBI `do`/`prepare`/`execute` with the table and verb taken from the SQL (heredocs included), DBIx::Class `create`/`update`/`delete` against the result class named in `->model('DB::Order')`, LWP::UserAgent/HTTP::Tiny/Mojo::UserAgent/WWW::Mechanize, Net::SMTP/Email::Sender/MIME::Lite and `open` pipes to `sendmail`, `open` writes/`unlink`/`rename`/File::Path/File::Slurp/Path::Tiny, `authenticate`/`login`/password changes |
-| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` | Phoenix `:id` route parameters are marked as path inputs. Other function parameters, including `params`, keep an unclassified location unless they match a route parameter; underscore-prefixed unused params and `conn` are omitted. | `params[:x]`, `params.require(:x).permit(…)`, `:id` route segments; Devise `before_action`/`skip_before_action` decide the route's `authenticated` flag | `$q->param`, `$c->param`, `route_parameters`/`body_parameters`/`query_parameters`, `$c->req->params->{x}`, `:id` route segments, and Catalyst `:Args(n)`/`:CaptureArgs(n)` captures named after the parameters they fill when the sub names them |
+|  | Python (stdlib `ast`) | JavaScript / TypeScript (tree-sitter) | Java (tree-sitter) | Kotlin (tree-sitter) | Scala (tree-sitter) | Elixir (tree-sitter) | Ruby (tree-sitter) | Perl (tree-sitter) | ColdFusion (tag scanner) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| HTTP routes | Flask (incl. blueprints), FastAPI (incl. `APIRouter` and `include_router()` prefixes), Django URLconfs (`include()`, class-based views) | Express (`app.get`, `router.route().get()`, `app.use()` mounts), Fastify (`fastify.get`, `fastify.route({…})`, `fastify.register(…, { prefix })` mounts), Next.js pages router and app router, Next.js server actions (`"use server"` files, one `POST` entry point per exported async function) | Spring Boot (`@RestController`, `@RequestMapping`, `@GetMapping`/..., `@PreAuthorize`/`@Secured`), Java Servlets (`@WebServlet`, `WEB-INF/web.xml`), JAX-RS (`@Path`, `@GET`/`@POST`/...) | Spring Boot (`@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/…, `@PreAuthorize`/`@Secured`), Ktor (`routing { }`, nesting through `route(…)`, `method(…)` and `authenticate { }`, the `get`/`post`/… verbs, same-file `fun Route.x()` route groups) | Phoenix router `scope`, `pipe_through`, `get`/`post`/`put`/`patch`/`delete` and `resources` | Rails `config/routes.rb` (`get`/`post`/…, `match`, `root`, `resources`/`resource` with `only:`/`except:`, `namespace`/`scope` prefixes, nested resources, `member`/`collection`, and routes inside `if`/`case`), Sinatra `get "/x" do … end` at the top level or in a `Sinatra::Base` subclass | CGI scripts (one route at the file's own path, `POST` when it reads form data), Mojolicious::Lite `get '/x' => sub {}`, Mojolicious route tables (`$r->get('/x')->to('orders#create')`, `$r->under('/admin')` bridges, `->route(...)->via(...)`), Dancer/Dancer2 routes with `prefix`, Catalyst `:Path`/`:Local`/`:Global`/`:Chained` with `:Args`/`:CaptureArgs` | Every `.cfm` page at its own path (`index.cfm` is its directory, `Application.cfm` is not a URL); `<cffunction access="remote">` at `/path/File.cfc?method=name`; ColdBox handler actions at `/{handler}/{action}` (the default `:handler/:action?` route, `index` at `/{handler}`); FW/1 controller actions at `/index.cfm?action={section}.{item}` |
+| Other entry points | click / typer commands, argparse sub-commands, Django management commands, Celery tasks, APScheduler and `schedule` jobs, pika consumers | commander commands, node-cron / node-schedule jobs, BullMQ workers, amqplib and kafkajs consumers | `@Async` Spring background methods | `@Scheduled` Spring jobs | None yet: routes are the only entry points a Scala file contributes | Oban worker `perform/1`; Broadway `handle_message/3` and `handle_batch/4`; literal Quantum `config ..., Scheduler, jobs: [{cron, {Module, :function, args}}]` entries. Dynamic job lists and callback closures are skipped. | ActiveJob and Sidekiq `perform`, Rake `task` blocks, `whenever` `every … do runner "Class.method" end` schedules | — no job or CLI convention is detected: a cron-driven script is analyzed for its side effects only | None yet: a scheduled task is configured in the ColdFusion administrator, not in source |
+| Side effects | SQLAlchemy, Django ORM, raw SQL (table names), PyMongo, `requests`/`httpx`/`aiohttp`, Stripe/Braintree, `smtplib`/Django mail/SendGrid, Celery/RQ queues, file writes, auth (`login_user`, `set_password`, JWT) | Prisma, Mongoose/Sequelize/TypeORM, raw SQL, `fetch`/axios, Stripe, nodemailer/Resend/SendGrid, BullMQ/amqplib/SQS, `fs` writes, jwt/bcrypt | Spring Data JPA, `JdbcTemplate`, `EntityManager`, raw SQL, `RestTemplate`/`WebClient`/`HttpClient`, Stripe/PayPal, `JavaMailSender`, `KafkaTemplate`/`JmsTemplate`/`RabbitTemplate`, `Files` writes, `PasswordEncoder` | Spring Data JPA (incl. repository interfaces declared in the same file), `JdbcTemplate`, raw SQL, Exposed (`insert`/`update`/`deleteWhere` vs `select`), `RestTemplate`/`WebClient`, Stripe, `JavaMailSender`, `KafkaTemplate`/`RabbitTemplate`, Ktor `HttpClient` (`get`, `post`/`put`/`patch`/`delete`, `submitForm`, `send`/`exchange`) | Ecto `Repo.all`/`get`/`one` and writes/transactions, raw SQL queries, HTTPoison/Req/Tesla, Swoosh/Bamboo, Stripe, `File` mutations, Oban inserts | ActiveRecord (`create`/`save`/`update`/`destroy`/`delete_all`/`update_all` vs `find`/`where`/`pluck`), raw SQL through `execute`/`find_by_sql`, `Net::HTTP`/Faraday/HTTParty/RestClient, Stripe/Braintree, ActionMailer `deliver_now`/`deliver_later`, `perform_later`/`perform_async`/Bunny `publish`, `File`/`FileUtils` writes, ActiveStorage `attach`, Devise `sign_in` and password changes | DBI `do`/`prepare`/`execute` with the table and verb taken from the SQL (heredocs included), DBIx::Class `create`/`update`/`delete` against the result class named in `->model('DB::Order')`, LWP::UserAgent/HTTP::Tiny/Mojo::UserAgent/WWW::Mechanize, Net::SMTP/Email::Sender/MIME::Lite and `open` pipes to `sendmail`, `open` writes/`unlink`/`rename`/File::Path/File::Slurp/Path::Tiny, `authenticate`/`login`/password changes | `<cfquery>` and `queryExecute()` (verb and first table), `<cfstoredproc>`, `<cfhttp>`, `<cfmail>`, `<cffile>`/`<cfdirectory>` and `fileWrite()`/`fileDelete()`, `<cflogin>`/`<cfloginuser>`/`<cflogout>`/`getAuthUser()` |
+| Inputs | signature params, `request.args`/`request.form`/`request.GET`/`request.POST`, argparse `add_argument()` | `req.body`/`req.query`/`req.params`, destructuring, `await request.json()`, `searchParams.get()` | `@PathVariable`/`@PathParam`, `@RequestParam`/`@QueryParam`, `@RequestBody`, `@FormParam`, `req.getParameter()` | `@PathVariable`, `@RequestParam` (incl. `required = false` and nullable types), `@RequestBody`, `@RequestHeader`, `@CookieValue`, `@RequestPart` | Phoenix `:id` route parameters are marked as path inputs. Other function parameters, including `params`, keep an unclassified location unless they match a route parameter; underscore-prefixed unused params and `conn` are omitted. | `params[:x]`, `params.require(:x).permit(…)`, `:id` route segments; Devise `before_action`/`skip_before_action` decide the route's `authenticated` flag | `$q->param`, `$c->param`, `route_parameters`/`body_parameters`/`query_parameters`, `$c->req->params->{x}`, `:id` route segments, and Catalyst `:Args(n)`/`:CaptureArgs(n)` captures named after the parameters they fill when the sub names them | `url.x` and `form.x` reads (including inside `<cfqueryparam>`), `<cfparam name="url.x">`, `<cfargument>`, ColdBox `event.getValue()`, FW/1 `rc.x`; a write to one of those scopes is not an input |
 
 **Oracle PL/SQL** uses a lightweight, dependency-free parser:
 
@@ -200,7 +200,8 @@ never contains an absolute local path. Top-level sections: `summary`, `scan`,
 This is static analysis. Calls through dynamic dispatch, dependency
 injection containers, reflection, or variables whose type isn't visible
 locally aren't followed, so "read-only" means "no write was found". Treat
-the report as a map to review, not a proof. Python, JS/TS, Java, Kotlin, Scala, Elixir and PL/SQL are currently supported;
+the report as a map to review, not a proof. Python, JS/TS, Java, Kotlin, Scala, Elixir, Ruby, ColdFusion
+and PL/SQL are currently supported;
 other languages are on the [roadmap](roadmap.md).
 
 PL/SQL analysis is deliberately limited to common static patterns.
@@ -353,6 +354,98 @@ one-liners come back as syntax errors. The file is still read for what parsed,
 `parse_error` names the lines, and the run continues. `build.sbt` is parsed as
 Scala and contributes nothing. 7,200 truncated and mangled variants of 800 real
 files raised no exception.
+
+ColdFusion has limits of its own, and they follow from ColdFusion's own
+conventions.
+
+**Web root.** Every `.cfm` is reported at its own path, because a ColdFusion
+server serves any template under the web root. The scan does not know your web
+root: paths are relative to the scanned root, so an app deployed from `www/`
+shows `/www/...`, and a framework directory that ships inside the repo
+(`wheels/`, `coldbox/system/`) is listed at its path even though a deployment
+usually keeps it outside the web root. `Application.cfm` is not a URL -- it
+runs inside every request -- and is not listed; a `.cfm` used purely as an
+include fragment still is, because it is still reachable.
+
+**What is not read at all.** REST mappings (`restInitApplication`, the
+`restpath`/`httpmethod` attributes), `<cfthread>`, `cfexecute`, `.cfr` scripts,
+scheduled tasks (they live in the server administrator, not in source), and
+custom tags (`<cf_myTag>`) contribute nothing: a page that only calls a custom
+tag reports no call for it.
+
+**The tag scanner.** A tag header ends at the first `>` outside quotes, so a
+bare `>` comparison inside a tag expression (`<cfif a > 5>`) ends the tag early
+and the rest of that line is read as text; `GT` (as the CFML documentation
+recommends) cannot hit this. An unterminated quote, `<cfscript>`, `<cfquery>` or
+`<!--- --->` comment sets `parse_error` and the scan resumes at the next `<`, so
+a broken tag does not hide the rest of the file. A file that starts with a
+byte-order mark is read normally.
+
+**Entry points are conventions.** A remote method is
+`/path/File.cfc?method=name`. A ColdBox action is `/{handler}/{action}`, and
+`/{handler}` for `index`, under the framework's default `:handler/:action?`
+route: an app whose `config/Router.cfc` removes that route or maps it under a
+namespace has different URLs, and the custom routes declared in that router are
+not read at all. An FW/1 action is `/index.cfm?action={section}.{item}`, the URL
+the FW/1 documentation uses; `generateSES` pretty URLs (`/section/item`) are not
+reported, a controller under a subsystem directory is skipped, and an action is
+recognized by its `rc`-only signature. A ColdBox handler is recognized by its
+`handlers/` location and an `extends` that ends in `EventHandler`: a handler CFC
+that extends anything else, or nothing, produces **no routes at all** and its
+actions are missing from the report rather than reported at a guessed path. The
+same is true of `handlers/` or `controllers/` below the scanned root rather than
+at it (a sample app under `test-harness/`, say).
+
+**Auth.** `<cflogin>` counts as a gate only when the block it opens contains a
+`<cflocation>`, `<cfabort>`, `<cfthrow>` or an `isUserLoggedIn()`/`getAuthUser()`
+check; a `<cflogin>` block that only renders something is not authentication,
+and neither is `isUserLoggedIn()` used to decide what to display. `getAuthUser()`
+throws for a caller who is not logged in, so it is a gate -- but only where it
+is not itself inside a branch that already asked whether the caller is logged
+in. `if (isUserLoggedIn()) { who = getAuthUser(); }` -- with or without the
+braces -- is a page anyone can fetch; `if (getAuthUser() != "") { ... }` is a
+gated page, because the question is asked in the condition. A non-empty
+`roles="..."` is a gate too.
+
+Three guards are **not** attributed, on purpose, and a page that relies on one
+is reported as not authenticated -- the safe direction, and a question rather
+than a verdict:
+
+- a login check in `Application.cfc`'s `onRequestStart`, the usual app-wide
+  guard, is not applied to the pages it protects;
+- a guard in an included file (`<cfinclude template="_auth.cfm">`) is not
+  applied to the page that includes it, although the included file's own code is
+  read;
+- the hand-written inverted guard is not read either, because only a guard
+  inside `<cflogin>` counts:
+
+  ```cfm
+  <cfif NOT isUserLoggedIn()>
+    <cflocation url="/login.cfm">
+  </cfif>
+  ```
+
+  This shape is the most common way a login gate is written by hand, so treat a
+  "not authenticated" note on such a page as the question it is, and check the
+  page before acting on it.
+
+**Effects.** A `<cfquery>` body gives its verb and first table. SQL assembled
+from a variable (`<cfquery>#variables.sql#</cfquery>`) or passed to
+`queryExecute()` as a non-literal is reported as an unclassified database effect
+and never as read-only. `<cfquery dbtype="query">` is a query of queries, not a
+database access. A `<cfstoredproc>` is a low-risk write to review, because the
+procedure body is not in the repo. `<cfhttp>` with no `method` is a `GET`, which
+is ColdFusion's default. `<cfquery>` text inside an HTML or CFML comment is not
+read.
+
+**Calls.** `createObject("component", ...)`, `new path.To.Cfc()`,
+`getInstance()`, `<cfobject>`, `<cfinvoke>` and `<cfinclude>` are followed when
+the component path or template names a file in the repo, and a variable holding
+one of those keeps its component path for the rest of the function. A call
+through a component the scan cannot see (`application.orderService.refund()`, a
+WireBox id resolved at runtime, `arguments.svc.save()`) is recorded but not
+followed, so a write behind it is not seen. `<cfinclude>` with a dynamic
+template (`template="#variables.page#.cfm"`) is not followed.
 
 Ruby has limits of its own. A route's handler is the controller constant the
 route names, and the analyzer finds it by constant path rather than by file

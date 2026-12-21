@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from legacy2mcp.analysis.analyzers import elixir, java, javascript, kotlin, perl, ruby, scala
 from legacy2mcp.analysis.analyzers.base import Analyzer, FileResult, Mount
+from legacy2mcp.analysis.analyzers.cfml import CFMLAnalyzer
 from legacy2mcp.analysis.analyzers.elixir import ElixirAnalyzer
 from legacy2mcp.analysis.analyzers.java import JavaAnalyzer
 from legacy2mcp.analysis.analyzers.kotlin import KotlinAnalyzer
@@ -15,7 +16,7 @@ from legacy2mcp.analysis.analyzers.scala import ScalaAnalyzer
 
 
 def default_analyzers() -> list[Analyzer]:
-    analyzers: list[Analyzer] = [PythonAnalyzer(), PLSQLAnalyzer()]
+    analyzers: list[Analyzer] = [PythonAnalyzer(), PLSQLAnalyzer(), CFMLAnalyzer()]
     if javascript.available():
         analyzers.append(javascript.JavaScriptAnalyzer())
     if java.available():
@@ -35,6 +36,7 @@ def default_analyzers() -> list[Analyzer]:
 
 __all__ = [
     "Analyzer",
+    "CFMLAnalyzer",
     "ElixirAnalyzer",
     "FileResult",
     "JavaAnalyzer",
