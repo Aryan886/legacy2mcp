@@ -309,8 +309,8 @@ class DbProcedureSettings(BaseModel):
     # We can't tell from the catalog what a procedure does, so every one
     # counts as a write (hidden unless allow_write_operations: true) unless
     # it's marked read_only here -- and a read_only call runs in a read-only
-    # transaction, so Postgres refuses any table write it attempts anyway
-    # (SQL Server, which has no such transaction, rolls the call back).
+    # transaction, so Postgres and Oracle refuse any table write it attempts
+    # anyway (SQL Server, which has no such transaction, rolls the call back).
     read_only: bool = False
     max_rows: int = 200  # caps a function's result set
 
@@ -341,9 +341,10 @@ class DbAdapterSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_procedures(self) -> DbAdapterSettings:
-        if self.procedures and self.dialect not in ("postgres", "mssql"):
+        if self.procedures and self.dialect not in ("postgres", "mssql", "oracle"):
             raise ValueError(
-                f"procedures: is only supported for dialects 'postgres' and 'mssql' so far, not '{self.dialect}'."
+                f"procedures: is only supported for dialects 'postgres', 'mssql' and 'oracle' so far, "
+                f"not '{self.dialect}'."
             )
         names = [p.name for p in self.procedures]
         duplicates = sorted({n for n in names if names.count(n) > 1})

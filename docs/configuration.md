@@ -166,7 +166,7 @@ adapters:
           params:
             - { name: status, type: string, required: true }
             - { name: since, type: string, required: true }
-      procedures:                   # postgres and mssql so far
+      procedures:                   # postgres, mssql and oracle so far
         - name: orders_by_status    # a function: rows come back
           read_only: true           # runs in a read-only transaction
         - name: apply_discount      # a write: hidden unless allow_write_operations
@@ -213,7 +213,7 @@ PyMySQL would verify nothing. Any other option is an error. A table's `schema` i
 name, and defaults to the DSN's database. Unless `allow_write_operations: true`, the
 session is set `READ ONLY` when it opens, so the server itself refuses any statement that
 would change data or schema. `discover --stored-procs` reads MySQL's procedures and
-functions, but `procedures:` is Postgres and SQL Server only so far. `information_schema.ROUTINES` only
+functions, but `procedures:` is Postgres, SQL Server and Oracle only so far. `information_schema.ROUTINES` only
 lists the routines the user may run, so a user granted `SELECT` alone finds none: grant it
 `EXECUTE` on the database (or the global `SHOW_ROUTINE` on MySQL 8.0.20 and later) for discovery.
 
@@ -228,7 +228,7 @@ spelling, normally upper case (`[ID, STATUS]`).
 for example `DATABASE=LEGACY;HOSTNAME=db.internal;PORT=50000;PROTOCOL=TCPIP;UID=app;PWD=...`.
 Leave `schema` unset to use Db2's `CURRENT SCHEMA`. Tables, columns and stored procedures
 are read from the `SYSCAT` catalog; `discover --stored-procs` supports LUW procedures,
-while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a Db2 role
+while exposing configured `procedures:` for calls is Postgres, SQL Server and Oracle only. Use a Db2 role
 with only the catalog and table `SELECT` privileges the MCP server needs: Db2 has no
 portable connection-level read-only switch, so server grants enforce read-only access.
 Db2 for z/OS and IBM i use different catalog views and are not included in this first
@@ -245,7 +245,7 @@ Teradata is not always unique.
 `DBC.ColumnsVX` has no type for a view's columns, so a view listed under `tables:` gets
 plain string schemas. `discover --stored-procs` reads Teradata's SQL and external stored
 procedures and their parameters (external procedures have not been tested against a live
-system yet), while exposing configured `procedures:` for calls is Postgres and SQL Server only. Use a
+system yet), while exposing configured `procedures:` for calls is Postgres, SQL Server and Oracle only. Use a
 Teradata user with only `SELECT` on those `DBC` views and on the tables the MCP server
 needs: the adapter is read-only by default, but the database grants are what enforce it.
 A table select sends its row cap to Teradata as `TOP n`, so the database stops after that
@@ -299,7 +299,7 @@ come from `sysobjects`, `syscolumns`, `sysusers`, and `systypes`; primary-key
 columns come from `sysindexes` and `index_col()`, because ASE only fills the
 legacy `syskeys` table through `sp_primarykey`. `discover --stored-procs`
 supports ASE procedures, while exposing configured `procedures:` for calls
-is Postgres and SQL Server only. Table selects send their row cap as `SELECT TOP n`.
+is Postgres, SQL Server and Oracle only. Table selects send their row cap as `SELECT TOP n`.
 
 Each entry under `procedures:` becomes a `proc_<name>` tool for that stored procedure or
 function. Only the name is configured: its parameters, their `IN`/`OUT`/`INOUT` modes and
@@ -350,6 +350,35 @@ On `dialect: mssql` (default schema `dbo`) a few things work differently, becaus
 - `read_only: true` rolls the call back instead of committing it, since SQL Server has no
   read-only transaction (see [security.md](security.md)).
 - Table-valued, `cursor` and `sql_variant` parameters aren't supported.
+
+On `dialect: oracle` the routine is looked up in `schema:` when it's set, and otherwise in
+the session's current schema, which is also where the unqualified call resolves:
+
+- Names are matched the way Oracle resolves an unquoted identifier, so `apply_discount`
+  and `APPLY_DISCOUNT` reach the same routine. Parameters are exposed in lower case, and
+  only plain unquoted parameter names (letters, digits and `_`) are accepted.
+- A parameter declared with a `DEFAULT` can be left out: the call uses named notation, so
+  it's simply not passed. Every other `IN` and `IN OUT` parameter is required. `OUT` and
+  `IN OUT` values come back in the result:
+
+  ```sql
+  CREATE PROCEDURE apply_discount (order_id IN NUMBER, pct IN NUMBER DEFAULT 10,
+      note IN OUT VARCHAR2, new_total OUT NUMBER) AS ...
+  ```
+
+  ```text
+  orders_proc_apply_discount({"order_id": 1, "note": "vip"})
+  -> {"note": "vip (-10%)", "new_total": 9.45}
+  ```
+
+- A function's return value comes back as one row with one column named after the
+  function, plus any `OUT` parameters it has.
+- `read_only: true` runs the call in a read-only transaction (`SET TRANSACTION READ ONLY`),
+  so Oracle refuses any DML the routine attempts, and the call is rolled back. A routine
+  that issues its own `COMMIT` or uses an autonomous transaction can still write. Such a
+  transaction also can't read a table created in the last few seconds (`ORA-01466`).
+- Only standalone routines can be called: packaged procedures and functions, and
+  `REF CURSOR`, record, collection and object parameters or return types aren't supported.
 
 Columns are introspected from the live schema at startup, the same way SOAP operation
 schemas come from the WSDL -- there's nothing to hand-maintain. **There is no path from
