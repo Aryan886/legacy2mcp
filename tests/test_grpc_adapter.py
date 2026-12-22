@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ from legacy2mcp.adapters.grpc_adapter import GrpcAdapter, is_read_method  # noqa
 from legacy2mcp.capabilities import summarize_capabilities  # noqa: E402
 from legacy2mcp.server import Legacy2McpApp  # noqa: E402
 from tests.grpc_test_service import (  # noqa: E402
+    CA_CERT,
     LEGACY_SERVICE,
     SERVICE,
     AccountServer,
@@ -368,15 +370,15 @@ def test_read_only_on_a_write_looking_name_warns(descriptor_set, caplog):
     caplog.set_level(logging.WARNING, logger="legacy2mcp.grpc")
     exposed = _discover(descriptor_set, _op("Process", read_only=True))
     assert exposed["bank_Process"]["write"] is False
-    [record] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    [record] = [r for r in caplog.records if "read_only" in r.getMessage()]
+    assert record.levelno == logging.WARNING
     assert f"{SERVICE}/Process" in record.getMessage()
-    assert "read_only" in record.getMessage()
 
 
 def test_read_only_on_a_plain_name_does_not_warn(descriptor_set, caplog):
     caplog.set_level(logging.WARNING, logger="legacy2mcp.grpc")
     _discover(descriptor_set, _op("AccountSummary", read_only=True))
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not [r for r in caplog.records if "read_only" in r.getMessage()]
 
 
 @pytest.mark.parametrize("method", ["GetAccountStream", "UploadAccounts", "SyncAccounts"])
@@ -1250,8 +1252,8 @@ def test_missing_extra_gives_an_install_hint(descriptor_set, monkeypatch, module
     adapter.discover_tools()
     monkeypatch.setitem(sys.modules, module, None)  # makes `import <module>` fail
     for attempt in (
-        adapter.discover_tools,
         lambda: asyncio.run(adapter.invoke("bank_GetAccount", {})),
+        adapter.discover_tools,  # last: a failed discovery drops the tools
     ):
         with pytest.raises(AdapterError, match=r'pip install "legacy2mcp\[grpc\]"') as info:
             attempt()
@@ -1292,6 +1294,288 @@ def test_close_releases_the_channel(descriptor_set, server):
     adapter.close()
     assert adapter._channel is None
     adapter.close()  # idempotent
+
+
+# --- deadline, response cap, retries ----------------------------------------
+
+
+def _call_error(descriptor_set: Path, server: AccountServer, **overrides: Any) -> str:
+    adapter = _adapter(descriptor_set, target=server.target, **overrides)
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError) as info:
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    return str(info.value)
+
+
+def test_deadline_is_enforced(descriptor_set, server):
+    server.delay = 30
+    started = time.monotonic()
+    error = _call_error(descriptor_set, server, timeout_seconds=0.5)
+    assert 0.4 < time.monotonic() - started < 5
+    assert server.calls == 1  # it reached the handler, which then held it
+    assert error == "bank_GetAccount: no response within 0.5s (DEADLINE_EXCEEDED)."
+
+
+def test_response_cap_and_server_quota_give_the_same_message(descriptor_set, server):
+    over_cap = _call_error(descriptor_set, server, max_response_bytes=10)
+    assert server.calls == 1
+    server.fail_with = grpc.StatusCode.RESOURCE_EXHAUSTED
+    server.fail_details = "SECRET-DETAIL-123"
+    assert _call_error(descriptor_set, server) == over_cap
+    assert over_cap == ("bank_GetAccount: backend or transport limit reached (RESOURCE_EXHAUSTED).")
+
+
+@pytest.mark.parametrize("retries_off, calls", [(True, 1), (False, 3)])
+def test_a_retry_policy_cannot_repeat_a_call(
+    descriptor_set, server, monkeypatch, retries_off, calls
+):
+    # The policy a server could publish. The second case drops the adapter's
+    # option, showing the policy does retry when nothing disables it.
+    policy = {
+        "maxAttempts": 3,
+        "initialBackoff": "0.01s",
+        "maxBackoff": "0.01s",
+        "backoffMultiplier": 1,
+        "retryableStatusCodes": ["UNAVAILABLE"],
+    }
+    service_config = json.dumps({"methodConfig": [{"name": [{}], "retryPolicy": policy}]})
+    real_channel = grpc.insecure_channel
+
+    def channel(target: str, options: Any) -> Any:
+        kept = [o for o in options if retries_off or o[0] != "grpc.enable_retries"]
+        return real_channel(target, options=[*kept, ("grpc.service_config", service_config)])
+
+    monkeypatch.setattr(grpc, "insecure_channel", channel)
+    server.fail_with = grpc.StatusCode.UNAVAILABLE
+    error = _call_error(descriptor_set, server)
+    assert error == "bank_GetAccount: backend returned UNAVAILABLE."
+    assert server.calls == calls
+
+
+# --- transport --------------------------------------------------------------
+
+TOKEN = "SECRET-TOKEN-123"
+
+
+@pytest.fixture
+def tls_server() -> Iterator[AccountServer]:
+    with AccountServer(tls=True, token=TOKEN) as running:
+        yield running
+
+
+@pytest.fixture
+def tls_env(monkeypatch) -> dict[str, Any]:
+    """Config for `tls_server`, with the variables it names set."""
+    monkeypatch.setenv("BANK_CA", str(CA_CERT))
+    monkeypatch.setenv("BANK_TOKEN", TOKEN)
+    return {"insecure": False, "ca_bundle_env": "BANK_CA", "token_env": "BANK_TOKEN"}
+
+
+def test_token_over_plaintext_is_refused(descriptor_set):
+    with pytest.raises(PydanticValidationError, match="token_env can't be used with insecure"):
+        _adapter(descriptor_set, token_env="BANK_TOKEN")
+
+
+def test_plaintext_warns(descriptor_set, caplog):
+    _adapter(descriptor_set).discover_tools()
+    [record] = [r for r in caplog.records if "insecure: true" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+
+
+def test_tls_is_the_default_and_verifies_the_server(descriptor_set, tls_env, tls_server):
+    # No ca_bundle_env: the default roots don't include the test CA.
+    config = _config(descriptor_set, target=tls_server.target, token_env="BANK_TOKEN")
+    del config["insecure"]
+    adapter = GrpcAdapter("bank", GrpcAdapterSettings.model_validate(config))
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError, match="backend returned UNAVAILABLE"):
+            asyncio.run(adapter.invoke("bank_GetAccount", {}))
+    finally:
+        adapter.close()
+    assert tls_server.calls == 0
+
+
+def test_a_server_that_needs_a_token_refuses_a_call_without_one(
+    descriptor_set, tls_env, tls_server
+):
+    error = _call_error(descriptor_set, tls_server, **{**tls_env, "token_env": None})
+    assert error == "bank_GetAccount: backend returned UNAUTHENTICATED."
+    assert tls_server.calls == 0
+
+
+def test_token_over_tls_end_to_end_leaks_nothing(
+    tmp_path, descriptor_set, tls_env, tls_server, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("BANK_TOKEN", f"{TOKEN}\n")  # as read from a file
+    app = _app(tmp_path, descriptor_set, tls_server.target, **tls_env)
+    try:
+        [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
+        assert json.loads(content.text)["accountId"] == "A-7"
+        tls_server.fail_with = grpc.StatusCode.PERMISSION_DENIED
+        tls_server.fail_details = "SECRET-DETAIL-123"
+        with pytest.raises(ValueError, match="backend returned PERMISSION_DENIED") as info:
+            asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-8"}))
+    finally:
+        app.close()
+    assert tls_server.calls == 2
+    audit = app.audit.path.read_text()
+    assert "PERMISSION_DENIED" in audit
+    for text in (str(info.value), audit, caplog.text):
+        for leak in (TOKEN, "SECRET-DETAIL-123", "debug_error_string", tls_server.target):
+            assert leak not in text
+
+
+@pytest.mark.parametrize(
+    "variable, value, problem",
+    [
+        ("BANK_TOKEN", None, "is not set"),
+        ("BANK_TOKEN", " \n", "is not set"),
+        ("BANK_TOKEN", "SECRET\nTOKEN", "has a character that can't be sent"),
+        ("BANK_TOKEN", "SECRET-caf\u00e9", "has a character that can't be sent"),
+        ("BANK_CA", None, "is not set"),
+        ("BANK_CA", "SECRET-missing.pem", "does not exist"),
+        ("BANK_CA", __file__, "is not a PEM CA bundle"),
+    ],
+)
+def test_bad_environment_values_fail_startup(
+    descriptor_set, tls_env, monkeypatch, variable, value, problem
+):
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    adapter = _adapter(descriptor_set, **tls_env)
+    with pytest.raises(AdapterError, match=problem) as info:
+        adapter.discover_tools()
+    assert f"'{variable}'" in str(info.value)
+    assert "SECRET" not in str(info.value) and __file__ not in str(info.value)
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert adapter._channel is None
+
+
+@pytest.mark.parametrize("method", ["is_file", "read_bytes"])
+def test_ca_bundle_filesystem_errors_do_not_leak_the_path(
+    descriptor_set, tls_env, monkeypatch, method
+):
+    real = getattr(Path, method)
+
+    def denied(self: Path) -> Any:
+        if self == CA_CERT:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, method, denied)
+    adapter = _adapter(descriptor_set, **tls_env)
+    with pytest.raises(AdapterError) as info:
+        adapter.discover_tools()
+    assert str(info.value) == (
+        "Adapter 'bank': File named by environment variable 'BANK_CA' could not be read."
+    )
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def _ca_settings(descriptor_set: Path, path: Path, monkeypatch: Any) -> GrpcAdapterSettings:
+    monkeypatch.setenv("BANK_CA", str(path))
+    return _adapter(descriptor_set, insecure=False, ca_bundle_env="BANK_CA").settings
+
+
+def test_the_validated_ca_bytes_are_the_ones_returned(descriptor_set, tmp_path, monkeypatch):
+    # One read: a file swapped after it can't get past the check.
+    data = "# caf\u00e9 CA\n".encode() + CA_CERT.read_bytes()
+    path = tmp_path / "ca.pem"
+    path.write_bytes(data)
+    settings = _ca_settings(descriptor_set, path, monkeypatch)
+    reads = []
+    real = Path.read_bytes
+
+    def read_then_swap(self: Path) -> bytes:
+        content = real(self)
+        if self == path:
+            reads.append(self)
+            self.write_bytes(b"swapped")
+        return content
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_swap)
+    assert settings.resolve_ca_bundle() == data
+    assert reads == [path]
+
+
+@pytest.mark.parametrize(
+    "prefix", [None, b"\xef\xbb\xbf", b"# \x00\n"], ids=["empty", "byte-order mark", "NUL"]
+)
+def test_ca_bytes_grpc_cannot_use_are_refused(descriptor_set, tmp_path, monkeypatch, prefix):
+    path = tmp_path / "ca.pem"
+    path.write_bytes(b"" if prefix is None else prefix + CA_CERT.read_bytes())
+    settings = _ca_settings(descriptor_set, path, monkeypatch)
+    with pytest.raises(ValueError, match="'BANK_CA' is not a PEM CA bundle"):
+        settings.resolve_ca_bundle()
+
+
+# --- repeated discovery -----------------------------------------------------
+
+
+def _get_account(adapter: GrpcAdapter) -> Any:
+    return asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+
+
+def test_rediscovery_uses_a_rotated_token(descriptor_set, tls_env, tls_server, monkeypatch):
+    adapter = _adapter(descriptor_set, target=tls_server.target, **tls_env)
+    try:
+        for token, accepted in [("OLD-TOKEN", False), (TOKEN, True), ("OLD-TOKEN", False)]:
+            monkeypatch.setenv("BANK_TOKEN", token)
+            adapter.discover_tools()
+            if accepted:
+                assert _get_account(adapter)["accountId"] == "A-1"
+            else:
+                with pytest.raises(AdapterError, match="backend returned UNAUTHENTICATED"):
+                    _get_account(adapter)
+    finally:
+        adapter.close()
+    assert tls_server.calls == 1
+
+
+@pytest.mark.parametrize("failure", ["token", "ca", "descriptor_set", "method", "extra"])
+def test_failed_rediscovery_leaves_nothing_usable(
+    descriptor_set, tls_env, tls_server, monkeypatch, failure
+):
+    adapter = _adapter(descriptor_set, target=tls_server.target, **tls_env)
+    try:
+        adapter.discover_tools()
+        _get_account(adapter)
+        old_channel = adapter._channel
+
+        with monkeypatch.context() as broken:
+            if failure == "token":
+                broken.delenv("BANK_TOKEN")
+            elif failure == "ca":
+                broken.setenv("BANK_CA", __file__)
+            elif failure == "descriptor_set":
+                broken.setattr(adapter.settings, "descriptor_set", "missing.protoset")
+            elif failure == "method":
+                broken.setattr(adapter.settings.operations[0], "method", "GetNothing")
+            else:
+                broken.setitem(sys.modules, "grpc", None)
+            with pytest.raises(AdapterError):
+                adapter.discover_tools()
+
+        with pytest.raises(AdapterError, match="Unknown tool"):
+            _get_account(adapter)
+        assert adapter._channel is None and adapter._pool is None
+        with pytest.raises(ValueError, match="closed channel"):
+            old_channel.unary_unary(f"/{SERVICE}/GetAccount")(b"", timeout=5)
+        assert tls_server.calls == 1
+
+        adapter.discover_tools()  # and it recovers once the cause is fixed
+        _get_account(adapter)
+    finally:
+        adapter.close()
+    assert tls_server.calls == 2
 
 
 # --- request shapes ---------------------------------------------------------

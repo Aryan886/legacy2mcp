@@ -45,6 +45,9 @@ STREAMING_METHODS = (
 SHAPE_METHODS = ("SearchAccounts", "GetServerTime")
 SERVER_TIME_SECONDS = 1767225600  # 2026-01-01T00:00:00Z
 
+TLS_FIXTURES = Path(__file__).parent / "fixtures" / "grpc"
+CA_CERT = TLS_FIXTURES / "TEST-ONLY-ca.crt"
+
 _F = descriptor_pb2.FieldDescriptorProto
 
 
@@ -180,6 +183,20 @@ def write_descriptor_set(path: Path) -> Path:
     return path
 
 
+class _RequireToken(grpc.ServerInterceptor):
+    """Refuses every call without `authorization: Bearer <token>`."""
+
+    def __init__(self, token: str) -> None:
+        self._expected = ("authorization", f"Bearer {token}")
+
+    def intercept_service(self, continuation: Any, details: Any) -> Any:
+        if self._expected in details.invocation_metadata:
+            return continuation(details)
+        return grpc.unary_unary_rpc_method_handler(
+            lambda request, context: context.abort(grpc.StatusCode.UNAUTHENTICATED, "")
+        )
+
+
 class AccountServer:
     """An in-process `grpc.server` on an ephemeral loopback port.
 
@@ -190,10 +207,14 @@ class AccountServer:
     method. The failure switches apply to every served method alike: set
     `fail_with` to a status code to make each call abort with it (and
     `fail_details` as its details), or `malformed_response` to bytes the
-    server sends instead of the serialized response.
+    server sends instead of the serialized response. `delay` holds each
+    call that many seconds, or until the server stops.
+
+    `tls=True` serves over TLS with the TEST-ONLY certificate; `token`
+    makes every call need that bearer token.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, tls: bool = False, token: str | None = None) -> None:
         pool = descriptor_pool.DescriptorPool()
         for file_proto in [*well_known_files(), file_descriptor()]:
             pool.Add(file_proto)
@@ -213,8 +234,13 @@ class AccountServer:
         self.fail_with: grpc.StatusCode | None = None
         self.fail_details = ""
         self.malformed_response: bytes | None = None
+        self.delay = 0.0
+        self._stopping = threading.Event()
         self._lock = threading.Lock()
-        self._server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
+        self._server = grpc.server(
+            futures.ThreadPoolExecutor(max_workers=4),
+            interceptors=[_RequireToken(token)] if token else [],
+        )
         handlers = {
             name: grpc.unary_unary_rpc_method_handler(
                 self._handler(name, self._account),
@@ -235,7 +261,14 @@ class AccountServer:
         )
         handler = grpc.method_handlers_generic_handler(SERVICE, handlers)
         self._server.add_generic_rpc_handlers((handler,))
-        self.port = self._server.add_insecure_port("127.0.0.1:0")
+        if tls:
+            key = (TLS_FIXTURES / "TEST-ONLY-server.key").read_bytes()
+            cert = (TLS_FIXTURES / "TEST-ONLY-server.crt").read_bytes()
+            self.port = self._server.add_secure_port(
+                "127.0.0.1:0", grpc.ssl_server_credentials([(key, cert)])
+            )
+        else:
+            self.port = self._server.add_insecure_port("127.0.0.1:0")
         self.target = f"127.0.0.1:{self.port}"
 
     def _serialize(self, response: Any) -> bytes:
@@ -249,6 +282,8 @@ class AccountServer:
                 self.calls += 1
                 self.calls_by_method[method] = self.calls_by_method.get(method, 0) + 1
                 self.last_request = request
+            if self.delay:
+                self._stopping.wait(self.delay)
             if self.fail_with is not None:
                 context.abort(self.fail_with, self.fail_details)
             return respond(request, context)
@@ -275,4 +310,5 @@ class AccountServer:
         return self
 
     def __exit__(self, *exc: Any) -> None:
+        self._stopping.set()
         self._server.stop(grace=None).wait()

@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import ssl
 import unicodedata
 from pathlib import Path
 from typing import Any, Literal
@@ -1663,6 +1664,11 @@ class GrpcAdapterSettings(BaseModel):
     descriptor_set: str = Field(min_length=1)
     # Plaintext needs this explicit opt-in; TLS is the default.
     insecure: bool = False
+    # Names an environment variable holding a bearer token, sent on every call.
+    token_env: str | None = Field(default=None, min_length=1)
+    # Names an environment variable holding the path of a PEM CA bundle, used
+    # instead of the default roots.
+    ca_bundle_env: str | None = Field(default=None, min_length=1)
     timeout_seconds: float = Field(default=15.0, gt=0, le=300)
     max_response_bytes: int = Field(default=4 * 1024 * 1024, ge=1, le=_GRPC_MAX_RESPONSE_BYTES)
     allow_write_operations: bool = False
@@ -1699,6 +1705,12 @@ class GrpcAdapterSettings(BaseModel):
         return value
 
     @model_validator(mode="after")
+    def _no_token_over_plaintext(self) -> GrpcAdapterSettings:
+        if self.token_env and self.insecure:
+            raise ValueError("token_env can't be used with insecure: true; a token needs TLS.")
+        return self
+
+    @model_validator(mode="after")
     def _distinct_tool_names(self) -> GrpcAdapterSettings:
         # Tools are named `<adapter_id>_<method>`, so the service isn't part of it.
         seen: dict[str, str] = {}
@@ -1711,6 +1723,48 @@ class GrpcAdapterSettings(BaseModel):
                 )
             seen[op.method] = label
         return self
+
+    def resolve_token(self) -> str | None:
+        """The bearer token from token_env; None when no token_env is set."""
+        if not self.token_env:
+            return None
+        token = os.environ.get(self.token_env, "").strip()
+        if not token:
+            raise ValueError(
+                f"Environment variable '{self.token_env}' is not set "
+                f"(required for the gRPC bearer token)."
+            )
+        # gRPC refuses such a header value on each call, as a misleading UNAVAILABLE.
+        if not (token.isascii() and token.isprintable()):
+            raise ValueError(
+                f"Environment variable '{self.token_env}' has a character that can't be "
+                f"sent in a gRPC bearer token."
+            )
+        return token
+
+    def resolve_ca_bundle(self) -> bytes | None:
+        """The PEM bytes ca_bundle_env points at; None when it isn't set."""
+        if not self.ca_bundle_env:
+            return None
+        label = f"File named by environment variable '{self.ca_bundle_env}'"
+        try:
+            # The lookup is in here too: is_file() can raise an OSError with the path.
+            path = _resolve_file_from_env(self.ca_bundle_env, "the gRPC server CA bundle")
+            data = Path(path).read_bytes()
+        except OSError:
+            raise ValueError(f"{label} could not be read.") from None
+        try:
+            # gRPC accepts any bytes here and only fails each handshake later.
+            # It also fails on a NUL anywhere, which ssl accepts in a comment.
+            if b"\x00" in data:
+                raise ValueError("NUL byte")
+            # cadata must be ASCII, but a comment in a bundle need not be.
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(
+                cadata=data.decode("ascii", "backslashreplace")
+            )
+        except (ssl.SSLError, ValueError):  # ValueError: a NUL or an empty file
+            raise ValueError(f"{label} is not a PEM CA bundle.") from None
+        return data
 
 
 class AdapterAuthorizationConfig(BaseModel):

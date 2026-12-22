@@ -16,6 +16,10 @@ schema/protobuf_to_jsonschema.py); arguments are encoded with
 `json_format.ParseDict` and the response decoded with `MessageToDict`,
 both through that pool.
 
+Calls use TLS unless `insecure: true`, with an optional bearer token on
+every call. Each has a deadline and a response-size cap, and is never
+retried.
+
 Errors never carry backend text: a failed call reports the gRPC status
 code name only, and the original exception is dropped (`from None`), so
 `details()`, `debug_error_string()` and peer addresses never reach the
@@ -241,6 +245,8 @@ class GrpcAdapter(BaseAdapter):
         self.settings = settings
         self._pool: Any = None
         self._channel: Any = None
+        # Set by discover_tools(); None means plaintext (`insecure: true`).
+        self._credentials: Any = None
         # tool name -> resolved RPC; only exposed tools are in here.
         self._tool_index: dict[str, _Rpc] = {}
 
@@ -256,6 +262,31 @@ class GrpcAdapter(BaseAdapter):
                 f"Adapter '{self.adapter_id}': the gRPC adapter needs the grpc extra. "
                 f'Install it with: pip install "legacy2mcp[grpc]"'
             ) from None
+
+    def _channel_credentials(self) -> Any:
+        """TLS credentials, with the bearer token when one is configured;
+        None for plaintext. Reads the environment, so a missing or unusable
+        value fails startup."""
+        import grpc
+
+        if self.settings.insecure:
+            logger.warning(
+                "Adapter '%s' uses a plaintext gRPC channel (insecure: true): traffic is "
+                "neither encrypted nor authenticated.",
+                self.adapter_id,
+            )
+            return None
+        try:
+            ca_bundle = self.settings.resolve_ca_bundle()
+            token = self.settings.resolve_token()
+        except ValueError as exc:  # names the variable, never its value
+            raise AdapterError(f"Adapter '{self.adapter_id}': {exc}") from None
+        credentials = grpc.ssl_channel_credentials(root_certificates=ca_bundle)
+        if token is None:
+            return credentials
+        return grpc.composite_channel_credentials(
+            credentials, grpc.access_token_call_credentials(token)
+        )
 
     # --- discovery --------------------------------------------------------
 
@@ -333,9 +364,17 @@ class GrpcAdapter(BaseAdapter):
         return method
 
     def discover_tools(self) -> list[ToolDefinition]:
+        # Start from nothing: a repeat must not keep a channel holding old
+        # credentials, and a failed one must leave no tool callable.
+        self.close()
+        self._credentials = None
+        self._pool = None
+        self._tool_index = {}
+
         self._require_grpc_extra()
         from google.protobuf import message_factory
 
+        self._credentials = self._channel_credentials()
         pool = self._load_descriptor_set()
         tools: list[ToolDefinition] = []
         index: dict[str, _Rpc] = {}
@@ -398,12 +437,16 @@ class GrpcAdapter(BaseAdapter):
         if self._channel is None:
             import grpc
 
-            if self.settings.insecure:
-                self._channel = grpc.insecure_channel(self.settings.target)
+            options = [
+                ("grpc.max_receive_message_length", self.settings.max_response_bytes),
+                # Not even a retry policy the server publishes may repeat a call.
+                ("grpc.enable_retries", 0),
+            ]
+            target = self.settings.target
+            if self._credentials is None:
+                self._channel = grpc.insecure_channel(target, options=options)
             else:
-                self._channel = grpc.secure_channel(
-                    self.settings.target, grpc.ssl_channel_credentials()
-                )
+                self._channel = grpc.secure_channel(target, self._credentials, options=options)
         return self._channel
 
     async def invoke(self, tool_name: str, arguments: dict[str, Any]) -> Any:
@@ -446,7 +489,15 @@ class GrpcAdapter(BaseAdapter):
             logger.info(
                 "gRPC call %s on adapter '%s' returned %s.", rpc.path, self.adapter_id, name
             )
-            raise AdapterError(f"{tool_name}: backend returned {name}.") from None
+            if code is grpc.StatusCode.DEADLINE_EXCEEDED:
+                problem = f"no response within {self.settings.timeout_seconds:g}s ({name})"
+            elif code is grpc.StatusCode.RESOURCE_EXHAUSTED:
+                # The server's own quota or our max_response_bytes: only the
+                # details tell them apart, and those are never read.
+                problem = f"backend or transport limit reached ({name})"
+            else:
+                problem = f"backend returned {name}"
+            raise AdapterError(f"{tool_name}: {problem}.") from None
         except Exception:
             raise AdapterError(f"{tool_name}: the call could not be made.") from None
 
