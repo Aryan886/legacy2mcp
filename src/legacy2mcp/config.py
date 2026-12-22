@@ -1661,7 +1661,8 @@ class GrpcAdapterSettings(BaseModel):
     # A FileDescriptorSet built with `protoc --descriptor_set_out --include_imports`.
     # load_config resolves a relative path against the config file's folder;
     # a settings object built directly resolves it against the working directory.
-    descriptor_set: str = Field(min_length=1)
+    # When absent, the message types come from the server's reflection service.
+    descriptor_set: str | None = Field(default=None, min_length=1)
     # Plaintext needs this explicit opt-in; TLS is the default.
     insecure: bool = False
     # Names an environment variable holding a bearer token, sent on every call.
@@ -1691,9 +1692,9 @@ class GrpcAdapterSettings(BaseModel):
 
     @field_validator("descriptor_set")
     @classmethod
-    def _descriptor_set_has_no_nul(cls, value: str) -> str:
+    def _descriptor_set_has_no_nul(cls, value: str | None) -> str | None:
         # No filesystem accepts one, and pathlib raises ValueError, not OSError.
-        if "\x00" in value:
+        if value is not None and "\x00" in value:
             raise ValueError("descriptor_set must not contain a NUL character")
         return value
 

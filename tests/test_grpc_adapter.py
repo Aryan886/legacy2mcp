@@ -31,6 +31,7 @@ from legacy2mcp.config import (
 pytest.importorskip("grpc")
 
 import grpc  # noqa: E402
+from google.protobuf import descriptor_pb2  # noqa: E402
 from google.protobuf.descriptor_pb2 import FieldDescriptorProto as _FIELD  # noqa: E402
 
 from legacy2mcp.adapters.grpc_adapter import GrpcAdapter, is_read_method  # noqa: E402
@@ -1815,6 +1816,574 @@ def test_unsupported_request_type_fails_startup(tmp_path):
         "Adapter 'bank': clock.Clock/GetAt: request type: google.protobuf.Timestamp is a "
         "well-known type that is not supported in a gRPC request."
     )
+
+
+# --- reflection -------------------------------------------------------------
+
+
+def _reflecting(target: str, **overrides: Any) -> GrpcAdapter:
+    """An adapter with no descriptor_set, so it uses server reflection."""
+    config = _config(Path("unused"), target=target, **overrides)
+    del config["descriptor_set"]
+    return GrpcAdapter("bank", GrpcAdapterSettings.model_validate(config))
+
+
+@pytest.fixture
+def reflecting_server() -> Iterator[AccountServer]:
+    with AccountServer(reflection="test") as running:
+        yield running
+
+
+def _reflection_error(adapter: GrpcAdapter) -> str:
+    try:
+        with pytest.raises(AdapterError) as info:
+            adapter.discover_tools()
+    finally:
+        adapter.close()
+    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert adapter._channel is None and adapter._pool is None and not adapter._tool_index
+    return str(info.value)
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_descriptor_set_is_optional():
+    settings = GrpcAdapterSettings.model_validate(
+        {"target": "bank:443", "operations": [{"service": SERVICE, "method": "GetAccount"}]}
+    )
+    assert settings.descriptor_set is None
+    assert GrpcAdapterSettings.model_validate({"target": "bank:443", "descriptor_set": None})
+
+
+@pytest.mark.parametrize("mode", ["test", "stock"])
+def test_reflection_builds_the_same_tools_and_serves_calls(descriptor_set, mode):
+    operations = [_op("GetAccount"), *_shape_ops()]
+    from_set = _adapter(descriptor_set, operations=operations)
+    expected = from_set.discover_tools()
+    from_set.close()
+
+    with AccountServer(reflection=mode) as server:
+        adapter = _reflecting(server.target, operations=operations)
+        try:
+            tools = adapter.discover_tools()
+            assert adapter._channel is None  # the reflection channel is closed
+            assert [(t.name, t.input_schema, t.metadata) for t in tools] == [
+                (t.name, t.input_schema, t.metadata) for t in expected
+            ]
+            echoed = asyncio.run(adapter.invoke("bank_SearchAccounts", SEARCH_QUERY))
+            assert echoed["owner"] == SEARCH_QUERY["owner"]
+            now = asyncio.run(adapter.invoke("bank_GetServerTime", {}))
+            assert now == {"now": "2026-01-01T00:00:00Z"}
+        finally:
+            adapter.close()
+    if mode == "test":
+        # One file per answer: the two imports had to be fetched by name.
+        assert server.reflection_requests == [
+            "file_containing_symbol",
+            "file_by_filename",
+            "file_by_filename",
+        ]
+
+
+def test_reflection_types_stay_out_of_the_default_pool(reflecting_server):
+    from google.protobuf import descriptor_pool
+
+    adapter = _reflecting(reflecting_server.target)
+    try:
+        adapter.discover_tools()
+    finally:
+        adapter.close()
+    with pytest.raises(KeyError):
+        descriptor_pool.Default().FindMessageTypeByName("bank.GetAccountRequest")
+
+
+def test_no_reflection_points_at_descriptor_set(server):
+    error = _reflection_error(_reflecting(server.target))
+    assert error == (
+        f"Adapter 'bank': Server reflection is not available on {server.target}. Set "
+        f"descriptor_set to a FileDescriptorSet built with protoc --include_imports."
+    )
+    assert server.calls == 0
+
+
+def test_an_unreachable_target_does_not_mention_descriptor_sets():
+    target = f"127.0.0.1:{_closed_port()}"
+    error = _reflection_error(_reflecting(target))
+    assert error == f"Adapter 'bank': Could not reach {target} for server reflection (UNAVAILABLE)."
+
+
+def test_a_service_the_server_does_not_have_is_named(reflecting_server, caplog):
+    caplog.set_level(logging.DEBUG)
+    target = reflecting_server.target
+    adapter = _reflecting(target, operations=[_op("GetAccount", service="bank.NoSuchService")])
+    assert _reflection_error(adapter) == (
+        f"Adapter 'bank': Service bank.NoSuchService was not found on {target}."
+    )
+    # The test servicer puts the marker in every ErrorResponse's error_message.
+    assert "SECRET-DETAIL-123" not in caplog.text
+
+
+def test_a_method_the_service_does_not_have_is_named(reflecting_server):
+    adapter = _reflecting(reflecting_server.target, operations=[_op("GetNothing")])
+    assert _reflection_error(adapter) == (
+        f"Adapter 'bank': service '{SERVICE}' has no method 'GetNothing'."
+    )
+
+
+def test_reflection_found_symbol_that_is_not_a_service(reflecting_server):
+    # bank.Account is a message: its file is served, but no service by that name.
+    target = reflecting_server.target
+    adapter = _reflecting(target, operations=[_op("GetAccount", service="bank.Account")])
+    assert _reflection_error(adapter) == (
+        f"Adapter 'bank': Service bank.Account was not found on {target}."
+    )
+
+
+@pytest.mark.parametrize(
+    "code, problem",
+    [
+        ("PERMISSION_DENIED", "was refused (PERMISSION_DENIED). Check token_env."),
+        ("INTERNAL", "failed (INTERNAL)."),
+        ("UNIMPLEMENTED", "is not available"),
+    ],
+)
+def test_reflection_error_responses_give_only_the_code(
+    reflecting_server, monkeypatch, caplog, code, problem
+):
+    from grpc_reflection.v1alpha import reflection_pb2
+
+    def refuse(request: Any) -> Any:
+        return reflection_pb2.ServerReflectionResponse(
+            error_response=reflection_pb2.ErrorResponse(
+                error_code=getattr(grpc.StatusCode, code).value[0],
+                error_message="SECRET-DETAIL-123",
+            )
+        )
+
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(reflecting_server, "_reflect", refuse)
+    error = _reflection_error(_reflecting(reflecting_server.target))
+    assert problem in error
+    assert "SECRET-DETAIL-123" not in error + caplog.text
+
+
+def test_authenticated_reflection_end_to_end(tmp_path, tls_env, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    with AccountServer(tls=True, token=TOKEN, reflection="test") as server:
+        refused = _reflection_error(_reflecting(server.target, **{**tls_env, "token_env": None}))
+        assert refused == (
+            f"Adapter 'bank': Server reflection on {server.target} was refused "
+            f"(UNAUTHENTICATED). Check token_env."
+        )
+        assert server.reflection_requests == []  # refused before the servicer
+
+        config = _config(Path("unused"), target=server.target, **tls_env)
+        del config["descriptor_set"]
+        app = Legacy2McpApp(
+            Legacy2McpConfig(
+                server=ServerConfig(name="test"),
+                adapters=[AdapterConfig(id="bank", type="grpc", config=config)],
+                security=SecurityConfig(
+                    audit=AuditConfig(enabled=True, path=str(tmp_path / "audit.log"))
+                ),
+            )
+        )
+        try:
+            [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
+            assert json.loads(content.text)["accountId"] == "A-7"
+        finally:
+            app.close()
+    audit = app.audit.path.read_text()
+    assert [json.loads(line)["event"] for line in audit.splitlines()] == [
+        "tool_call_start",
+        "tool_call_success",
+    ]
+    for text in (refused, audit, caplog.text):
+        assert TOKEN not in text
+
+
+def test_a_slow_reflection_server_cannot_hang_startup(reflecting_server):
+    reflecting_server.reflection_delay = 30
+    started = time.monotonic()
+    error = _reflection_error(_reflecting(reflecting_server.target, timeout_seconds=0.5))
+    assert 0.4 < time.monotonic() - started < 5
+    assert error == (
+        f"Adapter 'bank': Server reflection on {reflecting_server.target} did not finish "
+        f"within 0.5s."
+    )
+
+
+def test_the_deadline_covers_all_of_reflection(reflecting_server):
+    # Each answer alone is well within the timeout; the three needed are not.
+    reflecting_server.reflection_delay = 0.3
+    started = time.monotonic()
+    error = _reflection_error(_reflecting(reflecting_server.target, timeout_seconds=0.5))
+    assert time.monotonic() - started < 3
+    assert error.endswith("did not finish within 0.5s.")
+    assert len(reflecting_server.reflection_requests) == 2
+
+
+def _hostile_bank() -> Any:
+    bank = file_descriptor()
+    _message(bank, "Account").field.add(
+        name="SECRET\nfield", number=-1, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
+    )
+    return bank
+
+
+def _bank_importing(name: str) -> Any:
+    bank = file_descriptor()
+    bank.dependency.append(name)
+    return bank
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing_import",
+        "hostile_field",
+        "unknown_type",
+        "import_cycle",
+        "wrong_answer_kind",
+        "not_a_descriptor",
+    ],
+)
+def test_unloadable_reflected_descriptors_echo_nothing(reflecting_server, monkeypatch, change):
+    from grpc_reflection.v1alpha import reflection_pb2
+
+    files = reflecting_server.reflection_files
+    if change == "missing_import":
+        del files["google/protobuf/timestamp.proto"]
+    elif change == "hostile_field":
+        files["bank/bank.proto"] = _hostile_bank()
+    elif change == "unknown_type":
+        bank = file_descriptor()
+        _message(bank, "Account").field[0].type_name = ".bank.SECRETMissing"
+        _message(bank, "Account").field[0].type = _FIELD.TYPE_MESSAGE
+        files["bank/bank.proto"] = bank
+    elif change == "import_cycle":
+        files["bank/bank.proto"] = _bank_importing("SECRET/loop.proto")
+        loop = descriptor_pb2.FileDescriptorProto(name="SECRET/loop.proto", package="loop")
+        loop.dependency.append("bank/bank.proto")
+        files["SECRET/loop.proto"] = loop
+    else:
+        real = reflecting_server._reflect
+
+        def answer(request: Any) -> Any:
+            if change == "wrong_answer_kind":
+                return reflection_pb2.ServerReflectionResponse(
+                    list_services_response=reflection_pb2.ListServiceResponse()
+                )
+            response = real(request)
+            response.file_descriptor_response.file_descriptor_proto[0] = b"\xffSECRET"
+            return response
+
+        monkeypatch.setattr(reflecting_server, "_reflect", answer)
+
+    target = reflecting_server.target
+    error = _reflection_error(_reflecting(target))
+    assert error == (
+        f"Adapter 'bank': Server reflection on {target} returned descriptors that could not "
+        f"be loaded."
+    )
+
+
+def test_the_number_of_reflected_files_is_capped(reflecting_server, monkeypatch):
+    from legacy2mcp.adapters import grpc_adapter
+
+    monkeypatch.setattr(grpc_adapter, "_MAX_REFLECTED_FILES", 2)
+    target = reflecting_server.target
+    assert _reflection_error(_reflecting(target)) == (
+        f"Adapter 'bank': Server reflection on {target} returned more than 2 descriptor files."
+    )
+    assert len(reflecting_server.reflection_requests) == 3
+
+
+def test_the_receive_cap_applies_to_reflection(reflecting_server):
+    error = _reflection_error(_reflecting(reflecting_server.target, max_response_bytes=10))
+    assert error.endswith("failed (RESOURCE_EXHAUSTED).")
+
+
+@pytest.mark.parametrize("failure", ["unimplemented", "not_found", "timeout", "unloadable"])
+def test_a_failed_reflection_closes_its_channel(monkeypatch, failure):
+    opened: list[Any] = []
+    real_channel = grpc.insecure_channel
+
+    def channel(target: str, options: Any) -> Any:
+        opened.append(real_channel(target, options=options))
+        return opened[-1]
+
+    monkeypatch.setattr(grpc, "insecure_channel", channel)
+    with AccountServer(reflection=None if failure == "unimplemented" else "test") as server:
+        operations = [_op("GetAccount", service="bank.Nope" if failure == "not_found" else SERVICE)]
+        if failure == "timeout":
+            server.reflection_delay = 30
+        if failure == "unloadable":
+            del server.reflection_files["google/protobuf/empty.proto"]
+        _reflection_error(_reflecting(server.target, operations=operations, timeout_seconds=0.5))
+    assert len(opened) == 1
+    with pytest.raises(ValueError, match="closed channel"):
+        opened[0].unary_unary(f"/{SERVICE}/GetAccount")(b"", timeout=5)
+
+
+def test_missing_reflection_package_gives_an_install_hint(reflecting_server, monkeypatch):
+    monkeypatch.setitem(sys.modules, "grpc_reflection.v1alpha", None)
+    error = _reflection_error(_reflecting(reflecting_server.target))
+    assert 'pip install "legacy2mcp[grpc]"' in error
+
+
+# --- reflection: review fixes ---------------------------------------------
+
+_UNLOADABLE = "returned descriptors that could not be loaded."
+
+
+def _answer(request: Any, *files: Any) -> Any:
+    from grpc_reflection.v1alpha import reflection_pb2
+
+    return reflection_pb2.ServerReflectionResponse(
+        original_request=request,
+        file_descriptor_response=reflection_pb2.FileDescriptorResponse(
+            file_descriptor_proto=[f.SerializeToString() for f in files]
+        ),
+    )
+
+
+@pytest.mark.parametrize("answer", ["empty", "unrelated", "already_received"])
+def test_a_dependency_answer_without_the_requested_file_fails_at_once(
+    reflecting_server, monkeypatch, answer
+):
+    real = reflecting_server._reflect
+    unrelated = descriptor_pb2.FileDescriptorProto(name="other/other.proto", package="other")
+
+    def reflect(request: Any) -> Any:
+        if request.WhichOneof("message_request") != "file_by_filename":
+            return real(request)
+        if answer == "empty":
+            return _answer(request)
+        if answer == "unrelated":
+            return _answer(request, unrelated)
+        return _answer(request, reflecting_server.reflection_files["bank/bank.proto"])
+
+    monkeypatch.setattr(reflecting_server, "_reflect", reflect)
+    error = _reflection_error(_reflecting(reflecting_server.target))
+    assert error.endswith(_UNLOADABLE)
+    assert reflecting_server.reflection_requests == ["file_containing_symbol", "file_by_filename"]
+
+
+def test_an_empty_service_answer_fails_at_once(reflecting_server, monkeypatch):
+    monkeypatch.setattr(reflecting_server, "_reflect", lambda request: _answer(request))
+    assert _reflection_error(_reflecting(reflecting_server.target)).endswith(_UNLOADABLE)
+    assert reflecting_server.reflection_requests == ["file_containing_symbol"]
+
+
+def test_bundled_answers_need_no_further_requests(reflecting_server):
+    reflecting_server.reflection_bundle = True
+    adapter = _reflecting(reflecting_server.target, operations=_shape_ops())
+    try:
+        assert len(adapter.discover_tools()) == 2
+        assert asyncio.run(adapter.invoke("bank_GetServerTime", {})) == {
+            "now": "2026-01-01T00:00:00Z"
+        }
+    finally:
+        adapter.close()
+    assert reflecting_server.reflection_requests == ["file_containing_symbol"]
+
+
+def test_imports_bundled_into_a_dependency_answer_are_not_requested_again(
+    reflecting_server, monkeypatch
+):
+    real = reflecting_server._reflect
+    files = reflecting_server.reflection_files
+
+    def reflect(request: Any) -> Any:
+        if request.file_by_filename == "google/protobuf/empty.proto":
+            return _answer(
+                request,
+                files["google/protobuf/empty.proto"],
+                files["google/protobuf/timestamp.proto"],
+            )
+        return real(request)
+
+    monkeypatch.setattr(reflecting_server, "_reflect", reflect)
+    adapter = _reflecting(reflecting_server.target)
+    try:
+        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
+    finally:
+        adapter.close()
+    assert reflecting_server.reflection_requests == ["file_containing_symbol", "file_by_filename"]
+
+
+def _recursive_request(bank: Any) -> None:
+    _message(bank, "GetAccountRequest").field.add(
+        name="SECRETself",
+        number=9,
+        type=_FIELD.TYPE_MESSAGE,
+        type_name=".bank.GetAccountRequest",
+        label=_FIELD.LABEL_OPTIONAL,
+    )
+
+
+def _timestamp_request(bank: Any) -> None:
+    _message(bank, "GetAccountRequest").field.add(
+        name="SECRETwhen",
+        number=9,
+        type=_FIELD.TYPE_MESSAGE,
+        type_name=".google.protobuf.Timestamp",
+        label=_FIELD.LABEL_OPTIONAL,
+    )
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (_recursive_request, "recursive messages are not supported in a gRPC request."),
+        (
+            _timestamp_request,
+            "well-known types other than google.protobuf.Empty are not supported in a gRPC "
+            "request.",
+        ),
+    ],
+)
+def test_reflected_schema_errors_name_no_backend_type(reflecting_server, change, reason):
+    bank = file_descriptor()
+    change(bank)
+    reflecting_server.reflection_files["bank/bank.proto"] = bank
+    error = _reflection_error(_reflecting(reflecting_server.target))
+    assert error == (
+        f"Adapter 'bank': {SERVICE}/GetAccount: the request type from server reflection "
+        f"can't be used: {reason}"
+    )
+    assert "SECRET" not in error and "GetAccountRequest" not in error
+
+
+def test_descriptor_set_schema_errors_keep_their_detail(tmp_path):
+    bank = file_descriptor()
+    _recursive_request(bank)
+    path = _write_set(tmp_path / "recursive.protoset", [*well_known_files(), bank])
+    with pytest.raises(AdapterError) as info:
+        _adapter(path).discover_tools()
+    assert "bank.GetAccountRequest is recursive" in str(info.value)
+
+
+def test_reflected_type_names_stay_out_of_call_errors(reflecting_server):
+    adapter = _reflecting(reflecting_server.target, operations=[_op("GetAccount"), *_shape_ops()])
+    try:
+        adapter.discover_tools()
+        with pytest.raises(AdapterError) as encode:
+            asyncio.run(
+                adapter.invoke("bank_SearchAccounts", {"moneyByBranch": {"99999999999": {}}})
+            )
+        reflecting_server.malformed_response = b"\x12\x64S"
+        with pytest.raises(AdapterError) as decode:
+            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    finally:
+        adapter.close()
+    assert str(encode.value) == (
+        f"bank_SearchAccounts: arguments could not be encoded as the request type of "
+        f"{SERVICE}/SearchAccounts."
+    )
+    assert str(decode.value) == (
+        f"bank_GetAccount: response could not be decoded as the response type of "
+        f"{SERVICE}/GetAccount."
+    )
+
+
+@pytest.mark.parametrize("raw", [b"\xff\xff\xff", b"\x12\x64S", b"\x0a\x02\xff\xfe"])
+def test_a_malformed_reflection_answer_is_not_logged(reflecting_server, caplog, raw):
+    caplog.set_level(logging.DEBUG)
+    reflecting_server.reflection_raw = raw
+    assert _reflection_error(_reflecting(reflecting_server.target)).endswith(_UNLOADABLE)
+    for record in caplog.records:
+        text = record.getMessage() + (str(record.exc_info[1]) if record.exc_info else "")
+        assert "Exception deserializing" not in text
+        assert "DecodeError" not in text and "parse" not in text.lower(), text
+        assert record.exc_info is None, record.name
+
+
+class _Clock:
+    """time.monotonic plus an offset a test moves forward."""
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return time.monotonic() + self.offset
+
+
+@pytest.mark.parametrize("step", ["_check_structure", "_build_pool", "request_schema"])
+@pytest.mark.parametrize("source", ["reflection", "descriptor_set"])
+def test_local_processing_counts_against_the_reflection_deadline(
+    reflecting_server, descriptor_set, monkeypatch, step, source
+):
+    from legacy2mcp.adapters import grpc_adapter
+
+    clock = _Clock()
+    real = getattr(grpc_adapter, step)
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        result = real(*args, **kwargs)
+        clock.offset += 0.45  # as if this step took 0.45 s
+        return result
+
+    monkeypatch.setattr(grpc_adapter, "_clock", clock)
+    monkeypatch.setattr(grpc_adapter, step, slow)
+    if source == "descriptor_set":
+        # No reflection, no deadline on reading a local file.
+        adapter = _adapter(descriptor_set, target=reflecting_server.target, timeout_seconds=0.35)
+        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
+        return
+    adapter = _reflecting(reflecting_server.target, timeout_seconds=0.35)
+    assert _reflection_error(adapter) == (
+        f"Adapter 'bank': Server reflection on {reflecting_server.target} did not finish "
+        f"within 0.35s."
+    )
+
+
+def test_reflection_with_no_operations_opens_no_channel(monkeypatch, tls_env):
+    opened: list[str] = []
+    monkeypatch.setattr(grpc, "insecure_channel", lambda *a, **k: opened.append("insecure"))
+    monkeypatch.setattr(grpc, "secure_channel", lambda *a, **k: opened.append("secure"))
+    target = f"127.0.0.1:{_closed_port()}"
+    assert _reflecting(target, operations=[]).discover_tools() == []
+    assert _reflecting(target, operations=[], **tls_env).discover_tools() == []
+    assert opened == []
+    # Settings and the environment are still checked.
+    monkeypatch.delenv("BANK_TOKEN")
+    with pytest.raises(AdapterError, match="'BANK_TOKEN' is not set"):
+        _reflecting(target, operations=[], **tls_env).discover_tools()
+
+
+@pytest.mark.parametrize("transport", [True, False])
+@pytest.mark.parametrize("kind", ["file_containing_symbol", "file_by_filename"])
+def test_not_found_depends_on_what_was_asked(
+    reflecting_server, monkeypatch, caplog, transport, kind
+):
+    caplog.set_level(logging.DEBUG)
+    target = reflecting_server.target
+    if transport:
+        reflecting_server.reflection_abort = {kind: grpc.StatusCode.NOT_FOUND}
+    elif kind == "file_containing_symbol":
+        monkeypatch.setitem(reflecting_server.__dict__, "_pool", descriptor_pool_without_bank())
+    else:
+        del reflecting_server.reflection_files["google/protobuf/empty.proto"]
+    error = _reflection_error(_reflecting(target))
+    if kind == "file_containing_symbol":
+        assert error == f"Adapter 'bank': Service {SERVICE} was not found on {target}."
+    else:
+        assert error.endswith(_UNLOADABLE)
+    assert "SECRET-DETAIL-123" not in error + caplog.text
+
+
+def descriptor_pool_without_bank() -> Any:
+    from google.protobuf import descriptor_pool
+
+    return descriptor_pool.DescriptorPool()
 
 
 # --- end to end -----------------------------------------------------------

@@ -91,7 +91,20 @@ _UNSUPPORTED_WELL_KNOWN = frozenset(
 
 
 class ProtobufSchemaError(ValueError):
-    """The request message can't be exposed as a tool input as written."""
+    """The request message can't be exposed as a tool input as written.
+
+    The message names the types and fields involved. `reason` is the same
+    problem in fixed text naming none of them, for when those names come
+    from the backend (server reflection) rather than the operator."""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+_WELL_KNOWN_REASON = (
+    "well-known types other than google.protobuf.Empty are not supported in a gRPC request."
+)
 
 
 def _scalar_schemas() -> dict[int, dict[str, Any]]:
@@ -138,7 +151,8 @@ def _map_key_patterns() -> dict[int, str]:
 def _refuse_well_known(full_name: str, where: str) -> None:
     if full_name in _UNSUPPORTED_WELL_KNOWN:
         raise ProtobufSchemaError(
-            f"{where}: {full_name} is a well-known type that is not supported in a gRPC request."
+            f"{where}: {full_name} is a well-known type that is not supported in a gRPC request.",
+            _WELL_KNOWN_REASON,
         )
 
 
@@ -178,7 +192,8 @@ class _Converter:
             proto = next((m for m in candidates if m.name == name), None)
             if proto is None:
                 raise ProtobufSchemaError(
-                    f"{message.full_name}: its descriptor could not be found in {file.name}."
+                    f"{message.full_name}: its descriptor could not be found in {file.name}.",
+                    "a message descriptor could not be found in its file.",
                 )
             candidates = proto.nested_type
         return {field.oneof_index for field in proto.field if field.proto3_optional}
@@ -191,7 +206,8 @@ class _Converter:
             cycle = " -> ".join([*self._building[self._building.index(name) :], name])
             raise ProtobufSchemaError(
                 f"{name} is recursive ({cycle}); recursive messages are not supported "
-                f"in a gRPC request."
+                f"in a gRPC request.",
+                "recursive messages are not supported in a gRPC request.",
             )
         self._building.append(name)
         try:
@@ -235,7 +251,10 @@ class _Converter:
         from google.protobuf.descriptor import FieldDescriptor as F
 
         if field.type == F.TYPE_GROUP:
-            raise ProtobufSchemaError(f"{where}: group fields are not supported in a gRPC request.")
+            raise ProtobufSchemaError(
+                f"{where}: group fields are not supported in a gRPC request.",
+                "group fields are not supported in a gRPC request.",
+            )
         if (
             field.type == F.TYPE_MESSAGE
             and field.is_repeated
@@ -259,14 +278,20 @@ class _Converter:
             return self.message(field.message_type)
         if field.type in self._scalars:
             return dict(self._scalars[field.type])
-        raise ProtobufSchemaError(f"{where}: this field type is not supported in a gRPC request.")
+        raise ProtobufSchemaError(
+            f"{where}: this field type is not supported in a gRPC request.",
+            "a field type is not supported in a gRPC request.",
+        )
 
     def _map(self, field: Any, where: str) -> dict[str, Any]:
         entry = field.message_type
         key = entry.fields_by_name["key"]
         pattern = self._key_patterns.get(key.type)
         if pattern is None:
-            raise ProtobufSchemaError(f"{where}: this map key type is not supported.")
+            raise ProtobufSchemaError(
+                f"{where}: this map key type is not supported.",
+                "a map key type is not supported in a gRPC request.",
+            )
         value = self._value(entry.fields_by_name["value"], f"{where} (map value)")
         return {
             "type": "object",

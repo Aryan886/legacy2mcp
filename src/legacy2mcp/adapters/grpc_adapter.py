@@ -8,7 +8,10 @@ operation says `read_only: true`; everything else, and anything marked
 Hidden tools are never put in the tool index, so `invoke()` rejects them
 too. Streaming RPCs fail startup. Message types
 come from a precompiled FileDescriptorSet (`protoc --descriptor_set_out
---include_imports`, files in any order), loaded into a DescriptorPool of this adapter's own --
+--include_imports`, files in any order) or, when none is configured, from
+the server's reflection service (v1alpha, every exchange within one
+deadline of timeout_seconds, at most `_MAX_REFLECTED_FILES` files). Either
+way they're loaded into a DescriptorPool of this adapter's own --
 never the process-wide default pool -- so request and response types
 resolve only against what this backend declared. Each tool's input schema
 is the request message's protobuf JSON mapping (see
@@ -25,7 +28,7 @@ code name only, and the original exception is dropped (`from None`), so
 `details()`, `debug_error_string()` and peer addresses never reach the
 caller, the audit log or a traceback.
 
-`grpc` and `google.protobuf` are imported inside methods, so the core
+`grpc`, `grpc_reflection` and `google.protobuf` are imported inside methods, so the core
 install works without the grpc extra.
 """
 
@@ -35,6 +38,7 @@ import asyncio
 import copy
 import logging
 import string
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -228,6 +232,53 @@ def _dependency_order(files: Any) -> list[Any]:
     return ordered
 
 
+def _build_pool(files: Any) -> Any:
+    """A fresh DescriptorPool holding `files`, added in dependency order.
+    Raises _DescriptorSetProblem for anything either runtime refuses."""
+    from google.protobuf import descriptor_pool
+
+    pool = descriptor_pool.DescriptorPool()
+    for file_proto in _dependency_order(files):
+        try:
+            # upb builds the file in Add and returns it. The pure-Python
+            # runtime only stores it and returns None, building on first
+            # lookup, so look it up now: a broken file then fails here
+            # under either runtime, not later as a missing service.
+            # (upb's FindFileByName can't find a file with a non-ASCII
+            # name, so it is only used when Add returned None.)
+            if pool.Add(file_proto) is None:
+                pool.FindFileByName(file_proto.name)
+        except Exception:
+            # _check_structure covers every known runtime difference;
+            # anything else either runtime refuses ends up here, as one
+            # controlled message.
+            raise _DescriptorSetProblem(
+                f"could not be loaded (file '{file_proto.name}'). {_REBUILD}"
+            ) from None
+    return pool
+
+
+# Discovery's clock; a module global so tests can move it forward.
+_clock = time.monotonic
+_REFLECTION_METHOD = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
+# Bounds the work a reflection server can cause: distinct files fetched.
+_MAX_REFLECTED_FILES = 256
+# grpc.StatusCode.NOT_FOUND, as an ErrorResponse carries it (grpc is
+# imported lazily, so the number is spelled out).
+_NOT_FOUND = 5
+
+
+def _status_name(error_response: Any) -> str:
+    """The status code name in a reflection ErrorResponse; its
+    error_message is backend text and is never read."""
+    import grpc
+
+    for code in grpc.StatusCode:
+        if code.value[0] == error_response.error_code:
+            return code.name
+    return "UNKNOWN"
+
+
 @dataclass
 class _Rpc:
     path: str
@@ -291,7 +342,7 @@ class GrpcAdapter(BaseAdapter):
     # --- discovery --------------------------------------------------------
 
     def _load_descriptor_set(self) -> Any:
-        from google.protobuf import descriptor_pb2, descriptor_pool
+        from google.protobuf import descriptor_pb2
         from google.protobuf.message import DecodeError
 
         path = Path(self.settings.descriptor_set)
@@ -316,38 +367,204 @@ class GrpcAdapter(BaseAdapter):
                 f"Adapter '{self.adapter_id}': descriptor_set '{path}' {_NOT_UTF8}"
             ) from None
 
-        prefix = f"Adapter '{self.adapter_id}': descriptor_set '{path}'"
         try:
-            ordered = _dependency_order(descriptor_set.file)
+            return _build_pool(descriptor_set.file)
         except _DescriptorSetProblem as problem:
-            raise AdapterError(f"{prefix} {problem}") from None
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': descriptor_set '{path}' {problem}"
+            ) from None
 
-        pool = descriptor_pool.DescriptorPool()
-        for file_proto in ordered:
+    # --- reflection -------------------------------------------------------
+
+    def _reflection_failure(self, problem: str) -> AdapterError:
+        return AdapterError(f"Adapter '{self.adapter_id}': {problem}")
+
+    def _reflection_status(self, code_name: str) -> AdapterError:
+        """The error for a reflection call that ended with a gRPC status.
+        Only UNIMPLEMENTED points at descriptor_set: for anything else a
+        descriptor set wouldn't fix what went wrong."""
+        target = self.settings.target
+        if code_name == "UNIMPLEMENTED":
+            problem = (
+                f"Server reflection is not available on {target}. Set descriptor_set to a "
+                f"FileDescriptorSet built with protoc --include_imports."
+            )
+        elif code_name in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+            problem = f"Server reflection on {target} was refused ({code_name}). Check token_env."
+        elif code_name == "UNAVAILABLE":
+            problem = f"Could not reach {target} for server reflection (UNAVAILABLE)."
+        elif code_name == "DEADLINE_EXCEEDED":
+            return self._reflection_timeout()
+        else:
+            problem = f"Server reflection on {target} failed ({code_name})."
+        return self._reflection_failure(problem)
+
+    def _reflection_timeout(self) -> AdapterError:
+        return self._reflection_failure(
+            f"Server reflection on {self.settings.target} did not finish within "
+            f"{self.settings.timeout_seconds:g}s."
+        )
+
+    def _unloadable_reflection(self) -> AdapterError:
+        # File, message and field names here come from the backend, so
+        # unlike a descriptor_set problem none of them is echoed.
+        return self._reflection_failure(
+            f"Server reflection on {self.settings.target} returned descriptors that could "
+            f"not be loaded."
+        )
+
+    def _check_deadline(self, deadline: float) -> None:
+        if _clock() >= deadline:
+            raise self._reflection_timeout() from None
+
+    def _exchange(self, channel: Any, request: Any, deadline: float, not_found: Any) -> Any:
+        """One ServerReflectionInfo exchange, bounded by what is left of the
+        discovery deadline; returns its FileDescriptorResponse.
+
+        The stock reflection client can't take a deadline, so the call is
+        made here. It carries raw bytes, not the generated stub's
+        serializers: grpc logs a deserializer's exception with its text and
+        traceback, which for a malformed answer is backend-controlled, so
+        the answer is parsed here instead, as unary calls are. NOT_FOUND,
+        whether a status or an ErrorResponse, means `not_found()`."""
+        import grpc
+        from grpc_reflection.v1alpha import reflection_pb2
+
+        remaining = deadline - _clock()
+        if remaining <= 0:
+            raise self._reflection_timeout() from None
+        responses = None
+        try:
+            call = channel.stream_stream(_REFLECTION_METHOD)
+            responses = call(iter([request.SerializeToString()]), timeout=remaining)
+            raw = next(responses)
+        except grpc.RpcError as exc:
+            code = exc.code() if isinstance(exc, grpc.Call) else None
+            name = code.name if isinstance(code, grpc.StatusCode) else "UNKNOWN"
+            logger.info(
+                "gRPC server reflection on adapter '%s' returned %s.", self.adapter_id, name
+            )
+            if name == "NOT_FOUND":
+                raise not_found() from None
+            raise self._reflection_status(name) from None
+        except StopIteration:
+            raise self._reflection_failure(
+                f"Server reflection on {self.settings.target} failed (no response)."
+            ) from None
+        finally:
+            if responses is not None:
+                responses.cancel()
+
+        try:
+            response = reflection_pb2.ServerReflectionResponse.FromString(raw)
+            kind = response.WhichOneof("message_response")
+        except Exception:
+            raise self._unloadable_reflection() from None
+        if kind == "error_response":
+            name = _status_name(response.error_response)
+            if name == "NOT_FOUND":
+                raise not_found() from None
+            raise self._reflection_status(name) from None
+        if kind != "file_descriptor_response":
+            raise self._unloadable_reflection() from None
+        return response.file_descriptor_response
+
+    def _reflected_files(self, answer: Any, files: dict[Any, Any], deadline: float) -> set[Any]:
+        """Add the files in one FileDescriptorResponse to `files`, by name,
+        and return the names it held. Each is checked on its own before its
+        imports are requested, so a hostile name never reaches a request or
+        a message."""
+        from google.protobuf import descriptor_pb2
+
+        names: set[Any] = set()
+        for serialized in answer.file_descriptor_proto:
+            self._check_deadline(deadline)
             try:
-                # upb builds the file in Add and returns it. The pure-Python
-                # runtime only stores it and returns None, building on first
-                # lookup, so look it up now: a broken file then fails here
-                # under either runtime, not later as a missing service.
-                # (upb's FindFileByName can't find a file with a non-ASCII
-                # name, so it is only used when Add returned None.)
-                if pool.Add(file_proto) is None:
-                    pool.FindFileByName(file_proto.name)
-            except Exception:
-                # _check_structure covers every known runtime difference;
-                # anything else either runtime refuses ends up here, as one
-                # controlled message.
-                raise AdapterError(
-                    f"{prefix} could not be loaded (file '{file_proto.name}'). "
-                    f"Rebuild it with protoc --include_imports."
-                ) from None
+                file_proto = descriptor_pb2.FileDescriptorProto.FromString(serialized)
+                _check_structure([file_proto])
+            except Exception:  # DecodeError, UnicodeDecodeError, _DescriptorSetProblem
+                raise self._unloadable_reflection() from None
+            seen = files.get(file_proto.name)
+            if seen is None:
+                if len(files) >= _MAX_REFLECTED_FILES:
+                    raise self._reflection_failure(
+                        f"Server reflection on {self.settings.target} returned more than "
+                        f"{_MAX_REFLECTED_FILES} descriptor files."
+                    ) from None
+                files[file_proto.name] = file_proto
+            elif seen != file_proto:
+                raise self._unloadable_reflection() from None
+            names.add(file_proto.name)
+        return names
+
+    def _load_by_reflection(self, deadline: float) -> Any:
+        """The listed services' files and everything they import, fetched
+        with grpc.reflection.v1alpha over a channel of its own (same
+        credentials and limits as calls), closed before returning. Every
+        exchange, and the local work on what they return, shares `deadline`.
+        Each answer must make progress: a service's answer holds at least
+        one file, and an import's answer holds that import, so a server
+        can't keep discovery asking."""
+        try:
+            from google.protobuf import descriptor_pool
+            from grpc_reflection.v1alpha import reflection_pb2
+        except ImportError:
+            raise AdapterError(
+                f"Adapter '{self.adapter_id}': the gRPC adapter needs the grpc extra. "
+                f'Install it with: pip install "legacy2mcp[grpc]"'
+            ) from None
+        if not self.settings.operations:
+            return descriptor_pool.DescriptorPool()  # nothing to ask the server
+
+        files: dict[Any, Any] = {}
+        try:
+            channel = self._new_channel()
+        except Exception:
+            raise self._reflection_failure(
+                f"the gRPC channel to {self.settings.target} could not be set up."
+            ) from None
+        try:
+            for service in dict.fromkeys(op.service for op in self.settings.operations):
+                request = reflection_pb2.ServerReflectionRequest(file_containing_symbol=service)
+                answer = self._exchange(
+                    channel, request, deadline, lambda s=service: self._service_not_found(s)
+                )
+                if not self._reflected_files(answer, files, deadline):
+                    raise self._unloadable_reflection() from None
+
+            while missing := sorted(
+                {dep for f in files.values() for dep in f.dependency if dep not in files}
+            ):
+                for name in missing:
+                    if name in files:  # it came along with an earlier answer
+                        continue
+                    request = reflection_pb2.ServerReflectionRequest(file_by_filename=name)
+                    answer = self._exchange(channel, request, deadline, self._unloadable_reflection)
+                    if name not in self._reflected_files(answer, files, deadline):
+                        raise self._unloadable_reflection() from None
+        finally:
+            channel.close()
+
+        self._check_deadline(deadline)
+        try:
+            pool = _build_pool(list(files.values()))
+        except _DescriptorSetProblem:
+            raise self._unloadable_reflection() from None
+        self._check_deadline(deadline)
         return pool
+
+    def _service_not_found(self, service: str) -> AdapterError:
+        return self._reflection_failure(
+            f"Service {service} was not found on {self.settings.target}."
+        )
 
     def _resolve(self, pool: Any, op: GrpcOperationSettings) -> Any:
         label = f"{op.service}/{op.method}"
         try:
             service = pool.FindServiceByName(op.service)
         except KeyError:
+            if self.settings.descriptor_set is None:
+                raise self._service_not_found(op.service) from None
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': service '{op.service}' is not in descriptor_set."
             ) from None
@@ -355,7 +572,7 @@ class GrpcAdapter(BaseAdapter):
         if method is None:
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': service '{op.service}' has no method '{op.method}'."
-            )
+            ) from None
         if method.client_streaming or method.server_streaming:
             raise AdapterError(
                 f"Adapter '{self.adapter_id}': {label} is a streaming RPC; only unary RPCs "
@@ -375,7 +592,14 @@ class GrpcAdapter(BaseAdapter):
         from google.protobuf import message_factory
 
         self._credentials = self._channel_credentials()
-        pool = self._load_descriptor_set()
+        # Types from reflection are named by the backend, so their names stay
+        # out of errors; the deadline covers all of reflection discovery.
+        reflected = self.settings.descriptor_set is None
+        deadline = _clock() + self.settings.timeout_seconds
+        if reflected:
+            pool = self._load_by_reflection(deadline)
+        else:
+            pool = self._load_descriptor_set()
         tools: list[ToolDefinition] = []
         index: dict[str, _Rpc] = {}
         for op in self.settings.operations:
@@ -402,14 +626,23 @@ class GrpcAdapter(BaseAdapter):
             try:
                 schema = request_schema(method.input_type)
             except ProtobufSchemaError as exc:
+                if reflected:
+                    raise AdapterError(
+                        f"Adapter '{self.adapter_id}': {label}: the request type from server "
+                        f"reflection can't be used: {exc.reason}"
+                    ) from None
                 raise AdapterError(f"Adapter '{self.adapter_id}': {label}: {exc}") from None
             tool_name = self._tool_name(op.method)
             index[tool_name] = _Rpc(
                 path=f"/{op.service}/{op.method}",
                 request_cls=message_factory.GetMessageClass(method.input_type),
                 response_cls=message_factory.GetMessageClass(method.output_type),
-                request_type=method.input_type.full_name,
-                response_type=method.output_type.full_name,
+                request_type=(
+                    f"the request type of {label}" if reflected else method.input_type.full_name
+                ),
+                response_type=(
+                    f"the response type of {label}" if reflected else method.output_type.full_name
+                ),
             )
             tools.append(
                 ToolDefinition(
@@ -427,26 +660,32 @@ class GrpcAdapter(BaseAdapter):
                     },
                 )
             )
+        if reflected:
+            self._check_deadline(deadline)  # before any tool is published
         self._pool = pool
         self._tool_index = index
         return tools
 
     # --- invocation -------------------------------------------------------
 
+    def _new_channel(self) -> Any:
+        """A channel with this adapter's credentials and limits. The receive
+        cap applies to reflection answers as much as to responses."""
+        import grpc
+
+        options = [
+            ("grpc.max_receive_message_length", self.settings.max_response_bytes),
+            # Not even a retry policy the server publishes may repeat a call.
+            ("grpc.enable_retries", 0),
+        ]
+        target = self.settings.target
+        if self._credentials is None:
+            return grpc.insecure_channel(target, options=options)
+        return grpc.secure_channel(target, self._credentials, options=options)
+
     def _channel_for_calls(self) -> Any:
         if self._channel is None:
-            import grpc
-
-            options = [
-                ("grpc.max_receive_message_length", self.settings.max_response_bytes),
-                # Not even a retry policy the server publishes may repeat a call.
-                ("grpc.enable_retries", 0),
-            ]
-            target = self.settings.target
-            if self._credentials is None:
-                self._channel = grpc.insecure_channel(target, options=options)
-            else:
-                self._channel = grpc.secure_channel(target, self._credentials, options=options)
+            self._channel = self._new_channel()
         return self._channel
 
     async def invoke(self, tool_name: str, arguments: dict[str, Any]) -> Any:

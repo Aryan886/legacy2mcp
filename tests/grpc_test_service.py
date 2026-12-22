@@ -22,6 +22,8 @@ from google.protobuf import (
     message_factory,
     timestamp_pb2,
 )
+from grpc_reflection.v1alpha import reflection as _reflection
+from grpc_reflection.v1alpha import reflection_pb2
 
 PACKAGE = "bank"
 SERVICE = "bank.AccountService"
@@ -184,17 +186,26 @@ def write_descriptor_set(path: Path) -> Path:
 
 
 class _RequireToken(grpc.ServerInterceptor):
-    """Refuses every call without `authorization: Bearer <token>`."""
+    """Refuses every call without `authorization: Bearer <token>`, the
+    streaming reflection RPC included."""
 
     def __init__(self, token: str) -> None:
         self._expected = ("authorization", f"Bearer {token}")
 
     def intercept_service(self, continuation: Any, details: Any) -> Any:
-        if self._expected in details.invocation_metadata:
-            return continuation(details)
-        return grpc.unary_unary_rpc_method_handler(
-            lambda request, context: context.abort(grpc.StatusCode.UNAUTHENTICATED, "")
-        )
+        handler = continuation(details)
+        if handler is None or self._expected in details.invocation_metadata:
+            return handler
+
+        def refuse(request: Any, context: grpc.ServicerContext) -> Any:
+            context.abort(grpc.StatusCode.UNAUTHENTICATED, "")
+
+        if handler.request_streaming and handler.response_streaming:
+            return grpc.stream_stream_rpc_method_handler(refuse)
+        return grpc.unary_unary_rpc_method_handler(refuse)
+
+
+_REFLECTION_SERVICE = "grpc.reflection.v1alpha.ServerReflection"
 
 
 class AccountServer:
@@ -212,12 +223,35 @@ class AccountServer:
 
     `tls=True` serves over TLS with the TEST-ONLY certificate; `token`
     makes every call need that bearer token.
+
+    `reflection="test"` serves grpc.reflection.v1alpha for the tests from
+    `reflection_files` (file name -> FileDescriptorProto, the files served
+    by default; tests may replace or drop entries). Unlike the stock
+    servicer it answers with the one file asked for (so imports must be
+    fetched by name) unless `reflection_bundle` is set, which adds every
+    transitive import as the stock one does. Each answer is held
+    `reflection_delay` seconds; `reflection_abort` (request kind -> status
+    code) aborts the stream instead, with `SECRET-DETAIL-123` as details;
+    `reflection_raw` is sent instead of each serialized answer.
+    `reflection_requests` lists the kind of every request received. `reflection="stock"` uses grpc's own
+    `enable_server_reflection` instead. With
+    `reflection=None` the server has none.
     """
 
-    def __init__(self, *, tls: bool = False, token: str | None = None) -> None:
+    def __init__(
+        self, *, tls: bool = False, token: str | None = None, reflection: str | None = None
+    ) -> None:
         pool = descriptor_pool.DescriptorPool()
-        for file_proto in [*well_known_files(), file_descriptor()]:
+        files = [*well_known_files(), file_descriptor()]
+        for file_proto in files:
             pool.Add(file_proto)
+        self._pool = pool
+        self.reflection_files: dict[str, Any] = {f.name: f for f in files}
+        self.reflection_delay = 0.0
+        self.reflection_requests: list[str] = []
+        self.reflection_bundle = False
+        self.reflection_abort: dict[str, grpc.StatusCode] = {}
+        self.reflection_raw: bytes | None = None
         message_class = message_factory.GetMessageClass
         self._query_cls = message_class(pool.FindMessageTypeByName("bank.AccountQuery"))
         self._empty_cls = message_class(pool.FindMessageTypeByName("google.protobuf.Empty"))
@@ -261,6 +295,24 @@ class AccountServer:
         )
         handler = grpc.method_handlers_generic_handler(SERVICE, handlers)
         self._server.add_generic_rpc_handlers((handler,))
+        if reflection == "test":
+            info = grpc.stream_stream_rpc_method_handler(
+                self._reflection_info,
+                request_deserializer=reflection_pb2.ServerReflectionRequest.FromString,
+                response_serializer=self._serialize_reflection,
+            )
+            self._server.add_generic_rpc_handlers(
+                (
+                    grpc.method_handlers_generic_handler(
+                        _REFLECTION_SERVICE, {"ServerReflectionInfo": info}
+                    ),
+                )
+            )
+        elif reflection == "stock":
+            names = (SERVICE, LEGACY_SERVICE, _reflection.SERVICE_NAME)
+            _reflection.enable_server_reflection(names, self._server, pool=pool)
+        elif reflection is not None:
+            raise ValueError(f"unknown reflection mode {reflection!r}")
         if tls:
             key = (TLS_FIXTURES / "TEST-ONLY-server.key").read_bytes()
             cert = (TLS_FIXTURES / "TEST-ONLY-server.crt").read_bytes()
@@ -270,6 +322,58 @@ class AccountServer:
         else:
             self.port = self._server.add_insecure_port("127.0.0.1:0")
         self.target = f"127.0.0.1:{self.port}"
+
+    def _reflection_info(self, request_iterator: Any, context: Any) -> Any:
+        for request in request_iterator:
+            kind = request.WhichOneof("message_request")
+            with self._lock:
+                self.reflection_requests.append(kind)
+            if self.reflection_delay:
+                self._stopping.wait(self.reflection_delay)
+            if kind in self.reflection_abort:
+                context.abort(self.reflection_abort[kind], "SECRET-DETAIL-123")
+            yield self._reflect(request)
+
+    def _serialize_reflection(self, response: Any) -> bytes:
+        if self.reflection_raw is not None:
+            return self.reflection_raw
+        return response.SerializeToString()
+
+    def _with_imports(self, name: str) -> list[Any]:
+        """`name` and, with `reflection_bundle`, every file it imports."""
+        order = [name]
+        for current in order:
+            if not self.reflection_bundle:
+                break
+            for dep in self.reflection_files[current].dependency:
+                if dep not in order and dep in self.reflection_files:
+                    order.append(dep)
+        return [self.reflection_files[n] for n in order]
+
+    def _reflect(self, request: Any) -> Any:
+        kind = request.WhichOneof("message_request")
+        try:
+            if kind == "file_containing_symbol":
+                name = self._pool.FindFileContainingSymbol(request.file_containing_symbol).name
+            elif kind == "file_by_filename":
+                name = request.file_by_filename
+            else:
+                raise KeyError(kind)
+            served = self._with_imports(name)
+        except KeyError:
+            return reflection_pb2.ServerReflectionResponse(
+                original_request=request,
+                error_response=reflection_pb2.ErrorResponse(
+                    error_code=grpc.StatusCode.NOT_FOUND.value[0],
+                    error_message="SECRET-DETAIL-123",
+                ),
+            )
+        return reflection_pb2.ServerReflectionResponse(
+            original_request=request,
+            file_descriptor_response=reflection_pb2.FileDescriptorResponse(
+                file_descriptor_proto=[f.SerializeToString() for f in served]
+            ),
+        )
 
     def _serialize(self, response: Any) -> bytes:
         if self.malformed_response is not None:
