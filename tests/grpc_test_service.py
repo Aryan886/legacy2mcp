@@ -227,15 +227,11 @@ class AccountServer:
     `reflection="test"` serves grpc.reflection.v1alpha for the tests from
     `reflection_files` (file name -> FileDescriptorProto, the files served
     by default; tests may replace or drop entries). Unlike the stock
-    servicer it answers with the one file asked for (so imports must be
-    fetched by name) unless `reflection_bundle` is set, which adds every
-    transitive import as the stock one does. Each answer is held
-    `reflection_delay` seconds; `reflection_abort` (request kind -> status
-    code) aborts the stream instead, with `SECRET-DETAIL-123` as details;
-    `reflection_raw` is sent instead of each serialized answer.
-    `reflection_requests` lists the kind of every request received. `reflection="stock"` uses grpc's own
-    `enable_server_reflection` instead. With
-    `reflection=None` the server has none.
+    servicer it answers with the one file asked for, so imports must be
+    fetched by name. Each answer is held `reflection_delay` seconds;
+    `reflection_requests` lists the kind of every request received.
+    `reflection="stock"` uses grpc's own `enable_server_reflection` instead.
+    With `reflection=None` the server has none.
     """
 
     def __init__(
@@ -249,9 +245,6 @@ class AccountServer:
         self.reflection_files: dict[str, Any] = {f.name: f for f in files}
         self.reflection_delay = 0.0
         self.reflection_requests: list[str] = []
-        self.reflection_bundle = False
-        self.reflection_abort: dict[str, grpc.StatusCode] = {}
-        self.reflection_raw: bytes | None = None
         message_class = message_factory.GetMessageClass
         self._query_cls = message_class(pool.FindMessageTypeByName("bank.AccountQuery"))
         self._empty_cls = message_class(pool.FindMessageTypeByName("google.protobuf.Empty"))
@@ -299,7 +292,7 @@ class AccountServer:
             info = grpc.stream_stream_rpc_method_handler(
                 self._reflection_info,
                 request_deserializer=reflection_pb2.ServerReflectionRequest.FromString,
-                response_serializer=self._serialize_reflection,
+                response_serializer=reflection_pb2.ServerReflectionResponse.SerializeToString,
             )
             self._server.add_generic_rpc_handlers(
                 (
@@ -330,25 +323,7 @@ class AccountServer:
                 self.reflection_requests.append(kind)
             if self.reflection_delay:
                 self._stopping.wait(self.reflection_delay)
-            if kind in self.reflection_abort:
-                context.abort(self.reflection_abort[kind], "SECRET-DETAIL-123")
             yield self._reflect(request)
-
-    def _serialize_reflection(self, response: Any) -> bytes:
-        if self.reflection_raw is not None:
-            return self.reflection_raw
-        return response.SerializeToString()
-
-    def _with_imports(self, name: str) -> list[Any]:
-        """`name` and, with `reflection_bundle`, every file it imports."""
-        order = [name]
-        for current in order:
-            if not self.reflection_bundle:
-                break
-            for dep in self.reflection_files[current].dependency:
-                if dep not in order and dep in self.reflection_files:
-                    order.append(dep)
-        return [self.reflection_files[n] for n in order]
 
     def _reflect(self, request: Any) -> Any:
         kind = request.WhichOneof("message_request")
@@ -359,7 +334,7 @@ class AccountServer:
                 name = request.file_by_filename
             else:
                 raise KeyError(kind)
-            served = self._with_imports(name)
+            served = self.reflection_files[name]
         except KeyError:
             return reflection_pb2.ServerReflectionResponse(
                 original_request=request,
@@ -371,7 +346,7 @@ class AccountServer:
         return reflection_pb2.ServerReflectionResponse(
             original_request=request,
             file_descriptor_response=reflection_pb2.FileDescriptorResponse(
-                file_descriptor_proto=[f.SerializeToString() for f in served]
+                file_descriptor_proto=[served.SerializeToString()]
             ),
         )
 

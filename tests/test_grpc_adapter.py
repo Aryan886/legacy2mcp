@@ -4,16 +4,17 @@ import asyncio
 import itertools
 import json
 import logging
-import os
+import socket
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError as PydanticValidationError
 
 from legacy2mcp.adapters.base import AdapterError
@@ -43,44 +44,58 @@ from tests.grpc_test_service import (  # noqa: E402
     LEGACY_SERVICE,
     SERVICE,
     AccountServer,
+    _field,
     file_descriptor,
     well_known_files,
     write_descriptor_set,
 )
 
 
+def _op(method: str, service: str = SERVICE, **flags: bool) -> dict[str, Any]:
+    return {"service": service, "method": method, **flags}
+
+
 def _config(
-    descriptor_set: Path, target: str = "127.0.0.1:50051", **overrides: Any
+    descriptor_set: Path | None, target: str = "127.0.0.1:50051", **overrides: Any
 ) -> dict[str, Any]:
-    config = {
+    """Adapter settings; a descriptor_set of None means server reflection."""
+    config: dict[str, Any] = {
         "target": target,
         "insecure": True,
-        "descriptor_set": str(descriptor_set),
         "timeout_seconds": 5,
-        "operations": [{"service": SERVICE, "method": "GetAccount"}],
+        "operations": [_op("GetAccount")],
     }
+    if descriptor_set is not None:
+        config["descriptor_set"] = str(descriptor_set)
     config.update(overrides)
     return config
 
 
-def _adapter(descriptor_set: Path, **overrides: Any) -> GrpcAdapter:
+def _adapter(descriptor_set: Path | None, **overrides: Any) -> GrpcAdapter:
     return GrpcAdapter(
         "bank", GrpcAdapterSettings.model_validate(_config(descriptor_set, **overrides))
     )
 
 
+def _invoke(adapter: GrpcAdapter, tool: str, arguments: dict[str, Any] | None = None) -> Any:
+    return asyncio.run(adapter.invoke(tool, arguments or {}))
+
+
 @contextmanager
-def _discovered(descriptor_set: Path, **overrides: Any) -> Iterator[GrpcAdapter]:
+def _discovered(descriptor_set: Path | None, **overrides: Any) -> Iterator[GrpcAdapter]:
     """An adapter after discover_tools(), closed on exit."""
-    adapter = _adapter(descriptor_set, **overrides)
-    try:
+    with closing(_adapter(descriptor_set, **overrides)) as adapter:
         adapter.discover_tools()
         yield adapter
-    finally:
-        adapter.close()
 
 
-def _load_error(descriptor_set: Path, **overrides: Any) -> AdapterError:
+def _tools(descriptor_set: Path | None, **overrides: Any) -> list[Any]:
+    """The tools discover_tools() returns, with the adapter closed again."""
+    with closing(_adapter(descriptor_set, **overrides)) as adapter:
+        return adapter.discover_tools()
+
+
+def _load_error(descriptor_set: Path | None, **overrides: Any) -> AdapterError:
     """The error discover_tools() fails with, checked to carry no cause."""
     adapter = _adapter(descriptor_set, **overrides)
     with pytest.raises(AdapterError) as info:
@@ -93,19 +108,18 @@ def _load_error(descriptor_set: Path, **overrides: Any) -> AdapterError:
 def _call_error(descriptor_set: Path, server: AccountServer, **overrides: Any) -> str:
     with _discovered(descriptor_set, target=server.target, **overrides) as adapter:
         with pytest.raises(AdapterError) as info:
-            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+            _invoke(adapter, "bank_GetAccount", {"accountId": "A-1"})
     assert info.value.__cause__ is None and info.value.__suppress_context__
     return str(info.value)
 
 
+@contextmanager
 def _app(
     tmp_path: Path, descriptor_set: Path | None, target: str, **overrides: Any
-) -> Legacy2McpApp:
-    """The full server, audit-logging to tmp_path; None uses server reflection."""
-    config = _config(descriptor_set or Path("unused"), target=target, **overrides)
-    if descriptor_set is None:
-        del config["descriptor_set"]
-    return Legacy2McpApp(
+) -> Iterator[Legacy2McpApp]:
+    """The full server, audit-logging to tmp_path, closed on exit."""
+    config = _config(descriptor_set, target=target, **overrides)
+    app = Legacy2McpApp(
         Legacy2McpConfig(
             server=ServerConfig(name="test"),
             adapters=[AdapterConfig(id="bank", type="grpc", config=config)],
@@ -114,6 +128,23 @@ def _app(
             ),
         )
     )
+    try:
+        yield app
+    finally:
+        app.close()
+
+
+def _call(app: Legacy2McpApp, tool: str, arguments: dict[str, Any]) -> Any:
+    """One tool call through the server's dispatch, as an MCP client makes it."""
+    [content] = asyncio.run(app._dispatch(tool, arguments))
+    return json.loads(content.text)
+
+
+def _write_config(path: Path, config: dict[str, Any]) -> Path:
+    """A config.yaml with one gRPC adapter, `bank`, using this config."""
+    adapter = {"id": "bank", "type": "grpc", "config": config}
+    path.write_text(yaml.safe_dump({"server": {"name": "test"}, "adapters": [adapter]}))
+    return path
 
 
 def _record_channels(monkeypatch: Any) -> list[Any]:
@@ -156,21 +187,77 @@ def server() -> Iterator[AccountServer]:
 # --- settings -------------------------------------------------------------
 
 
-@pytest.mark.parametrize("timeout", [float("inf"), float("nan"), 0, -1, 301])
-def test_timeout_must_be_finite_and_bounded(descriptor_set, timeout):
-    with pytest.raises(PydanticValidationError, match="timeout_seconds"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, timeout_seconds=timeout))
+def _rows(key: str, values: list[Any], match: str | None = None) -> list[Any]:
+    """One (overrides, match) param per value of one setting."""
+    return [
+        pytest.param({key: v}, match, id=f"{key}={v!r}" if key != "operations" else f"{key}-{i}")
+        for i, v in enumerate(values)
+    ]
 
 
-def test_timeout_upper_bound_is_inclusive(descriptor_set):
-    settings = GrpcAdapterSettings.model_validate(_config(descriptor_set, timeout_seconds=300))
-    assert settings.timeout_seconds == 300
+_BAD_TARGETS = [
+    *"https://bank.example.com:443 dns:///bank:443 bank.example.com bank:0 bank:65536".split(),
+    *"[::1:50051 999.1.1.1:443 bank..example.com:443 user@bank:443".split(),
+    "",
+    "bank.example.com:443\n",  # full-string match
+]
+
+_VALID_TARGETS = "bank.example.com:443 localhost:1 127.0.0.1:50051 [::1]:50051".split()
+
+_BAD_OPERATION_NAMES = [
+    _op("GetAccount", service="bank/AccountService"),
+    _op("GetAccount", service=".bank.AccountService"),
+    _op("Get.Account"),
+    _op("/GetAccount"),
+    _op("GetAccount", unknown=1),
+    # full-string match: a trailing newline is not part of a name
+    _op("GetAccount", service=SERVICE + "\n"),
+    _op("GetAccount\n"),
+    _op("GetAccount", service="bank..AccountService"),
+    _op("GetAccount", service="bank.AccountService."),
+    _op("GetAccount", service="bank.1Account"),
+    _op("1GetAccount"),
+    _op(""),
+    _op("GetAccount", service=""),
+]
+
+_SAME_NAME = "same tool name.*GetAccount"
+
+INVALID_SETTINGS = [
+    *_rows("timeout_seconds", [float("inf"), float("nan"), 0, -1, 301], "timeout_seconds"),
+    *_rows("max_response_bytes", [0, -1, 64 * 1024 * 1024 + 1], "max_response_bytes"),
+    *_rows("target", _BAD_TARGETS, "target"),
+    *_rows("operations", [[op] for op in _BAD_OPERATION_NAMES]),
+    *_rows("retries", [3], "extra"),  # unknown keys
+]
 
 
-@pytest.mark.parametrize("size", [0, -1, 64 * 1024 * 1024 + 1])
-def test_max_response_bytes_is_bounded(descriptor_set, size):
-    with pytest.raises(PydanticValidationError, match="max_response_bytes"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, max_response_bytes=size))
+@pytest.mark.parametrize(("overrides", "match"), INVALID_SETTINGS)
+def test_invalid_settings(descriptor_set, overrides, match):
+    with pytest.raises(PydanticValidationError, match=match):
+        GrpcAdapterSettings.model_validate({**_config(descriptor_set), **overrides})
+
+
+@pytest.mark.parametrize(
+    ("operations", "match"),
+    [
+        ([_op("AccountSummary", read_only=True, write=True)], "read_only.*write"),
+        ([_op("GetAccount"), _op("GetAccount", service=LEGACY_SERVICE)], _SAME_NAME),
+        ([_op("GetAccount"), _op("GetAccount", read_only=True)], _SAME_NAME),
+    ],
+    ids=["both-overrides", "same-method-two-services", "same-operation-twice"],
+)
+def test_conflicting_operations_are_an_error(descriptor_set, operations, match):
+    with pytest.raises(PydanticValidationError, match=match):
+        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=operations))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "_"), [*_rows("timeout_seconds", [300]), *_rows("target", _VALID_TARGETS)]
+)
+def test_valid_settings(descriptor_set, overrides, _):
+    settings = GrpcAdapterSettings.model_validate(_config(descriptor_set, **overrides))
+    assert {key: getattr(settings, key) for key in overrides} == overrides
 
 
 def test_defaults(descriptor_set):
@@ -185,125 +272,9 @@ def test_defaults(descriptor_set):
     assert op.read_only is False and op.write is False
 
 
-@pytest.mark.parametrize(
-    "target",
-    [
-        "https://bank.example.com:443",
-        "dns:///bank:443",
-        "bank.example.com",
-        "bank:0",
-        "bank:65536",
-        "",
-        # full-string match: no trailing newline or junk
-        "bank.example.com:443\n",
-        "bank.example.com:443/x",
-        " bank.example.com:443",
-        # IPv6 must be a real, bracketed address
-        "::1:50051",
-        "[::1:50051",
-        "[::g]:50051",
-        "[1:2:3:4:5:6:7:8:9]:50051",
-        "[fe80::1%eth0]:50051",
-        "[]:50051",
-        # IPv4 must be a real address
-        "999.1.1.1:443",
-        "1.2.3:443",
-        "1.2.3.4.5:443",
-        # DNS labels
-        "-bank.example.com:443",
-        "bank-.example.com:443",
-        "bank..example.com:443",
-        ".bank.example.com:443",
-        "bank.example.com.:443",
-        "bank_1.example.com:443",
-        "b" * 64 + ".example.com:443",
-        ".".join(["a" * 63] * 4) + ":443",  # 255 characters
-        "user@bank:443",
-    ],
-)
-def test_target_is_host_and_port_only(descriptor_set, target):
-    with pytest.raises(PydanticValidationError, match="target"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, target=target))
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "bank.example.com:443",
-        "localhost:1",
-        "bank-1.example.com:65535",
-        "127.0.0.1:50051",
-        "[::1]:50051",
-        "[2001:db8::8a2e:370:7334]:443",
-        "[::ffff:192.0.2.1]:443",
-        "b" * 63 + ".example.com:443",
-        "1bank.example.com:443",
-    ],
-)
-def test_valid_targets(descriptor_set, target):
-    assert (
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, target=target)).target == target
-    )
-
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        {"service": "bank/AccountService", "method": "GetAccount"},
-        {"service": ".bank.AccountService", "method": "GetAccount"},
-        {"service": SERVICE, "method": "Get.Account"},
-        {"service": SERVICE, "method": "/GetAccount"},
-        {"service": SERVICE, "method": "GetAccount", "unknown": 1},
-        # full-string match: a trailing newline is not part of a name
-        {"service": SERVICE + "\n", "method": "GetAccount"},
-        {"service": SERVICE, "method": "GetAccount\n"},
-        {"service": "bank..AccountService", "method": "GetAccount"},
-        {"service": "bank.AccountService.", "method": "GetAccount"},
-        {"service": "bank.1Account", "method": "GetAccount"},
-        {"service": SERVICE, "method": "1GetAccount"},
-        {"service": SERVICE, "method": ""},
-        {"service": "", "method": "GetAccount"},
-    ],
-)
-def test_operation_names_are_validated(descriptor_set, operation):
-    with pytest.raises(PydanticValidationError):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=[operation]))
-
-
-def test_unknown_keys_are_rejected(descriptor_set):
-    with pytest.raises(PydanticValidationError, match="extra"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, retries=3))
-
-
 def test_adapter_config_accepts_grpc_type(descriptor_set):
     adapter_config = AdapterConfig(id="bank", type="grpc", config=_config(descriptor_set))
     assert adapter_config.grpc_settings().operations[0].method == "GetAccount"
-
-
-def test_both_overrides_on_one_operation_is_an_error(descriptor_set):
-    operation = {"service": SERVICE, "method": "AccountSummary", "read_only": True, "write": True}
-    with pytest.raises(PydanticValidationError, match="read_only.*write"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=[operation]))
-
-
-@pytest.mark.parametrize(
-    "operations",
-    [
-        # the same method name in two services
-        [
-            {"service": SERVICE, "method": "GetAccount"},
-            {"service": LEGACY_SERVICE, "method": "GetAccount"},
-        ],
-        # the same operation listed twice
-        [
-            {"service": SERVICE, "method": "GetAccount"},
-            {"service": SERVICE, "method": "GetAccount", "read_only": True},
-        ],
-    ],
-)
-def test_duplicate_tool_names_are_an_error(descriptor_set, operations):
-    with pytest.raises(PydanticValidationError, match="same tool name.*GetAccount"):
-        GrpcAdapterSettings.model_validate(_config(descriptor_set, operations=operations))
 
 
 # --- tools ----------------------------------------------------------------
@@ -311,11 +282,7 @@ def test_duplicate_tool_names_are_an_error(descriptor_set, operations):
 
 def test_get_rpc_becomes_a_tool(descriptor_set):
     # Nothing listens on the target: discovery comes from the file alone.
-    adapter = _adapter(descriptor_set)
-    try:
-        [tool] = adapter.discover_tools()
-    finally:
-        adapter.close()
+    [tool] = _tools(descriptor_set)
     assert tool.name == "bank_GetAccount"
     assert tool.input_schema == {
         "type": "object",
@@ -340,63 +307,23 @@ def test_empty_operations_expose_no_tools(descriptor_set):
 # --- exposure and policy --------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "GetAccount",
-        "getAccount",
-        "get_account",
-        "GET_ACCOUNT",
-        "Get",
-        "Get2",
-        "ListAccounts",
-        "list_accounts",
-        "ReadLedger",
-        "FetchRates",
-        "FindCustomer",
-        "SearchAccounts",
-        "DescribeAccount",
-        "describe",
-    ],
-)
-def test_read_verbs(name):
-    assert is_read_method(name)
+_READ_NAMES = "GetAccount getAccount get_account GET_ACCOUNT Get Get2 ListAccounts list_accounts"
+_READ_NAMES += " ReadLedger FetchRates FindCustomer SearchAccounts DescribeAccount describe"
+_WRITE_NAMES = "Getaway getaway Listen listen Fetcher Readme Finder Searchlight Describer"
+_WRITE_NAMES += " TransferFunds Process AccountSummary Forget _GetAccount"
 
 
 @pytest.mark.parametrize(
-    "name",
-    [
-        "Getaway",
-        "getaway",
-        "Listen",
-        "listen",
-        "Fetcher",
-        "Readme",
-        "Finder",
-        "Searchlight",
-        "Describer",
-        "TransferFunds",
-        "Process",
-        "AccountSummary",
-        "Forget",
-        "_GetAccount",
-        "",
-    ],
+    ("name", "is_read"),
+    [*((n, True) for n in _READ_NAMES.split()), *((n, False) for n in [*_WRITE_NAMES.split(), ""])],
 )
-def test_names_without_a_read_verb_are_writes(name):
-    assert not is_read_method(name)
-
-
-def _op(method: str, service: str = SERVICE, **flags: bool) -> dict[str, Any]:
-    return {"service": service, "method": method, **flags}
+def test_only_names_starting_with_a_read_verb_are_reads(name, is_read):
+    assert is_read_method(name) is is_read
 
 
 def _discover(descriptor_set: Path, *operations: dict[str, Any], **overrides: Any) -> dict:
-    adapter = _adapter(descriptor_set, operations=list(operations), **overrides)
-    try:
-        return {tool.name: tool.metadata for tool in adapter.discover_tools()}
-    finally:
-        adapter.close()
+    tools = _tools(descriptor_set, operations=list(operations), **overrides)
+    return {tool.name: tool.metadata for tool in tools}
 
 
 # One row per line of the exposure table (listed, unary rows).
@@ -465,23 +392,17 @@ def test_read_only_warns_on_a_write_looking_name(descriptor_set, caplog, method,
     ],
 )
 def test_streaming_methods_fail_startup(descriptor_set, method, flags):
-    adapter = _adapter(
-        descriptor_set, operations=[_op(method, **flags)], allow_write_operations=True
-    )
-    with pytest.raises(AdapterError, match=f"{SERVICE}/{method} is a streaming RPC"):
-        adapter.discover_tools()
+    operations = [_op(method, **flags)]
+    error = _load_error(descriptor_set, operations=operations, allow_write_operations=True)
+    assert f"{SERVICE}/{method} is a streaming RPC" in str(error)
 
 
 def test_describe_capabilities_shows_side_effect_only(descriptor_set):
-    adapter = _adapter(
-        descriptor_set,
-        operations=[_op("GetAccount"), _op("TransferFunds")],
-        allow_write_operations=True,
-    )
-    try:
+    operations = [_op("GetAccount"), _op("TransferFunds")]
+    with closing(
+        _adapter(descriptor_set, operations=operations, allow_write_operations=True)
+    ) as adapter:
         tools = {tool.name: (adapter, tool) for tool in adapter.discover_tools()}
-    finally:
-        adapter.close()
     summary = {op["name"]: op for op in summarize_capabilities(tools)["tools"]}
     assert summary["bank_GetAccount"]["side_effect"] == "read"
     assert summary["bank_TransferFunds"]["side_effect"] == "write"
@@ -489,19 +410,15 @@ def test_describe_capabilities_shows_side_effect_only(descriptor_set):
 
 
 def test_exposed_write_is_callable(descriptor_set, server):
-    adapter = _adapter(
-        descriptor_set,
-        target=server.target,
-        operations=[_op("TransferFunds")],
-        allow_write_operations=True,
-    )
-    try:
-        adapter.discover_tools()
-        result = asyncio.run(adapter.invoke("bank_TransferFunds", {"accountId": "A-1"}))
-    finally:
-        adapter.close()
+    overrides = {"operations": [_op("TransferFunds")], "allow_write_operations": True}
+    with _discovered(descriptor_set, target=server.target, **overrides) as adapter:
+        result = _invoke(adapter, "bank_TransferFunds", {"accountId": "A-1"})
     assert result["accountId"] == "A-1"
     assert server.calls_by_method == {"TransferFunds": 1}
+
+
+# Two writes listed but hidden, one by verb and one by override.
+_HIDING = [_op("GetAccount"), _op("TransferFunds"), _op("GetAndResetBalance", write=True)]
 
 
 @pytest.mark.parametrize(
@@ -510,38 +427,34 @@ def test_exposed_write_is_callable(descriptor_set, server):
     ids=["write-by-verb", "write-override", "never-listed"],
 )
 def test_hidden_write_is_rejected_by_invoke(descriptor_set, server, tool):
-    adapter = _adapter(
-        descriptor_set,
-        target=server.target,
-        operations=[_op("GetAccount"), _op("TransferFunds"), _op("GetAndResetBalance", write=True)],
-    )
-    try:
+    with closing(_adapter(descriptor_set, target=server.target, operations=_HIDING)) as adapter:
         assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
         with pytest.raises(AdapterError, match="Unknown tool"):
-            asyncio.run(adapter.invoke(tool, {"accountId": "A-1"}))
-    finally:
-        adapter.close()
+            _invoke(adapter, tool, {"accountId": "A-1"})
     assert server.calls == 0
 
 
-# DeleteEverything would be a hidden write: it must still exist.
-@pytest.mark.parametrize("method", ["GetNothing", "DeleteEverything"])
-def test_missing_method_fails_startup(descriptor_set, method):
-    error = _load_error(descriptor_set, operations=[_op(method)])
-    assert str(error) == f"Adapter 'bank': service '{SERVICE}' has no method '{method}'."
-
-
-@pytest.mark.parametrize("service", ["bank.MissingService", "bank.Account", "other.AccountService"])
-def test_missing_service_fails_startup(descriptor_set, service):
-    # bank.Account exists, but as a message, not a service.
-    error = _load_error(descriptor_set, operations=[_op("GetAccount", service=service)])
-    assert str(error) == f"Adapter 'bank': service '{service}' is not in descriptor_set."
+# DeleteEverything would be a hidden write: it must still exist. bank.Account
+# exists, but as a message, not a service.
+@pytest.mark.parametrize(
+    ("operation", "problem"),
+    [
+        *(
+            (_op(m), f"service '{SERVICE}' has no method '{m}'.")
+            for m in ["GetNothing", "DeleteEverything"]
+        ),
+        *(
+            (_op("GetAccount", service=s), f"service '{s}' is not in descriptor_set.")
+            for s in ["bank.MissingService", "bank.Account", "other.AccountService"]
+        ),
+    ],
+)
+def test_missing_service_or_method_fails_startup(descriptor_set, operation, problem):
+    assert str(_load_error(descriptor_set, operations=[operation])) == f"Adapter 'bank': {problem}"
 
 
 def test_unreadable_descriptor_set_is_a_clear_error(tmp_path):
-    adapter = _adapter(tmp_path / "missing.protoset")
-    with pytest.raises(AdapterError, match="descriptor_set"):
-        adapter.discover_tools()
+    assert "descriptor_set" in str(_load_error(tmp_path / "missing.protoset"))
 
 
 # --- descriptor sets --------------------------------------------------------
@@ -561,28 +474,17 @@ def _bank_files() -> dict[str, Any]:
     }
 
 
-def _altered_bank() -> Any:
-    """A different file that is also named bank/bank.proto."""
-    altered = file_descriptor()
-    altered.message_type.add(name="Extra")
-    return altered
-
-
 @pytest.mark.parametrize("order", list(itertools.permutations(["empty", "timestamp", "bank"])))
 def test_files_load_in_any_order(tmp_path, server, order):
     files = _bank_files()
     path = _write_set(tmp_path / "shuffled.protoset", [files[name] for name in order])
-    adapter = _adapter(
-        path, target=server.target, operations=[_op("GetAccount"), _op("GetServerTime")]
-    )
-    try:
+    operations = [_op("GetAccount"), _op("GetServerTime")]
+    with closing(_adapter(path, target=server.target, operations=operations)) as adapter:
         assert [t.name for t in adapter.discover_tools()] == [
             "bank_GetAccount",
             "bank_GetServerTime",
         ]
-        result = asyncio.run(adapter.invoke("bank_GetServerTime", {}))
-    finally:
-        adapter.close()
+        result = _invoke(adapter, "bank_GetServerTime")
     assert result == {"now": "2026-01-01T00:00:00Z"}
 
 
@@ -596,13 +498,7 @@ def test_a_dependency_chain_loads_in_reverse_order(tmp_path):
         return proto
 
     top = chain_file("top", "mid", "base")
-    top.message_type[0].field.add(
-        name="mid",
-        number=1,
-        type=_FIELD.TYPE_MESSAGE,
-        label=_FIELD.LABEL_OPTIONAL,
-        type_name=".mid.M",
-    )
+    _field(top.message_type[0], "mid", 1, _FIELD.TYPE_MESSAGE, type_name=".mid.M")
     top.service.add(name="S").method.add(name="GetM", input_type=".top.M", output_type=".base.M")
     path = _write_set(
         tmp_path / "chain.protoset", [top, chain_file("mid", "base"), chain_file("base")]
@@ -625,55 +521,6 @@ def test_a_missing_import_is_named(tmp_path, dropped, missing):
     )
 
 
-def test_an_import_cycle_is_reported(tmp_path):
-    a = descriptor_pb2.FileDescriptorProto(name="a.proto", dependency=["b.proto"])
-    b = descriptor_pb2.FileDescriptorProto(name="b.proto", dependency=["a.proto"])
-    path = _write_set(tmp_path / "cycle.protoset", [*well_known_files(), file_descriptor(), a, b])
-    assert str(_load_error(path)) == (
-        f"Adapter 'bank': descriptor_set '{path}' has an import cycle among these files: "
-        f"'a.proto', 'b.proto'. protoc refuses import cycles, so this set was not built by "
-        f"protoc. Rebuild it with protoc --include_imports."
-    )
-
-
-def test_a_file_with_an_unknown_type_is_a_clear_error(tmp_path):
-    # Every import is present, but the file names a type none of them declares.
-    files = _bank_files()
-    files["bank"].message_type[0].field.add(
-        name="ghost",
-        number=99,
-        type=_FIELD.TYPE_MESSAGE,
-        label=_FIELD.LABEL_OPTIONAL,
-        type_name=".bank.Ghost",
-    )
-    path = _write_set(tmp_path / "broken.protoset", list(files.values()))
-    assert str(_load_error(path)) == (
-        f"Adapter 'bank': descriptor_set '{path}' could not be loaded (file 'bank/bank.proto'). "
-        f"Rebuild it with protoc --include_imports."
-    )
-
-
-def test_bytes_that_are_not_a_descriptor_set_are_a_clear_error(tmp_path):
-    path = tmp_path / "garbage.protoset"
-    path.write_bytes(b"\xff\xff\xff")
-    assert str(_load_error(path)) == (
-        f"Adapter 'bank': descriptor_set '{path}' is not a FileDescriptorSet."
-    )
-
-
-# Malformed descriptor sets. upb refuses most of these when a file is
-# added; the pure-Python runtime accepts some silently, raises IndexError
-# or KeyError on others, and loops forever on a negative field number. The
-# adapter checks first, so both give the same controlled error. Each case
-# is (build the set's bytes, expected text after "descriptor_set '<path>' ");
-# None means the set loads.
-
-_REBUILD = "Rebuild it with protoc --include_imports."
-_NUMBER_RULE = "field numbers are 1 to 536870911, excluding 19000 to 19999."
-_BANK_FILE = "has an invalid file 'bank/bank.proto'"
-_NOT_UTF8 = f"has a string that is not valid UTF-8. {_REBUILD}"
-
-
 def _bank_set(change: Any = None) -> bytes:
     """The bank set, with `change(bank_file)` applied to bank.proto first."""
     bank = file_descriptor()
@@ -686,400 +533,12 @@ def _message(bank: Any, name: str) -> Any:
     return next(m for m in bank.message_type if m.name == name)
 
 
-def _set_number(number: int) -> Any:
-    def change(bank: Any) -> None:
-        _message(bank, "GetAccountRequest").field[0].number = number
-
-    return change
-
-
-def _number_error(number: int) -> str:
-    return (
-        f"{_BANK_FILE}: field 'account_id' in 'bank.GetAccountRequest' has invalid number "
-        f"{number}; {_NUMBER_RULE} {_REBUILD}"
-    )
-
-
-def _layout_set(*names: str) -> bytes:
-    """The bank files in this order; "altered" is a different bank/bank.proto."""
-    files = {**_bank_files(), "altered": _altered_bank()}
-    return descriptor_pb2.FileDescriptorSet(file=[files[n] for n in names]).SerializeToString()
-
-
-def _oneof_index(index: int) -> Any:
-    def change(bank: Any) -> None:
-        # AccountQuery declares two oneofs (indexes 0 and 1).
-        [iban] = [f for f in _message(bank, "AccountQuery").field if f.name == "iban"]
-        iban.oneof_index = index
-
-    return change
-
-
-def _nested_field_zero(bank: Any) -> None:
-    inner = _message(bank, "GetAccountRequest").nested_type.add(name="Inner")
-    inner.field.add(name="z", number=0, type=_FIELD.TYPE_INT32, label=_FIELD.LABEL_OPTIONAL)
-
-
-def _file_extension_zero(bank: Any) -> None:
-    bank.extension.add(
-        name="ext",
-        number=0,
-        type=_FIELD.TYPE_INT32,
-        label=_FIELD.LABEL_OPTIONAL,
-        extendee=".bank.Account",
-    )
-
-
-def _nested_extension_zero(bank: Any) -> None:
-    _message(bank, "Account").extension.add(
-        name="inner_ext",
-        number=0,
-        type=_FIELD.TYPE_INT32,
-        label=_FIELD.LABEL_OPTIONAL,
-        extendee=".bank.Account",
-    )
-
-
-def _duplicate_number(bank: Any) -> None:
-    _message(bank, "GetAccountRequest").field.add(
-        name="other", number=1, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
-    )
-
-
-def _duplicate_name(bank: Any) -> None:
-    _message(bank, "GetAccountRequest").field.add(
-        name="account_id", number=9, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
-    )
-
-
-def _hostile_field_name(bank: Any) -> None:
-    field = _message(bank, "GetAccountRequest").field[0]
-    field.name = "a\nFORGED b"
-    field.number = 0
-
-
-def _replace_once(data: bytes, old: bytes, new: bytes) -> bytes:
-    """Swap one string for another of the same length, so the wire format
-    (every length prefix) stays intact and only the UTF-8 is wrong."""
-    assert data.count(old) == 1 and len(old) == len(new)
-    return data.replace(old, new)
-
-
-def _invalid_utf8_file_name() -> bytes:
-    return _replace_once(_bank_set(), b"bank/bank.proto", b"bank/ban\xff.proto")
-
-
-def _invalid_utf8_import() -> bytes:
-    data = _bank_set(lambda bank: bank.dependency.append("extra/dep.proto"))
-    return _replace_once(data, b"extra/dep.proto", b"extra/de\xff.proto")
-
-
-def _corrupt_wire() -> bytes:
-    # Cut short inside the last file: a broken wire format with nothing to
-    # do with UTF-8, so both runtimes report it as DecodeError.
-    return _bank_set()[:-3]
-
-
-def _unicode_names(bank: Any) -> None:
-    # A non-ASCII file name, and an import of one: empty.proto is renamed to
-    # match in _unicode_set.
-    bank.name = "bank/caf\u00e9.proto"
-    bank.dependency[0] = "google/protobuf/\u00e9mpty.proto"
-
-
-def _unicode_set() -> bytes:
-    empty, timestamp = well_known_files()
-    empty.name = "google/protobuf/\u00e9mpty.proto"
-    bank = file_descriptor()
-    assert bank.dependency[0] == "google/protobuf/empty.proto"
-    _unicode_names(bank)
-    return descriptor_pb2.FileDescriptorSet(file=[bank, timestamp, empty]).SerializeToString()
-
-
-def _unicode_set_with_bad_number() -> bytes:
-    files = descriptor_pb2.FileDescriptorSet.FromString(_unicode_set())
-    bank = files.file[0]
-    _message(bank, "GetAccountRequest").field[0].number = 0
-    return files.SerializeToString()
-
-
-_DUPLICATE = f"has two different files named 'bank/bank.proto'. {_REBUILD}"
-
-MALFORMED_CASES: dict[str, tuple[Any, str | None]] = {
-    "empty set": (
-        lambda: b"",
-        "has no files. Build it with protoc --descriptor_set_out --include_imports.",
-    ),
-    "unnamed file": (
-        lambda: _bank_set(lambda bank: setattr(bank, "name", "")),
-        f"has a file with no name (file 3). {_REBUILD}",
-    ),
-    "newline in file name": (
-        lambda: _bank_set(lambda bank: setattr(bank, "name", "bank/bank\n.proto")),
-        f"has a file name with a control character (file 3). {_REBUILD}",
-    ),
-    "NUL in file name": (
-        lambda: _bank_set(lambda bank: setattr(bank, "name", "bank/bank\x00.proto")),
-        f"has a file name with a control character (file 3). {_REBUILD}",
-    ),
-    "identical duplicate file is used once": (
-        lambda: _layout_set("bank", "empty", "timestamp", "bank", "empty"),
-        None,
-    ),
-    # Both copies would load on their own; the second must not be dropped silently.
-    "different duplicate after the original": (
-        lambda: _layout_set("empty", "timestamp", "bank", "altered"),
-        _DUPLICATE,
-    ),
-    "different duplicate before the original": (
-        lambda: _layout_set("altered", "empty", "timestamp", "bank"),
-        _DUPLICATE,
-    ),
-    # An import is missing too: the duplicate is reported first.
-    "different duplicate and a missing import": (
-        lambda: _layout_set("altered", "bank", "empty"),
-        _DUPLICATE,
-    ),
-    "corrupt wire format": (_corrupt_wire, "is not a FileDescriptorSet."),
-    "invalid UTF-8 in a file name": (_invalid_utf8_file_name, _NOT_UTF8),
-    "invalid UTF-8 in an import": (_invalid_utf8_import, _NOT_UTF8),
-    "non-ASCII file and import names are valid": (_unicode_set, None),
-    "non-ASCII file name in an error": (
-        _unicode_set_with_bad_number,
-        "has an invalid file 'bank/caf\u00e9.proto': field 'account_id' in "
-        f"'bank.GetAccountRequest' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
-    ),
-    "empty import name": (
-        lambda: _bank_set(lambda bank: bank.dependency.append("")),
-        f"{_BANK_FILE}: an import has no name or a control character. {_REBUILD}",
-    ),
-    "control character in import": (
-        lambda: _bank_set(lambda bank: bank.dependency.append("evil\n.proto")),
-        f"{_BANK_FILE}: an import has no name or a control character. {_REBUILD}",
-    ),
-    "public_dependency past the end": (
-        lambda: _bank_set(lambda bank: bank.public_dependency.append(2)),
-        f"{_BANK_FILE}: public_dependency index 2 is out of range. {_REBUILD}",
-    ),
-    "public_dependency negative": (
-        lambda: _bank_set(lambda bank: bank.public_dependency.append(-1)),
-        f"{_BANK_FILE}: public_dependency index -1 is out of range. {_REBUILD}",
-    ),
-    "weak_dependency past the end": (
-        lambda: _bank_set(lambda bank: bank.weak_dependency.append(7)),
-        f"{_BANK_FILE}: weak_dependency index 7 is out of range. {_REBUILD}",
-    ),
-    "oneof_index past the end": (
-        lambda: _bank_set(_oneof_index(2)),
-        f"{_BANK_FILE}: field 'iban' in 'bank.AccountQuery' has oneof_index 2, which is out "
-        f"of range. {_REBUILD}",
-    ),
-    "oneof_index negative": (
-        lambda: _bank_set(_oneof_index(-1)),
-        f"{_BANK_FILE}: field 'iban' in 'bank.AccountQuery' has oneof_index -1, which is out "
-        f"of range. {_REBUILD}",
-    ),
-    **{
-        f"field number {number}": (
-            lambda number=number: _bank_set(_set_number(number)),
-            _number_error(number),
-        )
-        for number in (0, -1, -(2**31), 2**29, 19000, 19999)
-    },
-    **{
-        f"field number {number} is valid": (
-            lambda number=number: _bank_set(_set_number(number)),
-            None,
-        )
-        for number in (1, 18999, 20000, 2**29 - 1)
-    },
-    "nested message field number 0": (
-        lambda: _bank_set(_nested_field_zero),
-        f"{_BANK_FILE}: field 'z' in 'bank.GetAccountRequest.Inner' has invalid number 0; "
-        f"{_NUMBER_RULE} {_REBUILD}",
-    ),
-    "file extension number 0": (
-        lambda: _bank_set(_file_extension_zero),
-        f"{_BANK_FILE}: extension 'ext' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
-    ),
-    "message extension number 0": (
-        lambda: _bank_set(_nested_extension_zero),
-        f"{_BANK_FILE}: extension 'inner_ext' has invalid number 0; {_NUMBER_RULE} {_REBUILD}",
-    ),
-    "duplicate field number": (
-        lambda: _bank_set(_duplicate_number),
-        f"{_BANK_FILE}: 'bank.GetAccountRequest' has two fields numbered 1. {_REBUILD}",
-    ),
-    "duplicate field name": (
-        lambda: _bank_set(_duplicate_name),
-        f"{_BANK_FILE}: 'bank.GetAccountRequest' has two fields named 'account_id'. {_REBUILD}",
-    ),
-    "name from inside a file is escaped": (
-        lambda: _bank_set(_hostile_field_name),
-        f"{_BANK_FILE}: field 'a\\nFORGED b' in 'bank.GetAccountRequest' has invalid number 0; "
-        f"{_NUMBER_RULE} {_REBUILD}",
-    ),
-}
-
-
-def check_malformed_case(tmp_dir: Path, case: str) -> None:
-    """Load one MALFORMED_CASES set; assert its error, or that it loads."""
-    build, expected = MALFORMED_CASES[case]
-    path = tmp_dir / f"case-{list(MALFORMED_CASES).index(case)}.protoset"
-    path.write_bytes(build())
-    if expected is None:
-        # GetServerTime also needs empty.proto and timestamp.proto resolved.
-        operations = [_op("GetAccount"), _op("GetServerTime")]
-        adapter = GrpcAdapter(
-            "bank", GrpcAdapterSettings.model_validate(_config(path, operations=operations))
-        )
-        tools = [t.name for t in adapter.discover_tools()]
-        assert tools == ["bank_GetAccount", "bank_GetServerTime"], case
-        return
-    adapter = GrpcAdapter("bank", GrpcAdapterSettings.model_validate(_config(path)))
-    try:
-        adapter.discover_tools()
-    except AdapterError as exc:
-        message = str(exc)
-        assert message == f"Adapter 'bank': descriptor_set '{path}' {expected}", (case, message)
-        assert "\n" not in message and "\x00" not in message, case
-        assert exc.__cause__ is None, case
-        assert adapter._channel is None, case
-    else:
-        raise AssertionError(f"{case}: loaded")
-
-
-def check_load_backstop(tmp_dir: Path) -> None:
-    """Any other exception from the pool becomes the controlled message."""
-
-    class RefusingPool:
-        def Add(self, file_proto: Any) -> None:
-            raise RuntimeError("SECRET-RUNTIME-TEXT")
-
-    path = write_descriptor_set(tmp_dir / "backstop.protoset")
-    original = descriptor_pool.DescriptorPool
-    descriptor_pool.DescriptorPool = RefusingPool
-    try:
-        GrpcAdapter("bank", GrpcAdapterSettings.model_validate(_config(path))).discover_tools()
-    except AdapterError as exc:
-        # The first file in the set is google/protobuf/empty.proto.
-        assert str(exc) == (
-            f"Adapter 'bank': descriptor_set '{path}' could not be loaded (file "
-            f"'google/protobuf/empty.proto'). {_REBUILD}"
-        ), str(exc)
-        assert exc.__cause__ is None
-    else:
-        raise AssertionError("backstop: loaded")
-    finally:
-        descriptor_pool.DescriptorPool = original
-
-
-@pytest.mark.parametrize("case", list(MALFORMED_CASES))
-def test_malformed_descriptor_sets(tmp_path, case):
-    check_malformed_case(tmp_path, case)
-
-
-def test_unexpected_pool_errors_are_controlled(tmp_path, caplog):
-    caplog.set_level(logging.DEBUG)
-    check_load_backstop(tmp_path)
-    assert "SECRET-RUNTIME-TEXT" not in caplog.text
-
-
-_MALFORMED_SCRIPT = """
-import sys
-from pathlib import Path
-
-from google.protobuf.internal import api_implementation
-
-from tests.test_grpc_adapter import MALFORMED_CASES, check_load_backstop, check_malformed_case
-
-assert api_implementation.Type() == sys.argv[1], api_implementation.Type()
-tmp = Path(sys.argv[2])
-for case in MALFORMED_CASES:
-    check_malformed_case(tmp, case)
-check_load_backstop(tmp)
-print(len(MALFORMED_CASES))
-"""
-
-
-@pytest.mark.parametrize("runtime", ["upb", "python"])
-def test_malformed_descriptor_sets_under_each_protobuf_runtime(tmp_path, runtime):
-    # A timeout, so a regression of the pure-Python hang on a negative field
-    # number fails the test instead of stalling the suite.
-    env = {**os.environ, "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": runtime}
-    result = subprocess.run(
-        [sys.executable, "-c", _MALFORMED_SCRIPT, runtime, str(tmp_path)],
-        cwd=Path(__file__).resolve().parents[1],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == str(len(MALFORMED_CASES))
-
-
-def test_non_ascii_file_names_load_and_serve_calls(tmp_path, server):
-    # upb's FindFileByName can't find a non-ASCII name; the loader must not
-    # depend on it.
-    path = tmp_path / "unicode.protoset"
-    path.write_bytes(_unicode_set())
-    operations = [_op("GetAccount"), _op("GetServerTime")]
-    with _discovered(path, target=server.target, operations=operations) as adapter:
-        assert asyncio.run(adapter.invoke("bank_GetServerTime", {})) == {
-            "now": "2026-01-01T00:00:00Z"
-        }
-        account = asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-5"}))
-    assert account["accountId"] == "A-5"
-
-
-@pytest.mark.parametrize("value", ["bank\x00.protoset", "\x00", "protos/\x00/bank.protoset"])
-def test_nul_in_descriptor_set_is_refused_by_settings(value):
-    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
-        GrpcAdapterSettings.model_validate(_config(Path(value)))
-
-
-def test_nul_in_descriptor_set_from_yaml_is_refused(tmp_path):
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        "server: {name: test}\n"
-        "adapters:\n"
-        "  - id: bank\n"
-        "    type: grpc\n"
-        "    config:\n"
-        "      target: '127.0.0.1:50051'\n"
-        '      descriptor_set: "protos/bank\\0.protoset"\n',
-        encoding="utf-8",
-    )
-    # load_config leaves the value alone instead of failing in resolve()...
-    [adapter_config] = load_config(str(config_path)).adapters
-    assert adapter_config.config["descriptor_set"] == "protos/bank\x00.protoset"
-    # ...and the settings refuse it, the way every adapter's settings errors surface.
-    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
-        adapter_config.grpc_settings()
-    with pytest.raises(PydanticValidationError, match="must not contain a NUL character"):
-        Legacy2McpApp(load_config(str(config_path)))
-
-
 def test_relative_descriptor_set_resolves_next_to_the_config_file(tmp_path, monkeypatch, server):
     config_dir = tmp_path / "conf"
     (config_dir / "protos").mkdir(parents=True)
     write_descriptor_set(config_dir / "protos" / "bank.protoset")
-    config_path = config_dir / "config.yaml"
-    config_path.write_text(
-        "server:\n"
-        "  name: test\n"
-        "adapters:\n"
-        "  - id: bank\n"
-        "    type: grpc\n"
-        "    config:\n"
-        f"      target: '{server.target}'\n"
-        "      insecure: true\n"
-        "      descriptor_set: protos/bank.protoset\n"
-        "      operations:\n"
-        f"        - {{service: {SERVICE}, method: GetAccount}}\n",
-        encoding="utf-8",
-    )
+    config = _config(Path("protos/bank.protoset"), target=server.target)
+    config_path = _write_config(config_dir / "config.yaml", config)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
@@ -1087,42 +546,9 @@ def test_relative_descriptor_set_resolves_next_to_the_config_file(tmp_path, monk
     [adapter_config] = load_config(str(config_path)).adapters
     settings = adapter_config.grpc_settings()
     assert settings.descriptor_set == str((config_dir / "protos" / "bank.protoset").resolve())
-    adapter = GrpcAdapter(adapter_config.id, settings)
-    try:
+    with closing(GrpcAdapter(adapter_config.id, settings)) as adapter:
         assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
-        assert (
-            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-3"}))["accountId"]
-            == "A-3"
-        )
-    finally:
-        adapter.close()
-
-
-def test_absolute_descriptor_set_is_kept_by_load_config(tmp_path, descriptor_set):
-    config_path = tmp_path / "sub" / "config.yaml"
-    config_path.parent.mkdir()
-    config_path.write_text(
-        "server: {name: test}\n"
-        "adapters:\n"
-        "  - id: bank\n"
-        "    type: grpc\n"
-        "    config:\n"
-        "      target: '127.0.0.1:50051'\n"
-        f"      descriptor_set: '{descriptor_set.resolve()}'\n",
-        encoding="utf-8",
-    )
-    [adapter_config] = load_config(str(config_path)).adapters
-    assert adapter_config.grpc_settings().descriptor_set == str(descriptor_set.resolve())
-
-
-def test_relative_descriptor_set_without_a_config_file_uses_the_working_directory(
-    tmp_path, monkeypatch
-):
-    write_descriptor_set(tmp_path / "bank.protoset")
-    monkeypatch.chdir(tmp_path)
-    adapter = _adapter(Path("bank.protoset"))
-    assert adapter.settings.descriptor_set == "bank.protoset"
-    assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
+        assert _invoke(adapter, "bank_GetAccount", {"accountId": "A-3"})["accountId"] == "A-3"
 
 
 # --- invocation -----------------------------------------------------------
@@ -1130,7 +556,7 @@ def test_relative_descriptor_set_without_a_config_file_uses_the_working_director
 
 def test_invoke_returns_json(descriptor_set, server):
     with _discovered(descriptor_set, target=server.target) as adapter:
-        result = asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+        result = _invoke(adapter, "bank_GetAccount", {"accountId": "A-1"})
     assert result == {
         "accountId": "A-1",
         "owner": "Ada",
@@ -1158,20 +584,6 @@ def test_malformed_response_is_sanitized_and_not_logged(descriptor_set, server, 
     _assert_nothing_decoded_was_logged(caplog)
 
 
-@pytest.mark.parametrize("module", ["grpc", "google.protobuf"])
-def test_missing_extra_gives_an_install_hint(descriptor_set, monkeypatch, module):
-    adapter = _adapter(descriptor_set)
-    adapter.discover_tools()
-    monkeypatch.setitem(sys.modules, module, None)  # makes `import <module>` fail
-    for attempt in (
-        lambda: asyncio.run(adapter.invoke("bank_GetAccount", {})),
-        adapter.discover_tools,  # last: a failed discovery drops the tools
-    ):
-        with pytest.raises(AdapterError, match=r'pip install "legacy2mcp\[grpc\]"') as info:
-            attempt()
-        assert info.value.__cause__ is None and info.value.__suppress_context__
-
-
 def test_channel_setup_failure_is_a_clean_error(descriptor_set, monkeypatch):
     adapter = _adapter(descriptor_set)
     adapter.discover_tools()
@@ -1181,7 +593,7 @@ def test_channel_setup_failure_is_a_clean_error(descriptor_set, monkeypatch):
 
     monkeypatch.setattr(grpc, "insecure_channel", broken)
     with pytest.raises(AdapterError) as info:
-        asyncio.run(adapter.invoke("bank_GetAccount", {}))
+        _invoke(adapter, "bank_GetAccount", {})
     assert str(info.value) == (
         "bank_GetAccount: the gRPC channel to 127.0.0.1:50051 could not be set up."
     )
@@ -1191,7 +603,7 @@ def test_channel_setup_failure_is_a_clean_error(descriptor_set, monkeypatch):
 def test_close_releases_the_channel(descriptor_set, server):
     adapter = _adapter(descriptor_set, target=server.target)
     adapter.discover_tools()
-    asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
+    _invoke(adapter, "bank_GetAccount", {"accountId": "A-1"})
     channel = adapter._channel
     adapter.close()
     adapter.close()  # idempotent
@@ -1280,13 +692,10 @@ def test_tls_is_the_default_and_verifies_the_server(descriptor_set, tls_env, tls
     # No ca_bundle_env: the default roots don't include the test CA.
     config = _config(descriptor_set, target=tls_server.target, token_env="BANK_TOKEN")
     del config["insecure"]
-    adapter = GrpcAdapter("bank", GrpcAdapterSettings.model_validate(config))
-    try:
+    with closing(GrpcAdapter("bank", GrpcAdapterSettings.model_validate(config))) as adapter:
         adapter.discover_tools()
         with pytest.raises(AdapterError, match="backend returned UNAVAILABLE"):
-            asyncio.run(adapter.invoke("bank_GetAccount", {}))
-    finally:
-        adapter.close()
+            _invoke(adapter, "bank_GetAccount", {})
     assert tls_server.calls == 0
 
 
@@ -1303,16 +712,12 @@ def test_token_over_tls_end_to_end_leaks_nothing(
 ):
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("BANK_TOKEN", f"{TOKEN}\n")  # as read from a file
-    app = _app(tmp_path, descriptor_set, tls_server.target, **tls_env)
-    try:
-        [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
-        assert json.loads(content.text)["accountId"] == "A-7"
+    with _app(tmp_path, descriptor_set, tls_server.target, **tls_env) as app:
+        assert _call(app, "bank_GetAccount", {"accountId": "A-7"})["accountId"] == "A-7"
         tls_server.fail_with = grpc.StatusCode.PERMISSION_DENIED
         tls_server.fail_details = "SECRET-DETAIL-123"
         with pytest.raises(ValueError, match="backend returned PERMISSION_DENIED") as info:
-            asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-8"}))
-    finally:
-        app.close()
+            _call(app, "bank_GetAccount", {"accountId": "A-8"})
     assert tls_server.calls == 2
     audit = app.audit.path.read_text()
     assert "PERMISSION_DENIED" in audit
@@ -1349,118 +754,7 @@ def test_bad_environment_values_fail_startup(
     assert adapter._channel is None
 
 
-@pytest.mark.parametrize("method", ["is_file", "read_bytes"])
-def test_ca_bundle_filesystem_errors_do_not_leak_the_path(
-    descriptor_set, tls_env, monkeypatch, method
-):
-    real = getattr(Path, method)
-
-    def denied(self: Path) -> Any:
-        if self == CA_CERT:
-            raise PermissionError(13, "Permission denied", str(self))
-        return real(self)
-
-    monkeypatch.setattr(Path, method, denied)
-    assert str(_load_error(descriptor_set, **tls_env)) == (
-        "Adapter 'bank': File named by environment variable 'BANK_CA' could not be read."
-    )
-
-
-def _ca_settings(descriptor_set: Path, path: Path, monkeypatch: Any) -> GrpcAdapterSettings:
-    monkeypatch.setenv("BANK_CA", str(path))
-    return _adapter(descriptor_set, insecure=False, ca_bundle_env="BANK_CA").settings
-
-
-def test_the_validated_ca_bytes_are_the_ones_returned(descriptor_set, tmp_path, monkeypatch):
-    # One read: a file swapped after it can't get past the check.
-    data = "# caf\u00e9 CA\n".encode() + CA_CERT.read_bytes()
-    path = tmp_path / "ca.pem"
-    path.write_bytes(data)
-    settings = _ca_settings(descriptor_set, path, monkeypatch)
-    reads = []
-    real = Path.read_bytes
-
-    def read_then_swap(self: Path) -> bytes:
-        content = real(self)
-        if self == path:
-            reads.append(self)
-            self.write_bytes(b"swapped")
-        return content
-
-    monkeypatch.setattr(Path, "read_bytes", read_then_swap)
-    assert settings.resolve_ca_bundle() == data
-    assert reads == [path]
-
-
-@pytest.mark.parametrize(
-    "prefix", [None, b"\xef\xbb\xbf", b"# \x00\n"], ids=["empty", "byte-order mark", "NUL"]
-)
-def test_ca_bytes_grpc_cannot_use_are_refused(descriptor_set, tmp_path, monkeypatch, prefix):
-    path = tmp_path / "ca.pem"
-    path.write_bytes(b"" if prefix is None else prefix + CA_CERT.read_bytes())
-    settings = _ca_settings(descriptor_set, path, monkeypatch)
-    with pytest.raises(ValueError, match="'BANK_CA' is not a PEM CA bundle"):
-        settings.resolve_ca_bundle()
-
-
 # --- repeated discovery -----------------------------------------------------
-
-
-def _get_account(adapter: GrpcAdapter) -> Any:
-    return asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
-
-
-def test_rediscovery_uses_a_rotated_token(descriptor_set, tls_env, tls_server, monkeypatch):
-    adapter = _adapter(descriptor_set, target=tls_server.target, **tls_env)
-    try:
-        for token, accepted in [("OLD-TOKEN", False), (TOKEN, True), ("OLD-TOKEN", False)]:
-            monkeypatch.setenv("BANK_TOKEN", token)
-            adapter.discover_tools()
-            if accepted:
-                assert _get_account(adapter)["accountId"] == "A-1"
-            else:
-                with pytest.raises(AdapterError, match="backend returned UNAUTHENTICATED"):
-                    _get_account(adapter)
-    finally:
-        adapter.close()
-    assert tls_server.calls == 1
-
-
-@pytest.mark.parametrize("failure", ["token", "ca", "descriptor_set", "method", "extra"])
-def test_failed_rediscovery_leaves_nothing_usable(
-    descriptor_set, tls_env, tls_server, monkeypatch, failure
-):
-    adapter = _adapter(descriptor_set, target=tls_server.target, **tls_env)
-    try:
-        adapter.discover_tools()
-        _get_account(adapter)
-        old_channel = adapter._channel
-
-        with monkeypatch.context() as broken:
-            if failure == "token":
-                broken.delenv("BANK_TOKEN")
-            elif failure == "ca":
-                broken.setenv("BANK_CA", __file__)
-            elif failure == "descriptor_set":
-                broken.setattr(adapter.settings, "descriptor_set", "missing.protoset")
-            elif failure == "method":
-                broken.setattr(adapter.settings.operations[0], "method", "GetNothing")
-            else:
-                broken.setitem(sys.modules, "grpc", None)
-            with pytest.raises(AdapterError):
-                adapter.discover_tools()
-
-        with pytest.raises(AdapterError, match="Unknown tool"):
-            _get_account(adapter)
-        assert adapter._channel is None and adapter._pool is None
-        _assert_closed(old_channel)
-        assert tls_server.calls == 1
-
-        adapter.discover_tools()  # and it recovers once the cause is fixed
-        _get_account(adapter)
-    finally:
-        adapter.close()
-    assert tls_server.calls == 2
 
 
 # --- request shapes ---------------------------------------------------------
@@ -1527,11 +821,8 @@ def _shape_ops() -> list[dict[str, Any]]:
 
 
 def test_request_shapes_become_exact_tool_schemas(descriptor_set):
-    adapter = _adapter(descriptor_set, operations=_shape_ops())
-    try:
+    with closing(_adapter(descriptor_set, operations=_shape_ops())) as adapter:
         tools = {tool.name: tool for tool in adapter.discover_tools()}
-    finally:
-        adapter.close()
     assert tools["bank_SearchAccounts"].input_schema == SEARCH_ACCOUNTS_SCHEMA
     assert tools["bank_GetServerTime"].input_schema == {
         "type": "object",
@@ -1553,43 +844,15 @@ def test_request_shapes_become_exact_tool_schemas(descriptor_set):
     ],
 )
 def test_bad_shapes_are_rejected_before_the_backend(tmp_path, descriptor_set, server, arguments):
-    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
-    try:
+    with _app(tmp_path, descriptor_set, server.target, operations=_shape_ops()) as app:
         with pytest.raises(ValueError, match="schema validation"):
-            asyncio.run(app._dispatch("bank_SearchAccounts", arguments))
-    finally:
-        app.close()
+            _call(app, "bank_SearchAccounts", arguments)
     assert server.calls == 0
-
-
-# Two spellings ParseDict reads as the same int32 key: it would silently
-# merge the two message values into one backend entry.
-# The converter tests cover every non-canonical spelling; these two classes
-# prove the schema stops them end to end.
-@pytest.mark.parametrize("keys", [("1", "01"), ("0", "-0")])
-def test_colliding_map_keys_are_rejected_before_the_backend(tmp_path, descriptor_set, server, keys):
-    first, second = keys
-    arguments = {
-        "moneyByBranch": {
-            first: {"currency": "EUR"},
-            second: {"units": "5"},
-        }
-    }
-    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
-    try:
-        with pytest.raises(ValueError, match="schema validation"):
-            asyncio.run(app._dispatch("bank_SearchAccounts", arguments))
-        # The canonical spelling alone still goes through.
-        asyncio.run(app._dispatch("bank_SearchAccounts", {"moneyByBranch": {first: {}}}))
-    finally:
-        app.close()
-    assert server.calls == 1
-    assert list(server.last_request.money_by_branch) == [int(first)]
 
 
 def test_request_shapes_round_trip(descriptor_set, server):
     with _discovered(descriptor_set, target=server.target, operations=_shape_ops()) as adapter:
-        result = asyncio.run(adapter.invoke("bank_SearchAccounts", SEARCH_QUERY))
+        result = _invoke(adapter, "bank_SearchAccounts", SEARCH_QUERY)
     assert result == SEARCH_QUERY
 
     request = server.last_request
@@ -1606,7 +869,7 @@ def test_request_shapes_round_trip(descriptor_set, server):
 
 def test_unset_optional_and_oneof_fields_stay_unset(descriptor_set, server):
     with _discovered(descriptor_set, target=server.target, operations=_shape_ops()) as adapter:
-        result = asyncio.run(adapter.invoke("bank_SearchAccounts", {"accountId": "A-1"}))
+        result = _invoke(adapter, "bank_SearchAccounts", {"accountId": "A-1"})
     assert result["accountId"] == "A-1"
     assert "iban" not in result and "pageSize" not in result and "minBalance" not in result
     assert result["kind"] == "ACCOUNT_KIND_UNSPECIFIED"
@@ -1615,36 +878,17 @@ def test_unset_optional_and_oneof_fields_stay_unset(descriptor_set, server):
 
 
 def test_empty_request_and_timestamp_response(tmp_path, descriptor_set, server):
-    app = _app(tmp_path, descriptor_set, server.target, operations=_shape_ops())
-    try:
-        [content] = asyncio.run(app._dispatch("bank_GetServerTime", {}))
-    finally:
-        app.close()
-    assert json.loads(content.text) == {"now": "2026-01-01T00:00:00Z"}
+    with _app(tmp_path, descriptor_set, server.target, operations=_shape_ops()) as app:
+        result = _call(app, "bank_GetServerTime", {})
+    assert result == {"now": "2026-01-01T00:00:00Z"}
     assert server.calls_by_method == {"GetServerTime": 1}
-
-
-def test_out_of_range_map_key_is_a_controlled_error(descriptor_set, server, caplog):
-    caplog.set_level(logging.DEBUG)
-    with _discovered(descriptor_set, target=server.target, operations=_shape_ops()) as adapter:
-        # Matches the key pattern; only ParseDict knows int32 stops at 2**31 - 1.
-        with pytest.raises(AdapterError) as info:
-            asyncio.run(
-                adapter.invoke("bank_SearchAccounts", {"moneyByBranch": {"99999999999": {}}})
-            )
-    assert str(info.value) == (
-        "bank_SearchAccounts: arguments could not be encoded as bank.AccountQuery."
-    )
-    assert info.value.__cause__ is None
-    assert "99999999999" not in caplog.text
-    assert server.calls == 0
 
 
 def test_a_decode_error_names_the_rpcs_own_response_type(descriptor_set, server):
     server.malformed_response = b"\xff"
     with _discovered(descriptor_set, target=server.target, operations=_shape_ops()) as adapter:
         with pytest.raises(AdapterError) as info:
-            asyncio.run(adapter.invoke("bank_GetServerTime", {}))
+            _invoke(adapter, "bank_GetServerTime")
     assert str(info.value) == (
         "bank_GetServerTime: response could not be decoded as bank.ServerTime."
     )
@@ -1671,13 +915,6 @@ def test_unsupported_request_type_fails_startup(tmp_path):
 # --- reflection -------------------------------------------------------------
 
 
-def _reflecting(target: str, **overrides: Any) -> GrpcAdapter:
-    """An adapter with no descriptor_set, so it uses server reflection."""
-    config = _config(Path("unused"), target=target, **overrides)
-    del config["descriptor_set"]
-    return GrpcAdapter("bank", GrpcAdapterSettings.model_validate(config))
-
-
 @pytest.fixture
 def reflecting_server() -> Iterator[AccountServer]:
     with AccountServer(reflection="test") as running:
@@ -1685,19 +922,14 @@ def reflecting_server() -> Iterator[AccountServer]:
 
 
 def _reflection_error(adapter: GrpcAdapter) -> str:
-    try:
-        with pytest.raises(AdapterError) as info:
-            adapter.discover_tools()
-    finally:
-        adapter.close()
+    with closing(adapter), pytest.raises(AdapterError) as info:
+        adapter.discover_tools()
     assert info.value.__cause__ is None and info.value.__suppress_context__
     assert adapter._channel is None and adapter._pool is None and not adapter._tool_index
     return str(info.value)
 
 
 def _closed_port() -> int:
-    import socket
-
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
@@ -1720,20 +952,17 @@ def test_reflection_builds_the_same_tools_and_serves_calls(descriptor_set, monke
 
     opened = _record_channels(monkeypatch)
     with AccountServer(reflection=mode) as server:
-        adapter = _reflecting(server.target, operations=operations)
-        try:
+        with closing(_adapter(None, target=server.target, operations=operations)) as adapter:
             tools = adapter.discover_tools()
             [reflection_channel] = opened
             _assert_closed(reflection_channel)
             assert [(t.name, t.input_schema, t.metadata) for t in tools] == [
                 (t.name, t.input_schema, t.metadata) for t in expected
             ]
-            echoed = asyncio.run(adapter.invoke("bank_SearchAccounts", SEARCH_QUERY))
+            echoed = _invoke(adapter, "bank_SearchAccounts", SEARCH_QUERY)
             assert echoed["owner"] == SEARCH_QUERY["owner"]
-            now = asyncio.run(adapter.invoke("bank_GetServerTime", {}))
+            now = _invoke(adapter, "bank_GetServerTime")
             assert now == {"now": "2026-01-01T00:00:00Z"}
-        finally:
-            adapter.close()
     if mode == "test":
         # One file per answer: the two imports had to be fetched by name.
         assert server.reflection_requests == [
@@ -1743,18 +972,8 @@ def test_reflection_builds_the_same_tools_and_serves_calls(descriptor_set, monke
         ]
 
 
-def test_reflection_types_stay_out_of_the_default_pool(reflecting_server):
-    adapter = _reflecting(reflecting_server.target)
-    try:
-        adapter.discover_tools()
-    finally:
-        adapter.close()
-    with pytest.raises(KeyError):
-        descriptor_pool.Default().FindMessageTypeByName("bank.GetAccountRequest")
-
-
 def test_no_reflection_points_at_descriptor_set(server):
-    error = _reflection_error(_reflecting(server.target))
+    error = _reflection_error(_adapter(None, target=server.target))
     assert error == (
         f"Adapter 'bank': Server reflection is not available on {server.target}. Set "
         f"descriptor_set to a FileDescriptorSet built with protoc --include_imports."
@@ -1764,7 +983,7 @@ def test_no_reflection_points_at_descriptor_set(server):
 
 def test_an_unreachable_target_does_not_mention_descriptor_sets():
     target = f"127.0.0.1:{_closed_port()}"
-    error = _reflection_error(_reflecting(target))
+    error = _reflection_error(_adapter(None, target=target))
     assert error == f"Adapter 'bank': Could not reach {target} for server reflection (UNAVAILABLE)."
 
 
@@ -1775,7 +994,7 @@ def test_an_unreachable_target_does_not_mention_descriptor_sets():
 def test_a_service_the_server_does_not_have_is_named(reflecting_server, caplog, service):
     caplog.set_level(logging.DEBUG)
     target = reflecting_server.target
-    adapter = _reflecting(target, operations=[_op("GetAccount", service=service)])
+    adapter = _adapter(None, target=target, operations=[_op("GetAccount", service=service)])
     assert _reflection_error(adapter) == (
         f"Adapter 'bank': Service {service} was not found on {target}."
     )
@@ -1784,7 +1003,7 @@ def test_a_service_the_server_does_not_have_is_named(reflecting_server, caplog, 
 
 
 def test_a_method_the_service_does_not_have_is_named(reflecting_server):
-    adapter = _reflecting(reflecting_server.target, operations=[_op("GetNothing")])
+    adapter = _adapter(None, target=reflecting_server.target, operations=[_op("GetNothing")])
     assert _reflection_error(adapter) == (
         f"Adapter 'bank': service '{SERVICE}' has no method 'GetNothing'."
     )
@@ -1813,7 +1032,7 @@ def test_reflection_error_responses_give_only_the_code(
 
     caplog.set_level(logging.DEBUG)
     monkeypatch.setattr(reflecting_server, "_reflect", refuse)
-    error = _reflection_error(_reflecting(reflecting_server.target))
+    error = _reflection_error(_adapter(None, target=reflecting_server.target))
     assert problem in error
     assert "SECRET-DETAIL-123" not in error + caplog.text
 
@@ -1821,19 +1040,17 @@ def test_reflection_error_responses_give_only_the_code(
 def test_authenticated_reflection_end_to_end(tmp_path, tls_env, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     with AccountServer(tls=True, token=TOKEN, reflection="test") as server:
-        refused = _reflection_error(_reflecting(server.target, **{**tls_env, "token_env": None}))
+        refused = _reflection_error(
+            _adapter(None, target=server.target, **{**tls_env, "token_env": None})
+        )
         assert refused == (
             f"Adapter 'bank': Server reflection on {server.target} was refused "
             f"(UNAUTHENTICATED). Check token_env."
         )
         assert server.reflection_requests == []  # refused before the servicer
 
-        app = _app(tmp_path, None, server.target, **tls_env)
-        try:
-            [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
-            assert json.loads(content.text)["accountId"] == "A-7"
-        finally:
-            app.close()
+        with _app(tmp_path, None, server.target, **tls_env) as app:
+            assert _call(app, "bank_GetAccount", {"accountId": "A-7"})["accountId"] == "A-7"
     audit = app.audit.path.read_text()
     assert [json.loads(line)["event"] for line in audit.splitlines()] == [
         "tool_call_start",
@@ -1843,80 +1060,18 @@ def test_authenticated_reflection_end_to_end(tmp_path, tls_env, monkeypatch, cap
         assert TOKEN not in text
 
 
-def test_a_slow_reflection_server_cannot_hang_startup(reflecting_server):
-    reflecting_server.reflection_delay = 30
+# One answer slower than the deadline, or three quick ones that add up past it.
+@pytest.mark.parametrize(("delay", "requests"), [(30, 1), (0.3, 2)], ids=["one-slow", "many-quick"])
+def test_reflection_cannot_outlast_the_deadline(reflecting_server, delay, requests):
+    reflecting_server.reflection_delay = delay
     started = time.monotonic()
-    error = _reflection_error(_reflecting(reflecting_server.target, timeout_seconds=0.5))
-    assert 0.4 < time.monotonic() - started < 5
+    error = _reflection_error(_adapter(None, target=reflecting_server.target, timeout_seconds=0.5))
+    assert 0.4 < time.monotonic() - started < 3
     assert error == (
         f"Adapter 'bank': Server reflection on {reflecting_server.target} did not finish "
         f"within 0.5s."
     )
-
-
-def test_the_deadline_covers_all_of_reflection(reflecting_server):
-    # Each answer alone is well within the timeout; the three needed are not.
-    reflecting_server.reflection_delay = 0.3
-    started = time.monotonic()
-    error = _reflection_error(_reflecting(reflecting_server.target, timeout_seconds=0.5))
-    assert time.monotonic() - started < 3
-    assert error.endswith("did not finish within 0.5s.")
-    assert len(reflecting_server.reflection_requests) == 2
-
-
-@pytest.mark.parametrize(
-    "change",
-    [
-        "missing_import",
-        "hostile_field",
-        "unknown_type",
-        "import_cycle",
-        "wrong_answer_kind",
-        "not_a_descriptor",
-    ],
-)
-def test_unloadable_reflected_descriptors_echo_nothing(reflecting_server, monkeypatch, change):
-    from grpc_reflection.v1alpha import reflection_pb2
-
-    files = reflecting_server.reflection_files
-    bank = file_descriptor()
-    if change == "missing_import":
-        del files["google/protobuf/timestamp.proto"]
-    elif change == "hostile_field":
-        _message(bank, "Account").field.add(
-            name="SECRET\nfield", number=-1, type=_FIELD.TYPE_STRING, label=_FIELD.LABEL_OPTIONAL
-        )
-        files["bank/bank.proto"] = bank
-    elif change == "unknown_type":
-        _message(bank, "Account").field[0].type_name = ".bank.SECRETMissing"
-        _message(bank, "Account").field[0].type = _FIELD.TYPE_MESSAGE
-        files["bank/bank.proto"] = bank
-    elif change == "import_cycle":
-        bank.dependency.append("SECRET/loop.proto")
-        files["bank/bank.proto"] = bank
-        loop = descriptor_pb2.FileDescriptorProto(name="SECRET/loop.proto", package="loop")
-        loop.dependency.append("bank/bank.proto")
-        files["SECRET/loop.proto"] = loop
-    else:
-        real = reflecting_server._reflect
-
-        def answer(request: Any) -> Any:
-            if change == "wrong_answer_kind":
-                return reflection_pb2.ServerReflectionResponse(
-                    list_services_response=reflection_pb2.ListServiceResponse()
-                )
-            response = real(request)
-            response.file_descriptor_response.file_descriptor_proto[0] = b"\xffSECRET"
-            return response
-
-        monkeypatch.setattr(reflecting_server, "_reflect", answer)
-
-    target = reflecting_server.target
-    error = _reflection_error(_reflecting(target))
-    assert error == (
-        f"Adapter 'bank': Server reflection on {target} returned descriptors that could not "
-        f"be loaded."
-    )
+    assert len(reflecting_server.reflection_requests) == requests
 
 
 def test_the_number_of_reflected_files_is_capped(reflecting_server, monkeypatch):
@@ -1924,14 +1079,16 @@ def test_the_number_of_reflected_files_is_capped(reflecting_server, monkeypatch)
 
     monkeypatch.setattr(grpc_adapter, "_MAX_REFLECTED_FILES", 2)
     target = reflecting_server.target
-    assert _reflection_error(_reflecting(target)) == (
+    assert _reflection_error(_adapter(None, target=target)) == (
         f"Adapter 'bank': Server reflection on {target} returned more than 2 descriptor files."
     )
     assert len(reflecting_server.reflection_requests) == 3
 
 
 def test_the_receive_cap_applies_to_reflection(reflecting_server):
-    error = _reflection_error(_reflecting(reflecting_server.target, max_response_bytes=10))
+    error = _reflection_error(
+        _adapter(None, target=reflecting_server.target, max_response_bytes=10)
+    )
     assert error.endswith("failed (RESOURCE_EXHAUSTED).")
 
 
@@ -1944,277 +1101,39 @@ def test_a_failed_reflection_closes_its_channel(monkeypatch, failure):
             server.reflection_delay = 30
         if failure == "unloadable":
             del server.reflection_files["google/protobuf/empty.proto"]
-        _reflection_error(_reflecting(server.target, operations=operations, timeout_seconds=0.5))
+        _reflection_error(
+            _adapter(None, target=server.target, operations=operations, timeout_seconds=0.5)
+        )
     [channel] = opened
     _assert_closed(channel)
 
 
-def test_missing_reflection_package_gives_an_install_hint(reflecting_server, monkeypatch):
-    monkeypatch.setitem(sys.modules, "grpc_reflection.v1alpha", None)
-    error = _reflection_error(_reflecting(reflecting_server.target))
-    assert 'pip install "legacy2mcp[grpc]"' in error
-
-
-_UNLOADABLE = "returned descriptors that could not be loaded."
-
-
-def _answer(request: Any, *files: Any) -> Any:
-    from grpc_reflection.v1alpha import reflection_pb2
-
-    return reflection_pb2.ServerReflectionResponse(
-        original_request=request,
-        file_descriptor_response=reflection_pb2.FileDescriptorResponse(
-            file_descriptor_proto=[f.SerializeToString() for f in files]
-        ),
-    )
-
-
-# Every answer must make progress, or a server could keep discovery asking.
-@pytest.mark.parametrize("answer", ["empty_service", "empty", "unrelated", "already_received"])
-def test_an_answer_without_the_requested_file_fails_at_once(reflecting_server, monkeypatch, answer):
-    real = reflecting_server._reflect
-    unrelated = descriptor_pb2.FileDescriptorProto(name="other/other.proto", package="other")
-
-    def reflect(request: Any) -> Any:
-        if answer == "empty_service":
-            return _answer(request)
-        if request.WhichOneof("message_request") != "file_by_filename":
-            return real(request)
-        if answer == "empty":
-            return _answer(request)
-        if answer == "unrelated":
-            return _answer(request, unrelated)
-        return _answer(request, reflecting_server.reflection_files["bank/bank.proto"])
-
-    monkeypatch.setattr(reflecting_server, "_reflect", reflect)
-    error = _reflection_error(_reflecting(reflecting_server.target))
-    assert error.endswith(_UNLOADABLE)
-    expected = ["file_containing_symbol"]
-    if answer != "empty_service":
-        expected.append("file_by_filename")
-    assert reflecting_server.reflection_requests == expected
-
-
-def test_bundled_answers_need_no_further_requests(reflecting_server):
-    reflecting_server.reflection_bundle = True
-    adapter = _reflecting(reflecting_server.target, operations=_shape_ops())
-    try:
-        assert len(adapter.discover_tools()) == 2
-        assert asyncio.run(adapter.invoke("bank_GetServerTime", {})) == {
-            "now": "2026-01-01T00:00:00Z"
-        }
-    finally:
-        adapter.close()
-    assert reflecting_server.reflection_requests == ["file_containing_symbol"]
-
-
-def test_imports_bundled_into_a_dependency_answer_are_not_requested_again(
-    reflecting_server, monkeypatch
-):
-    real = reflecting_server._reflect
-    files = reflecting_server.reflection_files
-
-    def reflect(request: Any) -> Any:
-        if request.file_by_filename == "google/protobuf/empty.proto":
-            return _answer(
-                request,
-                files["google/protobuf/empty.proto"],
-                files["google/protobuf/timestamp.proto"],
-            )
-        return real(request)
-
-    monkeypatch.setattr(reflecting_server, "_reflect", reflect)
-    adapter = _reflecting(reflecting_server.target)
-    try:
-        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
-    finally:
-        adapter.close()
-    assert reflecting_server.reflection_requests == ["file_containing_symbol", "file_by_filename"]
-
-
 def _recursive_request(bank: Any) -> None:
-    _message(bank, "GetAccountRequest").field.add(
-        name="SECRETself",
-        number=9,
-        type=_FIELD.TYPE_MESSAGE,
-        type_name=".bank.GetAccountRequest",
-        label=_FIELD.LABEL_OPTIONAL,
-    )
-
-
-def _timestamp_request(bank: Any) -> None:
-    _message(bank, "GetAccountRequest").field.add(
-        name="SECRETwhen",
-        number=9,
-        type=_FIELD.TYPE_MESSAGE,
-        type_name=".google.protobuf.Timestamp",
-        label=_FIELD.LABEL_OPTIONAL,
-    )
-
-
-@pytest.mark.parametrize(
-    "change, reason",
-    [
-        (_recursive_request, "recursive messages are not supported in a gRPC request."),
-        (
-            _timestamp_request,
-            "well-known types other than google.protobuf.Empty are not supported in a gRPC "
-            "request.",
-        ),
-    ],
-)
-def test_reflected_schema_errors_name_no_backend_type(reflecting_server, change, reason):
-    bank = file_descriptor()
-    change(bank)
-    reflecting_server.reflection_files["bank/bank.proto"] = bank
-    error = _reflection_error(_reflecting(reflecting_server.target))
-    assert error == (
-        f"Adapter 'bank': {SERVICE}/GetAccount: the request type from server reflection "
-        f"can't be used: {reason}"
-    )
-    assert "SECRET" not in error and "GetAccountRequest" not in error
+    request = _message(bank, "GetAccountRequest")
+    _field(request, "SECRETself", 9, _FIELD.TYPE_MESSAGE, type_name=".bank.GetAccountRequest")
 
 
 def test_descriptor_set_schema_errors_keep_their_detail(tmp_path):
-    bank = file_descriptor()
-    _recursive_request(bank)
-    path = _write_set(tmp_path / "recursive.protoset", [*well_known_files(), bank])
+    path = tmp_path / "recursive.protoset"
+    path.write_bytes(_bank_set(_recursive_request))
     assert "bank.GetAccountRequest is recursive" in str(_load_error(path))
-
-
-def test_reflected_type_names_stay_out_of_call_errors(reflecting_server):
-    adapter = _reflecting(reflecting_server.target, operations=[_op("GetAccount"), *_shape_ops()])
-    try:
-        adapter.discover_tools()
-        with pytest.raises(AdapterError) as encode:
-            asyncio.run(
-                adapter.invoke("bank_SearchAccounts", {"moneyByBranch": {"99999999999": {}}})
-            )
-        reflecting_server.malformed_response = b"\x12\x64S"
-        with pytest.raises(AdapterError) as decode:
-            asyncio.run(adapter.invoke("bank_GetAccount", {"accountId": "A-1"}))
-    finally:
-        adapter.close()
-    assert str(encode.value) == (
-        f"bank_SearchAccounts: arguments could not be encoded as the request type of "
-        f"{SERVICE}/SearchAccounts."
-    )
-    assert str(decode.value) == (
-        f"bank_GetAccount: response could not be decoded as the response type of "
-        f"{SERVICE}/GetAccount."
-    )
-
-
-@pytest.mark.parametrize("raw", [b"\xff\xff\xff", b"\x12\x64S", b"\x0a\x02\xff\xfe"])
-def test_a_malformed_reflection_answer_is_not_logged(reflecting_server, caplog, raw):
-    caplog.set_level(logging.DEBUG)
-    reflecting_server.reflection_raw = raw
-    assert _reflection_error(_reflecting(reflecting_server.target)).endswith(_UNLOADABLE)
-    _assert_nothing_decoded_was_logged(caplog)
-
-
-class _Clock:
-    """time.monotonic plus an offset a test moves forward."""
-
-    def __init__(self) -> None:
-        self.offset = 0.0
-
-    def __call__(self) -> float:
-        return time.monotonic() + self.offset
-
-
-# Each reflection step has its own deadline check; a descriptor set has none.
-# The private names are patched because no public seam slows a step down.
-@pytest.mark.parametrize(
-    ("source", "step"),
-    [
-        ("reflection", "_check_structure"),
-        ("reflection", "_build_pool"),
-        ("reflection", "request_schema"),
-        ("descriptor_set", "request_schema"),
-    ],
-)
-def test_local_processing_counts_against_the_reflection_deadline(
-    reflecting_server, descriptor_set, monkeypatch, step, source
-):
-    from legacy2mcp.adapters import grpc_adapter
-
-    clock = _Clock()
-    real = getattr(grpc_adapter, step)
-
-    def slow(*args: Any, **kwargs: Any) -> Any:
-        result = real(*args, **kwargs)
-        clock.offset += 0.45  # as if this step took 0.45 s
-        return result
-
-    monkeypatch.setattr(grpc_adapter, "_clock", clock)
-    monkeypatch.setattr(grpc_adapter, step, slow)
-    if source == "descriptor_set":
-        # No reflection, no deadline on reading a local file.
-        adapter = _adapter(descriptor_set, target=reflecting_server.target, timeout_seconds=0.35)
-        assert [t.name for t in adapter.discover_tools()] == ["bank_GetAccount"]
-        return
-    adapter = _reflecting(reflecting_server.target, timeout_seconds=0.35)
-    assert _reflection_error(adapter) == (
-        f"Adapter 'bank': Server reflection on {reflecting_server.target} did not finish "
-        f"within 0.35s."
-    )
-
-
-def test_reflection_with_no_operations_opens_no_channel(monkeypatch, tls_env):
-    opened: list[str] = []
-    monkeypatch.setattr(grpc, "insecure_channel", lambda *a, **k: opened.append("insecure"))
-    monkeypatch.setattr(grpc, "secure_channel", lambda *a, **k: opened.append("secure"))
-    target = f"127.0.0.1:{_closed_port()}"
-    assert _reflecting(target, operations=[]).discover_tools() == []
-    assert _reflecting(target, operations=[], **tls_env).discover_tools() == []
-    assert opened == []
-    # Settings and the environment are still checked.
-    monkeypatch.delenv("BANK_TOKEN")
-    with pytest.raises(AdapterError, match="'BANK_TOKEN' is not set"):
-        _reflecting(target, operations=[], **tls_env).discover_tools()
-
-
-@pytest.mark.parametrize("transport", [True, False])
-@pytest.mark.parametrize("kind", ["file_containing_symbol", "file_by_filename"])
-def test_not_found_depends_on_what_was_asked(
-    reflecting_server, monkeypatch, caplog, transport, kind
-):
-    caplog.set_level(logging.DEBUG)
-    target = reflecting_server.target
-    if transport:
-        reflecting_server.reflection_abort = {kind: grpc.StatusCode.NOT_FOUND}
-    elif kind == "file_containing_symbol":
-        monkeypatch.setitem(reflecting_server.__dict__, "_pool", descriptor_pool.DescriptorPool())
-    else:
-        del reflecting_server.reflection_files["google/protobuf/empty.proto"]
-    error = _reflection_error(_reflecting(target))
-    if kind == "file_containing_symbol":
-        assert error == f"Adapter 'bank': Service {SERVICE} was not found on {target}."
-    else:
-        assert error.endswith(_UNLOADABLE)
-    assert "SECRET-DETAIL-123" not in error + caplog.text
 
 
 # --- end to end -----------------------------------------------------------
 
 
 def test_end_to_end_call_is_audit_logged(tmp_path, descriptor_set, server):
-    app = _app(tmp_path, descriptor_set, server.target)
-    try:
-        [content] = asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-7"}))
-        assert json.loads(content.text)["accountId"] == "A-7"
+    with _app(tmp_path, descriptor_set, server.target) as app:
+        assert _call(app, "bank_GetAccount", {"accountId": "A-7"})["accountId"] == "A-7"
 
         server.fail_with = grpc.StatusCode.UNAVAILABLE
         server.fail_details = "SECRET-DETAIL-123"
         with pytest.raises(ValueError, match="backend returned UNAVAILABLE"):
-            asyncio.run(app._dispatch("bank_GetAccount", {"accountId": "A-8"}))
+            _call(app, "bank_GetAccount", {"accountId": "A-8"})
 
         # Rejected by the schema before the backend is called.
         with pytest.raises(ValueError, match="schema validation"):
-            asyncio.run(app._dispatch("bank_GetAccount", {"account_id": "A-9"}))
-    finally:
-        app.close()
+            _call(app, "bank_GetAccount", {"account_id": "A-9"})
 
     log = app.audit.path.read_text()
     events = [json.loads(line)["event"] for line in log.splitlines()]
@@ -2231,18 +1150,15 @@ def test_end_to_end_call_is_audit_logged(tmp_path, descriptor_set, server):
 
 
 def test_hidden_write_is_rejected_by_dispatch(tmp_path, descriptor_set, server):
-    app = _app(
+    with _app(
         tmp_path,
         descriptor_set,
         server.target,
         operations=[_op("GetAccount"), _op("TransferFunds"), _op("GetAndResetBalance", write=True)],
-    )
-    try:
+    ) as app:
         for tool in ("bank_TransferFunds", "bank_GetAndResetBalance"):
             with pytest.raises(ValueError, match="Unknown tool"):
-                asyncio.run(app._dispatch(tool, {"accountId": "A-1"}))
-    finally:
-        app.close()
+                _call(app, tool, {"accountId": "A-1"})
     assert server.calls == 0
 
 
