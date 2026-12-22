@@ -164,39 +164,6 @@ class _Converter:
         # message's full name (never the descriptor object).
         self._built: dict[str, dict[str, Any]] = {}
         self._building: list[str] = []
-        # Parsed FileDescriptorProto per file name, for _synthetic_oneofs.
-        self._files: dict[str, Any] = {}
-
-    def _synthetic_oneofs(self, message: Any) -> set[int]:
-        """Indexes of the oneofs that only wrap a proto3 `optional` field.
-
-        The installed protobuf has no `is_synthetic` flag on
-        `OneofDescriptor`, so this reads `proto3_optional` from the field
-        protos rather than guessing from the oneof's name. They come from
-        the file's `serialized_pb`: `Descriptor.CopyToProto` fails under the
-        pure-Python runtime for descriptors added to a pool at run time."""
-        from google.protobuf import descriptor_pb2
-
-        file = message.file
-        file_proto = self._files.get(file.name)
-        if file_proto is None:
-            file_proto = descriptor_pb2.FileDescriptorProto.FromString(file.serialized_pb)
-            self._files[file.name] = file_proto
-
-        # Walk from the package down through nested types to this message.
-        prefix = f"{file_proto.package}." if file_proto.package else ""
-        path = message.full_name[len(prefix) :].split(".")
-        candidates = file_proto.message_type
-        proto = None
-        for name in path:
-            proto = next((m for m in candidates if m.name == name), None)
-            if proto is None:
-                raise ProtobufSchemaError(
-                    f"{message.full_name}: its descriptor could not be found in {file.name}.",
-                    "a message descriptor could not be found in its file.",
-                )
-            candidates = proto.nested_type
-        return {field.oneof_index for field in proto.field if field.proto3_optional}
 
     def message(self, message: Any) -> dict[str, Any]:
         name = message.full_name
@@ -214,8 +181,9 @@ class _Converter:
             schema = self._object(message)
         finally:
             self._building.pop()
+        # A reuse gets a copy (above), so no dict appears twice in one schema.
         self._built[name] = schema
-        return copy.deepcopy(schema)
+        return schema
 
     def _object(self, message: Any) -> dict[str, Any]:
         properties: dict[str, Any] = {}
@@ -225,13 +193,13 @@ class _Converter:
             if field.is_required:
                 required.append(field.json_name)
 
-        synthetic = self._synthetic_oneofs(message)
         exclusions = []
         for oneof in message.oneofs:
             members = [field.json_name for field in oneof.fields]
             # A single-member oneof needs no constraint, and an empty anyOf
-            # would be invalid JSON Schema.
-            if oneof.index in synthetic or len(members) < 2:
+            # would be invalid JSON Schema. That includes every synthetic
+            # oneof, which wraps exactly one proto3 `optional` field.
+            if len(members) < 2:
                 continue
             pairs = [{"required": list(pair)} for pair in itertools.combinations(members, 2)]
             exclusions.append({"not": {"anyOf": pairs}})

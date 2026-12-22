@@ -1670,6 +1670,7 @@ class GrpcAdapterSettings(BaseModel):
     # Names an environment variable holding the path of a PEM CA bundle, used
     # instead of the default roots.
     ca_bundle_env: str | None = Field(default=None, min_length=1)
+    # The bounds also refuse inf and NaN.
     timeout_seconds: float = Field(default=15.0, gt=0, le=300)
     max_response_bytes: int = Field(default=4 * 1024 * 1024, ge=1, le=_GRPC_MAX_RESPONSE_BYTES)
     allow_write_operations: bool = False
@@ -1696,13 +1697,6 @@ class GrpcAdapterSettings(BaseModel):
         # No filesystem accepts one, and pathlib raises ValueError, not OSError.
         if value is not None and "\x00" in value:
             raise ValueError("descriptor_set must not contain a NUL character")
-        return value
-
-    @field_validator("timeout_seconds")
-    @classmethod
-    def _finite_timeout(cls, value: float) -> float:
-        if not math.isfinite(value):
-            raise ValueError("timeout_seconds must be finite")
         return value
 
     @model_validator(mode="after")

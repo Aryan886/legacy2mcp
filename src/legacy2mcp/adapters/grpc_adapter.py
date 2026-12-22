@@ -2,40 +2,27 @@
 gRPC adapter.
 
 Exposes one MCP tool per unary RPC allowlisted in config. A method is a
-read when its name starts with a read verb (see `is_read_method`) or its
+read when its name starts with a read verb (`is_read_method`) or its
 operation says `read_only: true`; everything else, and anything marked
 `write: true`, is a write, hidden unless `allow_write_operations: true`.
-Hidden tools are never put in the tool index, so `invoke()` rejects them
-too. Streaming RPCs fail startup. Message types
-come from a precompiled FileDescriptorSet (`protoc --descriptor_set_out
---include_imports`, files in any order) or, when none is configured, from
-the server's reflection service (v1alpha, every exchange within one
-deadline of timeout_seconds, at most `_MAX_REFLECTED_FILES` files). Either
-way they're loaded into a DescriptorPool of this adapter's own --
-never the process-wide default pool -- so request and response types
-resolve only against what this backend declared. Each tool's input schema
-is the request message's protobuf JSON mapping (see
-schema/protobuf_to_jsonschema.py); arguments are encoded with
-`json_format.ParseDict` and the response decoded with `MessageToDict`,
-both through that pool.
+Hidden tools never enter the tool index, so `invoke()` rejects them too.
 
-Calls use TLS unless `insecure: true`, with an optional bearer token on
-every call. Each has a deadline and a response-size cap, and is never
-retried.
+Message types come from a FileDescriptorSet (`protoc --descriptor_set_out
+--include_imports`) or, when none is configured, from bounded server
+reflection. Either way they go into a DescriptorPool of this adapter's
+own, never the process-wide default pool.
 
 Errors never carry backend text: a failed call reports the gRPC status
-code name only, and the original exception is dropped (`from None`), so
-`details()`, `debug_error_string()` and peer addresses never reach the
-caller, the audit log or a traceback.
+code name only, raised `from None`, so `details()` and peer addresses never
+reach the caller, the audit log or a traceback.
 
-`grpc`, `grpc_reflection` and `google.protobuf` are imported inside methods, so the core
-install works without the grpc extra.
+`grpc`, `grpc_reflection` and `google.protobuf` are imported inside
+methods, so the core install works without the grpc extra.
 """
 
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import string
 import time
@@ -146,15 +133,15 @@ def _check_message(file_label: str, message: Any, scope: str) -> None:
 
 
 def _check_structure(files: Any) -> None:
-    """Refuse what the two protobuf runtimes treat differently.
+    """Refuse malformed files the same way under both protobuf runtimes.
 
-    upb rejects these files when they're added; the pure-Python runtime
-    accepts some of them silently (zero, out-of-range or duplicate field
-    numbers), raises IndexError or KeyError on others (out-of-range
-    dependency and oneof indexes, empty import names), and loops forever
-    building a class for a negative field number. Checking first gives one
-    behaviour and one message under both. Names from inside a file are
-    shown escaped (`!a`), so none can break a log line."""
+    upb rejects most of these when they're added; the pure-Python runtime
+    accepts some silently (zero, out-of-range or duplicate field numbers),
+    raises IndexError or KeyError on others (out-of-range dependency and
+    oneof indexes, empty import names), and loops forever building a class
+    for a negative field number. The reserved range 19000-19999 is refused
+    as protoc refuses it. File names are refused when they could break a
+    log line; names from inside a file are shown escaped (`!a`)."""
     if not files:
         raise _DescriptorSetProblem(
             "has no files. Build it with protoc --descriptor_set_out --include_imports."
@@ -190,11 +177,9 @@ def _dependency_order(files: Any) -> list[Any]:
     every file it imports.
 
     A FileDescriptorSet isn't guaranteed to list imports first, and `Add`
-    refuses a file whose imports aren't in the pool yet. Duplicates are
-    settled before any ordering: a file repeated identically is used once,
-    while two different files with one name are refused, since which one
-    wins would otherwise depend on their order in the set. Each file's
-    structure is checked first (`_check_structure`)."""
+    refuses a file whose imports aren't in the pool yet. A file repeated
+    identically is used once; two different files with one name are refused
+    here, by name, rather than by the pool's less specific error."""
     _check_structure(files)
     by_name: dict[str, Any] = {}
     for file_proto in files:
@@ -203,8 +188,7 @@ def _dependency_order(files: Any) -> list[Any]:
             by_name[file_proto.name] = file_proto
         elif seen != file_proto:
             raise _DescriptorSetProblem(
-                f"has two different files named '{file_proto.name}'. "
-                f"Rebuild it with protoc --include_imports."
+                f"has two different files named '{file_proto.name}'. {_REBUILD}"
             )
 
     ordered: list[Any] = []
@@ -217,8 +201,7 @@ def _dependency_order(files: Any) -> list[Any]:
                 for dep in file_proto.dependency:
                     if dep not in by_name:
                         raise _DescriptorSetProblem(
-                            f"is missing '{dep}', which '{file_proto.name}' imports. "
-                            f"Rebuild it with protoc --include_imports."
+                            f"is missing '{dep}', which '{file_proto.name}' imports. {_REBUILD}"
                         )
             names = ", ".join(f"'{f.name}'" for f in pending)
             raise _DescriptorSetProblem(
@@ -249,9 +232,9 @@ def _build_pool(files: Any) -> Any:
             if pool.Add(file_proto) is None:
                 pool.FindFileByName(file_proto.name)
         except Exception:
-            # _check_structure covers every known runtime difference;
-            # anything else either runtime refuses ends up here, as one
-            # controlled message.
+            # Anything else either runtime refuses, as one controlled
+            # message. A negative field number hangs pure Python later, in
+            # GetMessageClass, not here: only _check_structure stops that.
             raise _DescriptorSetProblem(
                 f"could not be loaded (file '{file_proto.name}'). {_REBUILD}"
             ) from None
@@ -263,9 +246,15 @@ _clock = time.monotonic
 _REFLECTION_METHOD = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
 # Bounds the work a reflection server can cause: distinct files fetched.
 _MAX_REFLECTED_FILES = 256
-# grpc.StatusCode.NOT_FOUND, as an ErrorResponse carries it (grpc is
-# imported lazily, so the number is spelled out).
-_NOT_FOUND = 5
+
+
+def _rpc_status_name(exc: Any) -> str:
+    """The status code name of a failed call; its details() are backend
+    text and are never read."""
+    import grpc
+
+    code = exc.code() if isinstance(exc, grpc.Call) else None
+    return code.name if isinstance(code, grpc.StatusCode) else "UNKNOWN"
 
 
 def _status_name(error_response: Any) -> str:
@@ -301,18 +290,20 @@ class GrpcAdapter(BaseAdapter):
         # tool name -> resolved RPC; only exposed tools are in here.
         self._tool_index: dict[str, _Rpc] = {}
 
-    def _tool_name(self, method: str) -> str:
-        return f"{self.adapter_id}_{method}"
+    def _error(self, problem: str) -> AdapterError:
+        return AdapterError(f"Adapter '{self.adapter_id}': {problem}")
+
+    def _missing_extra(self) -> AdapterError:
+        return self._error(
+            'the gRPC adapter needs the grpc extra. Install it with: pip install "legacy2mcp[grpc]"'
+        )
 
     def _require_grpc_extra(self) -> None:
         try:
             import google.protobuf  # noqa: F401
             import grpc  # noqa: F401
         except ImportError:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': the gRPC adapter needs the grpc extra. "
-                f'Install it with: pip install "legacy2mcp[grpc]"'
-            ) from None
+            raise self._missing_extra() from None
 
     def _channel_credentials(self) -> Any:
         """TLS credentials, with the bearer token when one is configured;
@@ -331,7 +322,7 @@ class GrpcAdapter(BaseAdapter):
             ca_bundle = self.settings.resolve_ca_bundle()
             token = self.settings.resolve_token()
         except ValueError as exc:  # names the variable, never its value
-            raise AdapterError(f"Adapter '{self.adapter_id}': {exc}") from None
+            raise self._error(str(exc)) from None
         credentials = grpc.ssl_channel_credentials(root_certificates=ca_bundle)
         if token is None:
             return credentials
@@ -348,36 +339,23 @@ class GrpcAdapter(BaseAdapter):
         path = Path(self.settings.descriptor_set)
         try:
             data = path.read_bytes()
-        except (OSError, ValueError):
-            # ValueError: a NUL in the path. Settings validation refuses
-            # one; this covers a settings object built without validation.
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': descriptor_set '{path}' could not be read."
-            ) from None
+        except OSError:
+            raise self._error(f"descriptor_set '{path}' could not be read.") from None
         try:
             descriptor_set = descriptor_pb2.FileDescriptorSet.FromString(data)
         except DecodeError:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': descriptor_set '{path}' is not a FileDescriptorSet."
-            ) from None
+            raise self._error(f"descriptor_set '{path}' is not a FileDescriptorSet.") from None
         except UnicodeDecodeError:
             # The pure-Python runtime checks UTF-8 while parsing; upb leaves
             # it to _check_utf8_names.
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': descriptor_set '{path}' {_NOT_UTF8}"
-            ) from None
+            raise self._error(f"descriptor_set '{path}' {_NOT_UTF8}") from None
 
         try:
             return _build_pool(descriptor_set.file)
         except _DescriptorSetProblem as problem:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': descriptor_set '{path}' {problem}"
-            ) from None
+            raise self._error(f"descriptor_set '{path}' {problem}") from None
 
     # --- reflection -------------------------------------------------------
-
-    def _reflection_failure(self, problem: str) -> AdapterError:
-        return AdapterError(f"Adapter '{self.adapter_id}': {problem}")
 
     def _reflection_status(self, code_name: str) -> AdapterError:
         """The error for a reflection call that ended with a gRPC status.
@@ -397,10 +375,10 @@ class GrpcAdapter(BaseAdapter):
             return self._reflection_timeout()
         else:
             problem = f"Server reflection on {target} failed ({code_name})."
-        return self._reflection_failure(problem)
+        return self._error(problem)
 
     def _reflection_timeout(self) -> AdapterError:
-        return self._reflection_failure(
+        return self._error(
             f"Server reflection on {self.settings.target} did not finish within "
             f"{self.settings.timeout_seconds:g}s."
         )
@@ -408,7 +386,7 @@ class GrpcAdapter(BaseAdapter):
     def _unloadable_reflection(self) -> AdapterError:
         # File, message and field names here come from the backend, so
         # unlike a descriptor_set problem none of them is echoed.
-        return self._reflection_failure(
+        return self._error(
             f"Server reflection on {self.settings.target} returned descriptors that could "
             f"not be loaded."
         )
@@ -439,8 +417,7 @@ class GrpcAdapter(BaseAdapter):
             responses = call(iter([request.SerializeToString()]), timeout=remaining)
             raw = next(responses)
         except grpc.RpcError as exc:
-            code = exc.code() if isinstance(exc, grpc.Call) else None
-            name = code.name if isinstance(code, grpc.StatusCode) else "UNKNOWN"
+            name = _rpc_status_name(exc)
             logger.info(
                 "gRPC server reflection on adapter '%s' returned %s.", self.adapter_id, name
             )
@@ -448,7 +425,7 @@ class GrpcAdapter(BaseAdapter):
                 raise not_found() from None
             raise self._reflection_status(name) from None
         except StopIteration:
-            raise self._reflection_failure(
+            raise self._error(
                 f"Server reflection on {self.settings.target} failed (no response)."
             ) from None
         finally:
@@ -487,7 +464,7 @@ class GrpcAdapter(BaseAdapter):
             seen = files.get(file_proto.name)
             if seen is None:
                 if len(files) >= _MAX_REFLECTED_FILES:
-                    raise self._reflection_failure(
+                    raise self._error(
                         f"Server reflection on {self.settings.target} returned more than "
                         f"{_MAX_REFLECTED_FILES} descriptor files."
                     ) from None
@@ -509,10 +486,7 @@ class GrpcAdapter(BaseAdapter):
             from google.protobuf import descriptor_pool
             from grpc_reflection.v1alpha import reflection_pb2
         except ImportError:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': the gRPC adapter needs the grpc extra. "
-                f'Install it with: pip install "legacy2mcp[grpc]"'
-            ) from None
+            raise self._missing_extra() from None
         if not self.settings.operations:
             return descriptor_pool.DescriptorPool()  # nothing to ask the server
 
@@ -520,7 +494,7 @@ class GrpcAdapter(BaseAdapter):
         try:
             channel = self._new_channel()
         except Exception:
-            raise self._reflection_failure(
+            raise self._error(
                 f"the gRPC channel to {self.settings.target} could not be set up."
             ) from None
         try:
@@ -554,9 +528,7 @@ class GrpcAdapter(BaseAdapter):
         return pool
 
     def _service_not_found(self, service: str) -> AdapterError:
-        return self._reflection_failure(
-            f"Service {service} was not found on {self.settings.target}."
-        )
+        return self._error(f"Service {service} was not found on {self.settings.target}.")
 
     def _resolve(self, pool: Any, op: GrpcOperationSettings) -> Any:
         label = f"{op.service}/{op.method}"
@@ -565,19 +537,12 @@ class GrpcAdapter(BaseAdapter):
         except KeyError:
             if self.settings.descriptor_set is None:
                 raise self._service_not_found(op.service) from None
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': service '{op.service}' is not in descriptor_set."
-            ) from None
+            raise self._error(f"service '{op.service}' is not in descriptor_set.") from None
         method = service.methods_by_name.get(op.method)
         if method is None:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': service '{op.service}' has no method '{op.method}'."
-            ) from None
+            raise self._error(f"service '{op.service}' has no method '{op.method}'.") from None
         if method.client_streaming or method.server_streaming:
-            raise AdapterError(
-                f"Adapter '{self.adapter_id}': {label} is a streaming RPC; only unary RPCs "
-                f"can be exposed."
-            )
+            raise self._error(f"{label} is a streaming RPC; only unary RPCs can be exposed.")
         return method
 
     def discover_tools(self) -> list[ToolDefinition]:
@@ -627,12 +592,12 @@ class GrpcAdapter(BaseAdapter):
                 schema = request_schema(method.input_type)
             except ProtobufSchemaError as exc:
                 if reflected:
-                    raise AdapterError(
-                        f"Adapter '{self.adapter_id}': {label}: the request type from server "
+                    raise self._error(
+                        f"{label}: the request type from server "
                         f"reflection can't be used: {exc.reason}"
                     ) from None
-                raise AdapterError(f"Adapter '{self.adapter_id}': {label}: {exc}") from None
-            tool_name = self._tool_name(op.method)
+                raise self._error(f"{label}: {exc}") from None
+            tool_name = f"{self.adapter_id}_{op.method}"
             index[tool_name] = _Rpc(
                 path=f"/{op.service}/{op.method}",
                 request_cls=message_factory.GetMessageClass(method.input_type),
@@ -648,7 +613,7 @@ class GrpcAdapter(BaseAdapter):
                 ToolDefinition(
                     name=tool_name,
                     description=f"gRPC {label} (adapter: {self.adapter_id}).",
-                    input_schema=copy.deepcopy(schema),
+                    input_schema=schema,
                     metadata={
                         "adapter_type": "grpc",
                         "adapter_id": self.adapter_id,
@@ -723,14 +688,13 @@ class GrpcAdapter(BaseAdapter):
                 call, request_bytes, timeout=self.settings.timeout_seconds
             )
         except grpc.RpcError as exc:
-            code = exc.code() if isinstance(exc, grpc.Call) else None
-            name = code.name if isinstance(code, grpc.StatusCode) else "UNKNOWN"
+            name = _rpc_status_name(exc)
             logger.info(
                 "gRPC call %s on adapter '%s' returned %s.", rpc.path, self.adapter_id, name
             )
-            if code is grpc.StatusCode.DEADLINE_EXCEEDED:
+            if name == "DEADLINE_EXCEEDED":
                 problem = f"no response within {self.settings.timeout_seconds:g}s ({name})"
-            elif code is grpc.StatusCode.RESOURCE_EXHAUSTED:
+            elif name == "RESOURCE_EXHAUSTED":
                 # The server's own quota or our max_response_bytes: only the
                 # details tell them apart, and those are never read.
                 problem = f"backend or transport limit reached ({name})"

@@ -9,7 +9,16 @@ import pytest
 # The grpc extra is optional: without protobuf this module is skipped.
 pytest.importorskip("google.protobuf")
 
-from google.protobuf import descriptor_pb2, descriptor_pool  # noqa: E402
+from google.protobuf import (  # noqa: E402
+    any_pb2,
+    descriptor_pb2,
+    descriptor_pool,
+    duration_pb2,
+    field_mask_pb2,
+    struct_pb2,
+    timestamp_pb2,
+    wrappers_pb2,
+)
 
 from legacy2mcp.schema.protobuf_to_jsonschema import (  # noqa: E402
     ProtobufSchemaError,
@@ -97,41 +106,31 @@ def test_property_names_are_json_names():
     assert _valid(schema, {"accountId": "a"})
 
 
-@pytest.mark.parametrize("name", ["i32", "si32", "sf32"])
-def test_signed_32_bit_bounds(name):
+# (fields, accepted, refused) per integer representation. 64-bit values are
+# decimal strings: a JSON number loses precision past 2**53. "5\n" is refused
+# because `$` alone would match before the newline.
+_INTEGER_CASES = [
+    (("i32", "si32", "sf32"), [-(2**31), 2**31 - 1], [2**31, "1"]),
+    (("u32", "f32"), [2**32 - 1], [2**32, -1]),
+    (
+        ("i64", "si64", "sf64"),
+        ["-9223372036854775808", "9007199254740993"],
+        [5, "1.5", "12345678901234567890", "5\n"],
+    ),
+    (("u64", "f64"), ["18446744073709551615"], ["-1", "123456789012345678901", "5\n"]),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "accepted", "refused"),
+    [pytest.param(n, ok, bad, id=n) for names, ok, bad in _INTEGER_CASES for n in names],
+)
+def test_integer_bounds_and_representation(name, accepted, refused):
     schema = request_schema(_message(SCALARS))
-    assert _valid(schema, {name: -(2**31)})
-    assert _valid(schema, {name: 2**31 - 1})
-    assert not _valid(schema, {name: 2**31})
-    assert not _valid(schema, {name: "1"})
-
-
-@pytest.mark.parametrize("name", ["u32", "f32"])
-def test_unsigned_32_bit_bounds(name):
-    schema = request_schema(_message(SCALARS))
-    assert _valid(schema, {name: 2**32 - 1})
-    assert not _valid(schema, {name: 2**32})
-    assert not _valid(schema, {name: -1})
-
-
-@pytest.mark.parametrize("name", ["i64", "si64", "sf64"])
-def test_signed_64_bit_are_decimal_strings(name):
-    schema = request_schema(_message(SCALARS))
-    assert _valid(schema, {name: "-9223372036854775808"})
-    assert _valid(schema, {name: "9007199254740993"})
-    assert not _valid(schema, {name: 5})  # a JSON number loses precision past 2**53
-    assert not _valid(schema, {name: "1.5"})
-    assert not _valid(schema, {name: "12345678901234567890"})  # 20 digits
-    assert not _valid(schema, {name: "5\n"})  # `$` alone would match before "\n"
-
-
-@pytest.mark.parametrize("name", ["u64", "f64"])
-def test_unsigned_64_bit_are_decimal_strings(name):
-    schema = request_schema(_message(SCALARS))
-    assert _valid(schema, {name: "18446744073709551615"})
-    assert not _valid(schema, {name: "-1"})
-    assert not _valid(schema, {name: "123456789012345678901"})  # 21 digits
-    assert not _valid(schema, {name: "5\n"})
+    for value in accepted:
+        assert _valid(schema, {name: value}), value
+    for value in refused:
+        assert not _valid(schema, {name: value}), value
 
 
 # Every form ParseDict decodes correctly: padded and unpadded, standard and
@@ -158,7 +157,7 @@ INVALID_BASE64 = [
 
 @pytest.mark.parametrize("value", VALID_BASE64)
 def test_bytes_accept_protobuf_base64(value):
-    from google.protobuf import json_format, wrappers_pb2
+    from google.protobuf import json_format
 
     assert _valid(request_schema(_message(SCALARS)), {"raw": value})
     json_format.ParseDict(value, wrappers_pb2.BytesValue())  # and ParseDict agrees
@@ -347,8 +346,7 @@ def test_a_real_oneof_allows_at_most_one_member():
     assert _valid(schema, {"iban": "DE00"})
     assert not _valid(schema, {"accountId": "A-1", "iban": "DE00"})
 
-
-def test_every_pair_of_a_three_member_oneof_is_excluded():
+    # With three members, every pair is excluded.
     schema = request_schema(
         _message([], extra=lambda f, m: _oneof(m, "pick", ("a", 1), ("b", 2), ("c", 3)))
     )
@@ -410,23 +408,23 @@ _SIGNED_GOOD = ["0", "5", "-5", "10", "-10"]
 _UNSIGNED_GOOD = ["0", "5", "10"]
 
 
-@pytest.mark.parametrize(
-    "key_type, good, bad",
-    [
-        (_F.TYPE_STRING, ["", "a", "with space", "a\nb", "-1", "01", "-0"], []),
-        (_F.TYPE_BOOL, ["true", "false"], ["yes", "True", "1", "0", "true\n", ""]),
-        (_F.TYPE_INT32, _SIGNED_GOOD + ["2147483647", "-2147483648"], _NON_CANONICAL),
-        (_F.TYPE_SINT32, _SIGNED_GOOD + ["-2147483648"], _NON_CANONICAL),
-        (_F.TYPE_SFIXED32, _SIGNED_GOOD + ["2147483647"], _NON_CANONICAL),
-        (_F.TYPE_INT64, _SIGNED_GOOD + ["9223372036854775807"], _NON_CANONICAL),
-        (_F.TYPE_SINT64, _SIGNED_GOOD + ["-9223372036854775808"], _NON_CANONICAL),
-        (_F.TYPE_SFIXED64, _SIGNED_GOOD + ["-9223372036854775808"], _NON_CANONICAL),
-        (_F.TYPE_UINT32, _UNSIGNED_GOOD + ["4294967295"], _NON_CANONICAL + ["-1"]),
-        (_F.TYPE_FIXED32, _UNSIGNED_GOOD + ["4294967295"], _NON_CANONICAL + ["-1"]),
-        (_F.TYPE_UINT64, _UNSIGNED_GOOD + ["18446744073709551615"], _NON_CANONICAL + ["-1"]),
-        (_F.TYPE_FIXED64, _UNSIGNED_GOOD + ["18446744073709551615"], _NON_CANONICAL + ["-1"]),
-    ],
-)
+_MAP_KEY_CASES = [
+    (_F.TYPE_STRING, ["", "a", "with space", "a\nb", "-1", "01", "-0"], []),
+    (_F.TYPE_BOOL, ["true", "false"], ["yes", "True", "1", "0", "true\n", ""]),
+    (_F.TYPE_INT32, _SIGNED_GOOD + ["2147483647", "-2147483648"], _NON_CANONICAL),
+    (_F.TYPE_SINT32, _SIGNED_GOOD + ["-2147483648"], _NON_CANONICAL),
+    (_F.TYPE_SFIXED32, _SIGNED_GOOD + ["2147483647"], _NON_CANONICAL),
+    (_F.TYPE_INT64, _SIGNED_GOOD + ["9223372036854775807"], _NON_CANONICAL),
+    (_F.TYPE_SINT64, _SIGNED_GOOD + ["-9223372036854775808"], _NON_CANONICAL),
+    (_F.TYPE_SFIXED64, _SIGNED_GOOD + ["-9223372036854775808"], _NON_CANONICAL),
+    (_F.TYPE_UINT32, _UNSIGNED_GOOD + ["4294967295"], _NON_CANONICAL + ["-1"]),
+    (_F.TYPE_FIXED32, _UNSIGNED_GOOD + ["4294967295"], _NON_CANONICAL + ["-1"]),
+    (_F.TYPE_UINT64, _UNSIGNED_GOOD + ["18446744073709551615"], _NON_CANONICAL + ["-1"]),
+    (_F.TYPE_FIXED64, _UNSIGNED_GOOD + ["18446744073709551615"], _NON_CANONICAL + ["-1"]),
+]
+
+
+@pytest.mark.parametrize("key_type, good, bad", _MAP_KEY_CASES)
 def test_map_keys_are_typed(key_type, good, bad):
     schema = request_schema(
         _message([], extra=lambda f, m: _add_map(m, "labels", 1, key_type, _F.TYPE_STRING))
@@ -441,10 +439,10 @@ def test_map_keys_are_typed(key_type, good, bad):
 
 
 def test_every_map_key_type_is_covered():
-    """The parametrized cases above cover each key type protobuf allows."""
+    """The cases above cover exactly the key types the converter maps."""
     from legacy2mcp.schema.protobuf_to_jsonschema import _map_key_patterns
 
-    assert len(_map_key_patterns()) == 12
+    assert set(_map_key_patterns()) == {key_type for key_type, _, _ in _MAP_KEY_CASES}
 
 
 @pytest.mark.parametrize("key_type", [_F.TYPE_INT32, _F.TYPE_UINT64])
@@ -561,34 +559,31 @@ def test_recursive_messages_are_refused(extra, cycle):
     assert cycle in str(info.value)
 
 
-def _well_known_modules() -> list[tuple[Any, str]]:
-    from google.protobuf import (
-        any_pb2,
-        duration_pb2,
-        field_mask_pb2,
-        struct_pb2,
-        timestamp_pb2,
-        wrappers_pb2,
-    )
-
-    return [
-        (timestamp_pb2, "Timestamp"),
-        (duration_pb2, "Duration"),
-        (any_pb2, "Any"),
-        (struct_pb2, "Struct"),
-        (struct_pb2, "Value"),
-        (struct_pb2, "ListValue"),
-        (field_mask_pb2, "FieldMask"),
-        (wrappers_pb2, "StringValue"),
-        (wrappers_pb2, "Int64Value"),
-        (wrappers_pb2, "BoolValue"),
-    ]
+_WELL_KNOWN = [
+    (timestamp_pb2, "Timestamp"),
+    (duration_pb2, "Duration"),
+    (any_pb2, "Any"),
+    (struct_pb2, "Struct"),
+    (struct_pb2, "Value"),
+    (struct_pb2, "ListValue"),
+    (field_mask_pb2, "FieldMask"),
+    (wrappers_pb2, "StringValue"),
+    (wrappers_pb2, "Int64Value"),
+    (wrappers_pb2, "BoolValue"),
+]
 
 
-@pytest.mark.parametrize("index", range(10))
-@pytest.mark.parametrize("shape", ["field", "repeated", "map value", "request"])
-def test_well_known_types_other_than_empty_are_refused(index, shape):
-    module, name = _well_known_modules()[index]
+# Each type as a plain field; the other shapes reach the check through
+# different code paths, so they are tested once, with Timestamp.
+@pytest.mark.parametrize(
+    "module, name, shape",
+    [pytest.param(module, name, "field", id=f"{name}-field") for module, name in _WELL_KNOWN]
+    + [
+        pytest.param(timestamp_pb2, "Timestamp", shape, id=f"Timestamp-{shape}")
+        for shape in ("repeated", "map value", "request")
+    ],
+)
+def test_well_known_types_other_than_empty_are_refused(module, name, shape):
     full_name = f"google.protobuf.{name}"
     if shape == "request":
         descriptor = getattr(module, name).DESCRIPTOR
@@ -632,8 +627,6 @@ def test_other_google_protobuf_messages_are_ordinary():
 
 
 def test_well_known_enum_is_refused():
-    from google.protobuf import struct_pb2
-
     descriptor = _message(
         [],
         deps=[struct_pb2],
@@ -644,8 +637,6 @@ def test_well_known_enum_is_refused():
 
 
 def test_well_known_types_deep_in_the_request_are_refused():
-    from google.protobuf import timestamp_pb2
-
     def extra(f: Any, m: Any) -> None:
         inner = f.message_type.add(name="Inner")
         _add(inner, "at", 1, _F.TYPE_MESSAGE, type_name=".google.protobuf.Timestamp")
